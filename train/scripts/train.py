@@ -1,6 +1,7 @@
 import json
 import os
 import random
+import re
 import sys
 import time
 
@@ -139,8 +140,13 @@ def main():
 
     say("phase", text="Loading the base model")
     # hasta unos 10B entra en bf16 en 24 GB y entrena mejor; mas grande va en 4 bits
+    # el tamaño sale del nombre en vez de una lista fija, que dejaba fuera 12b, 24b, 26b, 30b y 70b
+    found = re.findall(r"(d+(?:.d+)?)[bB](?![a-zA-Z0-9])", base)
+    billions = max((float(x) for x in found), default=0.0)
     fourBit = setup.get("fourBit", "auto")
-    fourBit = fourBit is True or (fourBit == "auto" and any(s in base.lower() for s in ("14b", "27b", "32b", "35b")))
+    fourBit = fourBit is True or (fourBit == "auto" and billions >= 12.0)
+    if fourBit:
+        print(f"{base}: {billions:g}B, se carga en 4 bits", flush=True)
     options = {"dtype": torch.bfloat16, "device_map": {"": 0}}
     if fourBit:
         options["quantization_config"] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True)

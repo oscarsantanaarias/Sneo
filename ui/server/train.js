@@ -26,7 +26,9 @@ export const baseModels = [
   {id: 'Qwen/Qwen3.5-4B', label: 'Qwen3.5 4B', size: 4.7, speed: 1000},
   {id: 'Qwen/Qwen3.5-9B', label: 'Qwen3.5 9B', size: 9.7, speed: 450},
   {id: 'Qwen/Qwen3.8-27B', label: 'Qwen3.8 27B (4 bit)', size: 27.8, speed: 130},
-  {id: 'Qwen/Qwen3.6-27B', label: 'Qwen3.6 27B (4 bit)', size: 27.8, speed: 130}
+  {id: 'Qwen/Qwen3.6-27B', label: 'Qwen3.6 27B (4 bit)', size: 27.8, speed: 130},
+  {id: 'google/gemma-4-26B-A4B', label: 'Gemma 4 26B (4 bit)', size: 26.0, speed: 150},
+  {id: 'google/gemma-4-31B', label: 'Gemma 4 31B (4 bit)', size: 31.0, speed: 120}
 ];
 
 const defaults = {

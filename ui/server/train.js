@@ -477,6 +477,28 @@ router.post('/setup', (req, res) => {
   return res.status(200).json({started: true});
 });
 
+router.post('/converter/get', (req, res) => {
+  if(job.running) return res.status(409).json({message: 'Something else is running.'});
+  startJob('converter');
+  job.phase = 'Fetching the GGUF converter (a few MB)';
+  child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(trainDir, 'converter.ps1')], {cwd: trainDir, windowsHide: true});
+  const read = (chunk) => chunk.toString('utf8').split(/\r?\n/).forEach(line => {
+    if(line.trim() && line.indexOf('CategoryInfo') < 0 && line.indexOf('NativeCommandError') < 0) note(line);
+  });
+  child.stdout.on('data', read);
+  child.stderr.on('data', read);
+  child.on('close', async () => {
+    const here = path.join(trainDir, 'converter');
+    if(existsSync(path.join(here, 'convert_hf_to_gguf.py'))){
+      const settings = await readTrain();
+      settings.export.converter = here;
+      await saveTrain(settings);
+      endJob('');
+    } else endJob('the converter did not arrive, check that git is installed');
+  });
+  return res.status(200).json({started: true});
+});
+
 router.post('/stop', (req, res) => {
   stopAsked = true;
   if(child){

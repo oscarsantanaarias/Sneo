@@ -263,7 +263,8 @@ export default function TrainView({apiUrl}) {
           <label className="field">
             <span className="field-label">{tr('GGUF converter')}</span>
             <div className="train-row">
-              <span className="card-note">{ready.converter ? settings.export.converter : tr('Pick the folder that has convert_hf_to_gguf.py')}</span>
+              <span className="card-note">{ready.converter ? settings.export.converter : tr('Not here yet, Sneo can fetch it for you')}</span>
+              {!ready.converter && <button type="button" className="btn btn-primary" disabled={busy} onClick={() => call('converter/get', 'POST')}>{tr('Get the converter')}</button>}
               <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => call('export/converter')}>{tr('Choose...')}</button>
             </div>
           </label>

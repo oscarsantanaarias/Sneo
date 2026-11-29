@@ -150,3 +150,29 @@ temperatura 0, hash del texto para saber si el brazo es comparable, 3 pasadas de
 antes de medir, y solo brazos con el mismo largo de salida. Bajar `draftSure` **cambia lo que
 el modelo escribe** (la especulacion de este motor no es exacta a proposito), asi que un brazo
 mas rapido puede ser tambien menos fiel.
+
+## 2026-11-29: el gemma cortaba la generacion al copiar del prompt
+
+Error que veia el usuario en el agente: `at most 16 tokens can be verified per call`, y la
+respuesta cortada. Una linea en `gemma4run.h`.
+
+`brain.h:144` fija `relayLimit = max(2, min(33, max(draftLength, copyReach) + 1))` **antes** de
+cargar, o sea 33 con el pool del usuario (borrador 16, copyReach 32). El gemma dimensiona sus
+buferes con eso (`everyCap = min(max(relayLimit, verifyLimit), 64)` = 33) y marca
+`drafting = true`, asi que `master.cpp` toma `hooks.verifyLimit = relayLimit = 33`. Pero
+`verifyLimit` del modelo se quedaba en su valor por defecto de 16, y `forwardAll` corta con el.
+El camino de copia duplica su alcance al acertar (8 -> 16 -> 32), pide 33 filas y revienta.
+
+La memoria para 33 filas **ya estaba reservada**: no habia que recortar el alcance, habia que
+corregir el tope. `verifyLimit = std::min(b.everyCap, chunk)` al final de `loadGemma`.
+
+| copiando codigo del prompt | antes | despues |
+| --- | --- | --- |
+| 26b | muere a los 32 tokens, 4 de 4 | **281 tok/s**, 1200 tokens |
+| 31b | muere a los 32 tokens, 4 de 4 | **99 tok/s**, 1200 tokens |
+
+Contra texto normal (172 y 52.7) es casi el doble: el camino de copia es el que mas rinde en
+trabajo de agente, y estaba sin usar. Misma salida en las 4 pasadas y en los dos modelos.
+
+Por que no salio antes en mis pruebas: con prompts cortos no hay nada que copiar, y el fallo
+necesita que la copia acierte entero dos veces seguidas para llegar a 32.

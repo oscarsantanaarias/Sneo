@@ -397,6 +397,8 @@ inline bool GpuModel::loadGemma(const std::string& path, int threads) {
     residentBytes = 0;
     for(const TensorInfo& t : file.tensors) residentBytes += t.expert ? t.bytes : 0;
     residentExperts = s.experts;
+    // el forward acepta las filas que diga everyCap: con el tope viejo de 16 la copia del prompt pedia 33 y cortaba la generacion
+    verifyLimit = std::min(b.everyCap, chunk);
     pool.start(std::max(0, threads - 1));
     ready = true;
     reset();

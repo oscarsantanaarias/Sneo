@@ -298,3 +298,29 @@ de 17-33 filas no pague el relleno. Es trabajo de kernel sobre uno **compartido 
 Qwen**, asi que cada intento hay que verificarlo en cuatro modelos. Potencial si sale: hasta
 3x sobre el 43 % del token, o sea el 26b de 280 a ~400 tok/s copiando. Solo mejora el regimen
 de agente; el chat normal no toca ese kernel.
+
+### El tile de 32 columnas no era la respuesta
+
+La plantilla ya tiene el ancho parametrizado (`deepRows<SPLIT, FINE, STAGE, TOK, SHIFT>` con
+TOK = 64), asi que la variante salio en veinte lineas: `mmaDeepN32` y sus tres hermanas con
+TOK = 32, elegidas solo cuando `gemma && deepTiles && n > 16 && n <= 32`. Los demas modelos
+siguen llamando al kernel de siempre sin un byte de diferencia, asi que no hacia falta
+verificarlos por intento.
+
+| intento | resultado |
+| --- | --- |
+| TOK 32 con 64 hilos | **136 tok/s** y salida incorrecta (578 tokens en vez de 1200) |
+| TOK 32 con 128 hilos | correcto (1200 tokens) pero **264.4 contra 280: 5.5 % peor** |
+
+Lo de los 64 hilos fue un error mio: el kernel reparte las 64 filas entre cuatro warps, asi
+que con dos warps la mitad de las filas se queda sin calcular. `TOK` manda en las columnas,
+no en los hilos.
+
+**Y el resultado corregido derriba la teoria del relleno.** Si el tile de 64 desperdiciara
+trabajo con 17-33 filas, bajarlo a 32 tendria que ganar; pierde. Lo que queda es que el kernel
+**ya se salta las columnas que no existen**, no habia relleno que ahorrar, y los 202 GB/s
+vienen de otra cosa sin identificar. Revertido, la rama se borro sin commits.
+
+Resumen de la caceria: **seis cambios de kernel, cero ganancias.** Lo que si quedo son los dos
+arreglos de configuracion y correccion del 2026-11-29 (borrador corto y tope de verificacion),
+que juntos valen +18 % en chat y de un error fatal a 281 tok/s copiando.

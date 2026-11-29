@@ -176,3 +176,84 @@ trabajo de agente, y estaba sin usar. Misma salida en las 4 pasadas y en los dos
 
 Por que no salio antes en mis pruebas: con prompts cortos no hay nada que copiar, y el fallo
 necesita que la copia acierte entero dos veces seguidas para llegar a 32.
+
+## 2026-11-29 de madrugada: buscando mas en los kernels del gemma
+
+Tres intentos de kernel, los tres descartados con medicion. Lo que queda es el mapa correcto
+del coste, que no es el que yo supuse durante media noche.
+
+### Donde esta el tiempo de verdad
+
+Dos regimenes muy distintos, y el motor cambia de kernels entre ellos:
+
+**Una fila por pasada** (sin especulacion, ruido 0.06 %):
+
+| | ms/token | bytes/token | GB/s |
+| --- | --- | --- | --- |
+| 26b proyecciones + cabeza (`rows*`, Q8_0) | 3.53 | 2415 MB | **685** |
+| 26b expertos (`gemmaExperts*`) | 1.18 | 893 MB | **755** |
+| 31b proyecciones (`rows*`, Q4_K+Q6_K) | 31.38 | 17785 MB | **567** |
+| 27B proyecciones (`rows*`, mezcla IQ/K) | 21.83 | 13631 MB | **625** |
+
+**Copiando del prompt** (12.6 filas por pasada, contexto 2095), 26b a 3.58 ms/token:
+
+| | ms/token | % |
+| --- | --- | --- |
+| **`mmaDeep`** (proyecciones Y expertos con lote grande) | **1.556** | **43 %** |
+| `rows*` | 0.386 | 11 % |
+| `gemmaExperts*` | 0.382 | 11 % |
+| `gemmaFew` (atencion) | 0.154 | 4 % |
+| `gemmaAttention` | 0.008 | 0.2 % |
+| normas, router, gelu, merge | 0.26 | 7 % |
+| sin identificar (heads, routePick, moeOut, lanzamientos) | 0.84 | 23 % |
+
+**Pasando de 16 filas el motor cambia de camino**: las proyecciones dejan `rowsDirect/rowsBatch`
+y los expertos dejan `gemmaExperts`, los dos pasan a `mmaDeep`. Medir con el prefijo `rows`
+en ese regimen da 11 % y es mentira: el coste esta en `mma*`.
+
+### Lo que fallo, con el numero
+
+1. **Bloque por lane en `typedRows`** (que cada lane tome el bloque entero de 256 pesos para
+   decodificar la cabecera de escalas una vez y no ocho). **31b de 37.05 a 84.53 ms/token, 27B
+   de 24.19 a 40.88.** Revertido. Motivo: con 8 lanes por bloque el warp leia 576 bytes
+   seguidos; con un bloque por lane quedan separados 144 bytes y se rompe la lectura unida.
+   Ahorre desempaquetado y pague el triple en memoria.
+2. **Abrir los tramos (`splits`) de atencion para n > 16.** La rejilla se queda en 34 bloques
+   de los 82 SM y parecia plata facil, pero `gemmaAttention` cuesta **0.008 ms/token**: ese
+   camino casi no corre porque las verificaciones caen casi siempre por debajo de 16 filas y
+   usan `gemmaFew`. No se aplico.
+3. **Fusionar los kernels chicos del 26b.** Cada tipo cuesta ~0.15 ms repartido entre las 30
+   capas, asi que fusionar dos da +2 %, no el +8-10 % que estime al ver el 35 %. Para llegar
+   ahi habria que eliminar cinco o seis tipos enteros.
+
+### El tamaño del lote de copia: el denso y el MoE quieren lo contrario
+
+| copyReach | 26b (MoE) | 31b (denso) |
+| --- | --- | --- |
+| 32 | 275 / 280 | **98.6** |
+| 24 | 279 | 90.8 |
+| 20 | 205 | 71.8 |
+| 16 | 234 | 80.1 |
+| 12 | 255 | — |
+| **8** | **292** | — |
+
+El denso baja monotonamente al achicar el lote y el MoE sube. Es lo predicho antes de medir:
+sin expertos mas filas siempre amortiza mejor los pesos; con 128 expertos, 12.6 filas tocan
+casi los 128 y se leen ~10 GB en vez de 863 MB. Y hay una segunda causa que encaja con el
+salto brusco: con `copyReach` 8 la verificacion lleva 9 filas, justo el tope de los kernels
+rapidos (`rowsDirect8x9`); con 12 o mas se cae a `rowsBatch` y despues a `mmaDeep`.
+
+### Metodo, para la proxima
+
+La sonda de doble llamada (`SNEO_DUP` con un prefijo de nombre) **solo sirve con kernels
+idempotentes**. No lo son y dan resultados sin sentido: `gemmaHeads` (aplica rope en sitio),
+`gemmaRoutePick` y `gemmaCap` (escriben sobre su entrada). `gemmaHeads` duplicado dio 255
+tok/s y otra salida: eso es corrupcion, no velocidad.
+
+### El `copyReach` 8 del 26b no sobrevivio al segundo prompt
+
+Con el primer caso de copia (codigo repetitivo) daba 292 contra 280, un +4.3 % sobre un ruido
+de 1.8 %. Con un segundo caso (prosa y configuracion) da 230.8 y 208.0 contra 229.1 y 229.4:
+igual o peor, y con el doble de dispersion. **No se aplico.** Era un efecto del prompt, no una
+mejora: la cantidad de filas por pasada depende de cuanto se repite el texto, y con eso cambia
+cuantos expertos se tocan.

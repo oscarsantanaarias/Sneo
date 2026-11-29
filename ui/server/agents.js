@@ -31,15 +31,18 @@ const dispatchTool = async (name, callArgs, run) => {
   return await runTool(name, callArgs);
 };
 
-// toon pesa entre un 23 y un 36 por ciento menos que json en listados y busquedas, que es lo que mas manda el agente
+// toon solo gana donde hay claves repetidas: 15% en listados y busquedas, pero pierde en anidado
+// y en objetos sueltos, asi que se codifican los dos y se manda el corto
 const toon = (value) => {
   if(value === null || value === undefined || typeof value === 'string'){
     return String(value ?? '');
   }
+  const plain = JSON.stringify(value);
   try {
-    return toonEncode(value);
+    const packed = toonEncode(value);
+    return packed.length < plain.length * 0.9 ? packed : plain;
   } catch {
-    return JSON.stringify(value);
+    return plain;
   }
 };
 

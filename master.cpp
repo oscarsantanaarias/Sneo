@@ -2262,7 +2262,9 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
         hooks.contextLimit = brain.gpu->contextLimit;
         hooks.verifyLimit = brain.gpu->hy4 ? brain.gpu->hyBuffers.everyCap : brain.gpu->drafting ? brain.gpu->relayLimit : brain.gpu->verifyLimit;
         if(brain.gpu->remote && frontLink.relayLimit > 1) hooks.verifyLimit = std::min(hooks.verifyLimit, frontLink.relayLimit);
-        hooks.draftLimit = engine.draftLength;
+        // el gemma 4 acierta mas con borrador corto: medido 3 en el 26b y 4 en el 31b contra 16
+        int gemmaDraft = brain.gpu->gemmaShape.experts > 0 ? 3 : 4;
+        hooks.draftLimit = brain.gpu->gemma ? std::min(engine.draftLength, gemmaDraft) : engine.draftLength;
         hooks.copyLimit = engine.copyReach;
         if(brain.gpu->hy4) hooks.copyLeast = 8;
         if(brain.gpu->drafting) hooks.propose = [&](int token, int most){

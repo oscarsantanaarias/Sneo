@@ -64,3 +64,89 @@ Bajo el grafo, lo que pesa de verdad son los kernels **limitados por memoria**, 
 2. **Medir la velocidad siempre sin `-Profile`.** Con perfil no hay grafo y da ~42 tok/s en vez de ~76.
 3. **Backup a mano antes de cada paso** (`logs/backup_<paso>` con `ink.h` e `inkrun.h`). Nunca `git` en `F:\AI Projects\MiMotor`.
 4. **Compilar con `tools/inktests/build.bat`**, no con el de la raíz (ese pisa el `master.exe` de la app).
+
+---
+
+## 2026-11-28: gemma4 26b y 31b, revision por un error de carga reportado
+
+No se reprodujo ningun error. Todo medido con el build de hoy, solo en la 3090
+(`CUDA_VISIBLE_DEVICES` a la UUID de la 3090), pool con contexto 65536, `speculate`,
+`fastRouting` y los mismos valores que usa la app.
+
+| prueba | resultado |
+| --- | --- |
+| gemma4:26b en frio (30 capas, 128 expertos) | carga 78 s la primera vez (nvrtc), 5-6 s despues; responde bien |
+| gemma4:31b en frio (60 capas, denso) | carga 6-8 s; responde bien |
+| cambio en caliente Flash Next -> gemma4:26b sin reiniciar | `success=true`, listo en 5.3 s, responde bien |
+| gemma4:26b, 5 generaciones | **150 tok/s** (149.5 / 149.9 / 150.5 / 151.7 / 156.1) |
+| gemma4:31b, 5 generaciones | **48.5 tok/s** (48.5 / 48.5 / 48.5 / 48.6 / 49.4) |
+
+Lo que se descarto con el dato en la mano, por si vuelve a salir:
+
+1. **No es el tipo de tensor.** El 26b trae `ffn_down_exps` en Q5_1 y `ffn_gate_up_exps` en
+   Q4_K; el 31b Q4_K y Q6_K. `knownType` los acepta todos.
+2. **No falta `rope_freqs.weight`.** Esta en los dos, 256 valores F32.
+3. **Las capas de atencion completa del gemma 4 (5, 11, 17, 23, 29...) no traen
+   `attn_v.weight`.** Parece un modelo roto y no lo es: `gemma4run.h:183` ya lo pide como
+   opcional y la comprobacion de formas permite `L.value.rows == 0`. Fue mi primera sospecha
+   y era falsa.
+4. **No es la vision.** Si el lector de imagenes no carga se anota en `visionProblem` y la
+   generacion sigue; nunca corta la carga.
+5. **No es un ejecutable viejo.** El `master.exe` de la raiz es del mismo dia que el de
+   pruebas.
+6. **No es el cambio de modelo en caliente** con 36 GB de ram fijada por Flash Next.
+
+Queda sin explicar el error que vio el usuario. Para cerrarlo hace falta la frase exacta
+(el motivo se escribe en `master.log`, y si es del gemma empieza con "gemma 4 ") y saber si
+falla desde cero o solo por un camino concreto de la app.
+
+## 2026-11-29: gemma4, borrador corto (+18 % en el 26b)
+
+Una linea en `master.cpp`, solo para gemma: el borrador se acota a 3 en el MoE y 4 en el denso.
+Flash Next, GLM, Hy4 e Inkling siguen con el `draftLength` del pool intacto, y si el usuario
+pone un valor mas bajo se respeta (solo baja el tope, nunca lo sube).
+
+| | antes | despues | |
+| --- | --- | --- | --- |
+| 26b | 145.9 tok/s, cortaba a los 93 tokens | 172.4 (167.7 / 177.1), 600 completos | +18 % |
+| 31b | 51.0 tok/s, cortaba a los 34 tokens | 52.7 (53.0 / 52.5), 600 completos | +3 a +9 % |
+
+El borrador de 16 propone 16 y acierta el 58 %; con 3 o 4 acierta el 70-74 % costando una
+quinta parte. **Y ademas ensuciaba la salida**: con 16 el modelo corta la respuesta a los 34-93
+tokens en un prompt que pide veinte parrafos, con 3 o 4 escribe los 1200.
+
+### Presupuesto medido (sin especulacion, ruido 0.06 %)
+
+| | bytes/token | coste | GB/s |
+| --- | --- | --- | --- |
+| 26b proyecciones + cabeza | 2415 MB | 3.53 ms | **685** |
+| 26b expertos | 893 MB | 1.18 ms | **755** |
+| 31b proyecciones + cabeza | 17785 MB | 31.38 ms | **567** |
+
+Los kernels grandes estan al 68-91 % del techo practico de la 3090 (~830 GB/s). **No hay un
+factor 2 esperando ahi.** Lo que queda:
+
+- **26b**: los grandes suman 5.40 ms de 8.37, o sea **2.96 ms (35 %) se va en los chicos**
+  (normas, router, `copyWords`) con rejillas de un bloque mientras los 82 SM esperan.
+- **31b**: las proyecciones son el 85 % del token a 567 GB/s; llevarlas a 685 (lo que ya logra
+  el Q8_0) seria +17 %, y es trabajo fino de dequantizacion Q4_K.
+
+### Lo que medi y resulto falso, para no repetirlo
+
+1. **`fastRouting` apagado = +6.2 %**: era ruido. Dos corridas de la misma base dieron 153.7 y
+   147.0 en corridas de 513 tokens.
+2. **17 filas por verificacion cayendo al camino lento de kernels** (los typed/pair solo existen
+   hasta 9 filas y el mma hasta 16): no pasa. El borrador propone ~2.7 tokens, no 16, asi que la
+   verificacion siempre corre con 3-4 filas. El coste de `rows` por token es plano con borrador
+   16, 15, 8 y 4.
+3. **"Los dos van a la mitad de la banda"**: mal calculo, dividi por el numero equivocado de
+   pasadas. Ver la tabla de arriba.
+
+### Metodo
+
+Ruido de 4 % en corridas de 513 tokens con especulacion (el MoE varia por residencia de
+expertos y sigue calentando en la 3a y 4a pasada), y 0.06 % sin especulacion. Para comparar:
+temperatura 0, hash del texto para saber si el brazo es comparable, 3 pasadas de calentamiento
+antes de medir, y solo brazos con el mismo largo de salida. Bajar `draftSure` **cambia lo que
+el modelo escribe** (la especulacion de este motor no es exacta a proposito), asi que un brazo
+mas rapido puede ser tambien menos fiel.

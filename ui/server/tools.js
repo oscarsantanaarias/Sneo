@@ -313,7 +313,7 @@ export const toolReadFile = async ({project, file}) => {
     throw new Error('No es archivo');
   }
 
-  if(stat.size > 500000){
+  if(stat.size > 5000000){
     throw new Error('Archivo muy grande para leer aqui');
   }
 

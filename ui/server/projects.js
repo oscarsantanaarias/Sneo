@@ -4,7 +4,12 @@ import { paths } from './config.js';
 import { cleanText, readProjectsData } from './storage.js';
 
 export const safeJoin = (base, target = '') => {
-  const cleanTarget = String(target || '').replace(/^[/\\]+/, '');
+  const raw = String(target || '').trim();
+  // una ruta con unidad (F:\...) se respeta: gate.js ya pide permiso en manual y deja pasar en auto
+  if(/^[a-zA-Z]:[\\/]/.test(raw)){
+    return path.resolve(raw);
+  }
+  const cleanTarget = raw.replace(/^[/\\]+/, '');
   const finalPath = path.resolve(base, cleanTarget);
 
   if(finalPath !== base && !finalPath.startsWith(`${base}${path.sep}`)){

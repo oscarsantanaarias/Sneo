@@ -257,3 +257,44 @@ de 1.8 %. Con un segundo caso (prosa y configuracion) da 230.8 y 208.0 contra 22
 igual o peor, y con el doble de dispersion. **No se aplico.** Era un efecto del prompt, no una
 mejora: la cantidad de filas por pasada depende de cuanto se repite el texto, y con eso cambia
 cuantos expertos se tocan.
+
+## 2026-11-29: cuanto corre `mmaDeep` de verdad
+
+Medido con un contador temporal de bytes dentro del motor (despues quitado), en el caso de la
+copia del 26b: **376732 MB en 1.867 s de kernel = 202 GB/s**, el **24 %** del techo practico de
+la 3090. Y `mmaDeep` es el **43 %** del token en ese regimen.
+
+| | bytes | |
+| --- | --- | --- |
+| expertos (camino agrupado) | 248371 MB | 66 % |
+| proyecciones | 128361 MB en 10933 llamadas | 34 % |
+
+Si las dos mitades corrieran a lo que miden sus kernels por filas (685 y 755 GB/s) tardarian
+0.52 s en vez de 1.87: **hay un hueco de 3.6x**. La explicacion que cuadra es el relleno:
+`tileWidth` devuelve **64** para lotes de menos de 128, y las pasadas traen entre 17 y 33
+filas, asi que entre la mitad y tres cuartos del trabajo de nucleos tensoriales es padding.
+El contador tambien dice que **ninguna pasada pasa de 33 filas** (con el umbral en 34 los
+bytes agrupados son cero).
+
+### Ninguna palanca barata lo alcanza
+
+El umbral del camino agrupado de expertos (`n >= 16` en `gemma4run.h`) esta en su optimo:
+
+| umbral | tok/s |
+| --- | --- |
+| 24 | 273.5 |
+| **16 (actual)** | **277.4 / 277.1 / 277.4 / 281.4** |
+| 12 | 280.5 (dentro del ruido) |
+| 8 | 271.7 |
+| 4 | 266.2 |
+
+Sube por los dos lados, y con 34 o 64 (sin camino agrupado nunca) cae a 263 y 260. O sea que
+el agrupado **si** es mejor que el de filas pese a sus 202 GB/s, y el cruce esta bien puesto.
+
+### Lo que queda, y es grande
+
+Escribir una variante de `mmaDeep` con tile de 32 o 16 columnas en vez de 64, para que un lote
+de 17-33 filas no pague el relleno. Es trabajo de kernel sobre uno **compartido con GLM, Hy4 y
+Qwen**, asi que cada intento hay que verificarlo en cuatro modelos. Potencial si sale: hasta
+3x sobre el 43 % del token, o sea el 26b de 280 a ~400 tok/s copiando. Solo mejora el regimen
+de agente; el chat normal no toca ese kernel.

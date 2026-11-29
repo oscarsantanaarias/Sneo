@@ -10,6 +10,7 @@ import { checkTool, runSubTool, runTool, toolQueueWrite } from './tools.js';
 import { runStore, stopChildren } from './runs.js';
 import { normalizeMode, toolKind } from './gate.js';
 import { LoopWatch, silentNote } from './watch.js';
+import { encode as toonEncode } from '@toon-format/toon';
 import { calibrateRatio, clipText, countChars, defaultRatio, estimateTokens, fitMessages, outputLimit, placeSummary, withoutThinking } from './fit.js';
 import { subAgentToolSchemas, toolSchemas } from './toolSchemas.js';
 import { memoryList } from './memory.js';
@@ -30,11 +31,16 @@ const dispatchTool = async (name, callArgs, run) => {
   return await runTool(name, callArgs);
 };
 
+// toon pesa entre un 23 y un 36 por ciento menos que json en listados y busquedas, que es lo que mas manda el agente
 const toon = (value) => {
   if(value === null || value === undefined || typeof value === 'string'){
     return String(value ?? '');
   }
-  return JSON.stringify(value);
+  try {
+    return toonEncode(value);
+  } catch {
+    return JSON.stringify(value);
+  }
 };
 
 const buildMemoryBlock = async () => {

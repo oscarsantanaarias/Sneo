@@ -324,3 +324,28 @@ vienen de otra cosa sin identificar. Revertido, la rama se borro sin commits.
 Resumen de la caceria: **seis cambios de kernel, cero ganancias.** Lo que si quedo son los dos
 arreglos de configuracion y correccion del 2026-11-29 (borrador corto y tope de verificacion),
 que juntos valen +18 % en chat y de un error fatal a 281 tok/s copiando.
+
+### Y en los expertos tampoco: el relleno no es la causa
+
+Faltaba enchufar el kernel estrecho al camino de **expertos**, que es el 66 % de los bytes de
+`mmaDeep` (el tile de 32 solo se probo en las proyecciones, el 34 %). Antes de escribirlo se
+midio cuantas filas lleva de verdad el experto mas cargado, que es lo que fija el ancho util:
+
+| | filas |
+| --- | --- |
+| media en decodificado | **16.95** |
+| maximo | 38 |
+| expertos distintos por capa | 41.2 |
+
+(Contando el prellenado la media sale 22.96 con un maximo de 1003 y no sirve: hay que filtrar
+por `n <= 64`.)
+
+O sea **el mismo regimen que las proyecciones**: 17 columnas utiles de 64. Y ahi ya esta
+medido que estrechar a 32 **pierde 5.5 %**. Si el relleno costara, estrechar tendria que
+ganar en los dos sitios; no gana en ninguno.
+
+**Conclusion: el kernel ya se salta las columnas que no existen y el relleno no es la causa de
+los 202 GB/s.** Tres mecanismos propuestos, tres refutados por medicion. El hueco de 3.6x esta
+confirmado con numeros y su causa sigue sin identificar. Quien lo retome deberia empezar por
+leer `deepRows` entero (gpukernels.h:940) en vez de proponer teorias desde el despacho, que es
+lo que se hizo aqui tres veces.

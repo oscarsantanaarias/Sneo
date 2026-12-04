@@ -621,7 +621,7 @@ export const askModelChat = async (messages, tools, run, modelOverride) => {
     const res = await chatRequest(currentModel, messages, tools, run);
 
     if(!res.content.trim() && !res.tool_calls.length && tools?.length){
-      return await chatRequest(currentModel, messages, null, run);
+      return await chatRequest(currentModel, messages, tools, run);
     }
 
     return res;

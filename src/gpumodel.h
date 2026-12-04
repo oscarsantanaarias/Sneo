@@ -1675,6 +1675,7 @@ struct GpuModel {
             problem = "indexer budget above 4096 cells";
             return false;
         }
+        if(file.contextLength > 0 && contextLimit > (int)file.contextLength) contextLimit = (int)file.contextLength;
         if(contextLimit < budget) contextLimit = budget;
         contextLimit = (contextLimit + 3) / 4 * 4;
         if(indexHeads == 0) budget = contextLimit;

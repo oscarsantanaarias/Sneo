@@ -1630,8 +1630,11 @@ std::string planJson(const PoolPlan& plan) {
 
 std::string poolJson() {
     std::lock_guard<std::mutex> guard(engine.lock);
+    uint32_t effectiveContext = engine.loaded && engine.model.contextLength > 0
+        ? std::min(engine.context, engine.model.contextLength)
+        : engine.context;
     std::ostringstream out;
-    out << "{\"self\":" << quoteJson(engine.selfName) << ",\"selfScreen\":" << engine.selfScreen << ",\"backend\":" << quoteJson(engine.backend) << ",\"running\":" << quoteJson(engine.running) << ",\"generation\":\"" << brainName() << "\",\"context\":" << engine.context
+    out << "{\"self\":" << quoteJson(engine.selfName) << ",\"selfScreen\":" << engine.selfScreen << ",\"backend\":" << quoteJson(engine.backend) << ",\"running\":" << quoteJson(engine.running) << ",\"generation\":\"" << brainName() << "\",\"context\":" << effectiveContext
         << ",\"pinned\":" << (brainState == 2 && brain.gpu ? brain.gpu->warmPinnedBytes : 0)
         << ",\"mainGpu\":" << engine.mainGpu << ",\"secondGpu\":" << (engine.secondGpu ? "true" : "false") << ",\"helperGpu\":" << engine.helperGpu << ",\"helperGb\":" << engine.helperGb << ",\"helperFirst\":" << (engine.helperFirst ? "true" : "false") << ",\"frontLayers\":" << engine.frontCap << ",\"frontEnd\":" << engine.frontEnd
         << ",\"draftLength\":" << engine.draftLength << ",\"draftSource\":" << quoteJson(engine.draftSource) << ",\"copyReach\":" << engine.copyReach << ",\"cpuPlan\":" << quoteJson(engine.cpuPlan) << ",\"warmShare\":" << engine.warmShare << ",\"holdRam\":" << (engine.holdRam ? "true" : "false") << ",\"ramWhole\":" << (engine.ramWhole ? "true" : "false") << ",\"pinShare\":" << engine.pinShare << ",\"pinGb\":" << engine.pinGb << ",\"vision\":" << (engine.vision ? "true" : "false") << ",\"visionGpu\":" << engine.visionGpu << ",\"visionReady\":" << (brainState == 2 && brain.gpu && brain.gpu->seeing ? "true" : "false") << ",\"visionProblem\":" << quoteJson(brain.gpu ? brain.gpu->visionProblem : std::string()) << ",\"draftSure\":" << engine.draftSure << ",\"speculate\":" << (engine.speculate ? "true" : "false")

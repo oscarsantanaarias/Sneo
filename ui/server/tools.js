@@ -1031,11 +1031,14 @@ export const toolRunCommand = async ({project, command}) => {
     const session = await terminalAdopt({project, command: cleanCommand, cwd: projectPath, child: result.child, output: heard});
     const port = heard.match(/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\bport)\D{0,3}(\d{2,5})/i);
 
+    const hidConsole = /\bstart\s+["']|\bStart-Process\b/i.test(cleanCommand) && !/\bstart\s+\/b\b/i.test(cleanCommand);
     return {
       background: true,
       terminalId: session.id,
       ...(port ? {port: Number(port[1])} : {}),
-      note: 'This command started a server that keeps running, so it was moved to the background as a terminal session. It is running now and it works: do not start it again. Read its output with terminal_read and stop it with terminal_stop, both with this terminalId.',
+      note: hidConsole
+        ? 'Command spawned a detached background window and returned immediately. Because Windows "start" opens a separate window, console logs were not captured here. Next time use terminal_start directly (without "start") so Sneo captures startup logs and errors for terminal_read.'
+        : 'This command started a server that keeps running, so it was moved to the background as a terminal session. It is running now and it works: do not start it again. Check its output with terminal_read and stop it with terminal_stop, both with this terminalId.',
       stdout: result.stdout.slice(-6000),
       stderr: result.stderr.slice(-6000)
     };

@@ -1673,6 +1673,7 @@ Do not delete files unless the user clearly asks.
       || /i(?:'ve| have) (created|added|wrote|written|saved|made|built|set up|implemented|generated)|i (created|added|wrote|saved|built|implemented|generated)\b|(files?|folders?|directory|directories|store|site|page|project|app|component|code).{0,40}(have been|has been|were|was|is) (created|added|written|saved|built|generated)|created (a|an|the|your|all) .{0,40}(store|site|page|app|project|file|folder|directory|section)/i.test(s);
   };
   let fakeWorkRetries = 0;
+  let missingToolRetries = 0;
   let emptyRetries = 0;
   let verifyRetries = 0;
   let reGroundRetries = 0;
@@ -2018,6 +2019,16 @@ Do not delete files unless the user clearly asks.
       }
 
       const didWrite = toolResults.some(item => writeTools.includes(item.tool) && !item.result?.error);
+      const hasFsTools = availableTools.some(item => ['read_file', 'write_file', 'replace_in_file'].includes(item.function?.name));
+      const claimsMissingTools = hasFsTools && /\b(only available (tool|function)|only have (`?visual_check`?|visual_check)|don'?t have|do not have|no (`?write_file`?|`?read_file`?|edit|filesystem|file) tools?|not (available|defined|exposed) in my (tool|function)|cannot call (those|file|write|edit) tools?)\b/i.test(answer);
+
+      if(mode !== 'plan' && claimsMissingTools && missingToolRetries < 2){
+        missingToolRetries++;
+        onEvent?.({type: 'tool', tool: 'correcting toolset: reminding model of available tools'});
+        messages.push({role: 'assistant', content: answer});
+        messages.push({role: 'user', content: `SYSTEM CORRECTION: You DO have full tool access in this session. Your active toolset includes: ${availableTools.map(item => item.function?.name).filter(Boolean).join(', ')}. Stop claiming tools are missing and call the needed tool NOW.`});
+        continue;
+      }
 
       if(mode !== 'plan' && claimsWriteWork(answer) && !didWrite && fakeWorkRetries < 2){
         fakeWorkRetries++;
@@ -2063,7 +2074,7 @@ Do not delete files unless the user clearly asks.
         webVerifyRetries++;
         onEvent?.({type: 'tool', tool: 'you did not look at the design, use visual_check'});
         messages.push({role: 'assistant', content: answer});
-        messages.push({role: 'user', content: 'You edited a web page but did NOT look at it. You have the visual_check tool: use it NOW on the main file (e.g. index.html) to SEE how it really looks (screenshot + errors + critique). If it looks bland, empty, with unreadable text (low contrast) or broken, IMPROVE it and look again. Do not say the design is good without having seen it.'});
+        messages.push({role: 'user', content: 'You edited a web page but did NOT look at it. Use your visual_check tool NOW on the main file (e.g. index.html) to SEE how it really looks (screenshot + errors + critique); all your other file and command tools remain available as well. If it looks bland, empty, with unreadable text (low contrast) or broken, IMPROVE it and look again. Do not say the design is good without having seen it.'});
         continue;
       }
 

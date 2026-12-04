@@ -49,7 +49,9 @@ const contextSizes = [
   {value: 32768, label: '32K'},
   {value: 65536, label: '64K'},
   {value: 131072, label: '128K'},
-  {value: 262144, label: '256K'}
+  {value: 262144, label: '256K'},
+  {value: 524288, label: '512K'},
+  {value: 1048576, label: '1M'}
 ];
 
 const modelTitle = (path, list = []) => {
@@ -1182,8 +1184,9 @@ function App(){
       const pinGb = Number(res.pinGb || 0);
       const vision = res.vision === true;
       const visionGpu = Number(res.visionGpu ?? -1);
+      const maxContext = Number(res.model?.contextLength || 0);
       setModelDrive(String(stats.drive || ''));
-      setMemoryPlan({self: res.self || '', screen: Number(res.selfScreen ?? -1), slots, vramTotal, ramTotal, vram, ram, savedVram: vram, savedRam: ram, gpus, mainGpu, savedMainGpu: mainGpu, secondGpu, savedSecondGpu: secondGpu, helperGpu, savedHelperGpu: helperGpu, helperGb, savedHelperGb: helperGb, helperFirst, savedHelperFirst: helperFirst, drafts, savedDrafts: drafts, draftSource, savedDraftSource: draftSource, copyReach, savedCopyReach: copyReach, holdRam, savedHoldRam: holdRam, ramWhole, savedRamWhole: ramWhole, pinShare, savedPinShare: pinShare, pinGb, savedPinGb: pinGb, vision, savedVision: vision, visionGpu, savedVisionGpu: visionGpu, visionReady: res.visionReady === true, visionProblem: String(res.visionProblem || '')});
+      setMemoryPlan({self: res.self || '', screen: Number(res.selfScreen ?? -1), slots, vramTotal, ramTotal, vram, ram, savedVram: vram, savedRam: ram, gpus, mainGpu, savedMainGpu: mainGpu, secondGpu, savedSecondGpu: secondGpu, helperGpu, savedHelperGpu: helperGpu, helperGb, savedHelperGb: helperGb, helperFirst, savedHelperFirst: helperFirst, drafts, savedDrafts: drafts, draftSource, savedDraftSource: draftSource, copyReach, savedCopyReach: copyReach, holdRam, savedHoldRam: holdRam, ramWhole, savedRamWhole: ramWhole, pinShare, savedPinShare: pinShare, pinGb, savedPinGb: pinGb, vision, savedVision: vision, visionGpu, savedVisionGpu: visionGpu, visionReady: res.visionReady === true, visionProblem: String(res.visionProblem || ''), maxContext});
     } catch(e) {
       setSavedContext(0);
     }
@@ -3613,7 +3616,10 @@ function App(){
                   <div className="field field-wide">
                     <span className="field-label">{tr('Context window')}</span>
                     <div className="segmented">
-                      {contextSizes.map(item => (
+                      {contextSizes.filter(item => {
+                        const cap = memoryPlan.maxContext > 0 ? memoryPlan.maxContext : 262144;
+                        return item.value <= cap || item.value === engineContext;
+                      }).map(item => (
                         <button
                           key={item.value}
                           type="button"

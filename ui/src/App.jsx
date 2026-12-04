@@ -726,7 +726,7 @@ function App(){
   const [engineFiles, setEngineFiles] = useState({list: [], current: '', reachable: false, ready: false, warming: false, prepare: null});
   const [pickedFile, setPickedFile] = useState('');
   const [fileBusy, setFileBusy] = useState('');
-  const [memoryPlan, setMemoryPlan] = useState({self: '', screen: -1, slots: [], vramTotal: 0, ramTotal: 0, vram: 0, ram: 0, savedVram: 0, savedRam: 0, gpus: [], mainGpu: -1, savedMainGpu: -1, secondGpu: true, savedSecondGpu: true, helperGpu: -1, savedHelperGpu: -1, helperGb: 0, savedHelperGb: 0, helperFirst: false, savedHelperFirst: false, drafts: 3, savedDrafts: 3, copyReach: 8, savedCopyReach: 8, holdRam: true, savedHoldRam: true, pinShare: 50, savedPinShare: 50, pinGb: 0, savedPinGb: 0, vision: false, savedVision: false, visionGpu: -1, savedVisionGpu: -1, visionReady: false, visionProblem: ''});
+  const [memoryPlan, setMemoryPlan] = useState({self: '', screen: -1, slots: [], vramTotal: 0, ramTotal: 0, vram: 0, ram: 0, savedVram: 0, savedRam: 0, gpus: [], mainGpu: -1, savedMainGpu: -1, secondGpu: true, savedSecondGpu: true, helperGpu: -1, savedHelperGpu: -1, helperGb: 0, savedHelperGb: 0, helperFirst: false, savedHelperFirst: false, drafts: 3, savedDrafts: 3, draftSource: 'auto', savedDraftSource: 'auto', copyReach: 8, savedCopyReach: 8, holdRam: true, savedHoldRam: true, pinShare: 50, savedPinShare: 50, pinGb: 0, savedPinGb: 0, vision: false, savedVision: false, visionGpu: -1, savedVisionGpu: -1, visionReady: false, visionProblem: ''});
   const [recipeBusy, setRecipeBusy] = useState('');
   const [recipePlan, setRecipePlan] = useState(null);
   const [modelDrive, setModelDrive] = useState('');
@@ -1174,6 +1174,7 @@ function App(){
       const helperGb = Number(res.helperGb || 0);
       const helperFirst = res.helperFirst === true;
       const drafts = res.speculate === false ? 0 : Number(res.draftLength || 3);
+      const draftSource = res.draftSource === 'sneo' || res.draftSource === 'model' ? res.draftSource : 'auto';
       const copyReach = Number(res.copyReach ?? 8);
       const holdRam = res.holdRam !== false;
       const ramWhole = res.ramWhole === true;
@@ -1182,7 +1183,7 @@ function App(){
       const vision = res.vision === true;
       const visionGpu = Number(res.visionGpu ?? -1);
       setModelDrive(String(stats.drive || ''));
-      setMemoryPlan({self: res.self || '', screen: Number(res.selfScreen ?? -1), slots, vramTotal, ramTotal, vram, ram, savedVram: vram, savedRam: ram, gpus, mainGpu, savedMainGpu: mainGpu, secondGpu, savedSecondGpu: secondGpu, helperGpu, savedHelperGpu: helperGpu, helperGb, savedHelperGb: helperGb, helperFirst, savedHelperFirst: helperFirst, drafts, savedDrafts: drafts, copyReach, savedCopyReach: copyReach, holdRam, savedHoldRam: holdRam, ramWhole, savedRamWhole: ramWhole, pinShare, savedPinShare: pinShare, pinGb, savedPinGb: pinGb, vision, savedVision: vision, visionGpu, savedVisionGpu: visionGpu, visionReady: res.visionReady === true, visionProblem: String(res.visionProblem || '')});
+      setMemoryPlan({self: res.self || '', screen: Number(res.selfScreen ?? -1), slots, vramTotal, ramTotal, vram, ram, savedVram: vram, savedRam: ram, gpus, mainGpu, savedMainGpu: mainGpu, secondGpu, savedSecondGpu: secondGpu, helperGpu, savedHelperGpu: helperGpu, helperGb, savedHelperGb: helperGb, helperFirst, savedHelperFirst: helperFirst, drafts, savedDrafts: drafts, draftSource, savedDraftSource: draftSource, copyReach, savedCopyReach: copyReach, holdRam, savedHoldRam: holdRam, ramWhole, savedRamWhole: ramWhole, pinShare, savedPinShare: pinShare, pinGb, savedPinGb: pinGb, vision, savedVision: vision, visionGpu, savedVisionGpu: visionGpu, visionReady: res.visionReady === true, visionProblem: String(res.visionProblem || '')});
     } catch(e) {
       setSavedContext(0);
     }
@@ -1209,6 +1210,10 @@ function App(){
     if(draftsMoved){
       body.speculate = memoryPlan.drafts > 0;
       if(memoryPlan.drafts > 0) body.draftLength = memoryPlan.drafts;
+    }
+    const draftSourceMoved = memoryPlan.draftSource !== memoryPlan.savedDraftSource;
+    if(draftSourceMoved){
+      body.draftSource = memoryPlan.draftSource;
     }
     const copyMoved = memoryPlan.copyReach !== memoryPlan.savedCopyReach;
     if(copyMoved){
@@ -1250,6 +1255,7 @@ function App(){
       if(memoryMoved) setMemoryPlan(prev => ({...prev, savedVram: prev.vram, savedRam: prev.ram}));
       if(gpusMoved) setMemoryPlan(prev => ({...prev, savedMainGpu: prev.mainGpu, savedSecondGpu: prev.secondGpu, savedHelperGpu: prev.helperGpu, savedHelperGb: prev.helperGb, savedHelperFirst: prev.helperFirst}));
       if(draftsMoved) setMemoryPlan(prev => ({...prev, savedDrafts: prev.drafts}));
+      if(draftSourceMoved) setMemoryPlan(prev => ({...prev, savedDraftSource: prev.draftSource}));
       if(copyMoved) setMemoryPlan(prev => ({...prev, savedCopyReach: prev.copyReach}));
       if(holdMoved) setMemoryPlan(prev => ({...prev, savedHoldRam: prev.holdRam}));
       if(wholeMoved) setMemoryPlan(prev => ({...prev, savedRamWhole: prev.ramWhole}));
@@ -3947,6 +3953,34 @@ function App(){
                       {memoryPlan.drafts
                         ? tr('A small draft model guesses {0} tokens ahead and the big one checks them in one pass.', memoryPlan.drafts)
                         : tr('Every token comes from the big model alone.')} {tr('Recommended: 3, at most 4. Each extra guess is right less often and every guess costs time to check. 0 turns it off. The model reloads when you press Save.')}
+                    </em>
+                  </div>
+
+                  <div className="field">
+                    <span className="field-label">{tr('Acceleration source')}</span>
+                    <div className="segmented">
+                      {[
+                        {value: 'auto', label: tr('Auto')},
+                        {value: 'sneo', label: tr('Sneo acceleration')},
+                        {value: 'model', label: tr('Own model')}
+                      ].map(opt => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          className={memoryPlan.draftSource === opt.value ? 'active' : ''}
+                          disabled={!memoryPlan.self || memoryPlan.drafts === 0}
+                          onClick={() => setMemoryPlan(prev => ({...prev, draftSource: opt.value}))}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <em className="field-help">
+                      {memoryPlan.draftSource === 'sneo'
+                        ? tr('Uses Sneo’s shared draft layer when compatible with the model.')
+                        : memoryPlan.draftSource === 'model'
+                          ? tr('Only uses a draft or MTP accelerator found next to the model, without downloading Sneo’s.')
+                          : tr('Uses the model’s own accelerator if found next to it, otherwise falls back to Sneo acceleration.')} {tr('The model reloads when you press Save.')}
                     </em>
                   </div>
 

@@ -24,7 +24,7 @@ inline uint64_t rowBytes(uint32_t type, uint64_t elements) {
 inline bool knownType(uint32_t type) {
     switch(type){
         case 0: case 1: case 11: case 12: case 13: case 14: case 16: case 17: case 18:
-        case 7: case 8: case 20: case 21: case 22: case 23: case 29: case 30: case 39: case 40: case 42:
+        case 6: case 7: case 8: case 20: case 21: case 22: case 23: case 29: case 30: case 39: case 40: case 42:
             return true;
     }
     return false;
@@ -357,6 +357,19 @@ inline void dequantRow(uint32_t type, const uint8_t* src, float* out, int64_t co
             case 8: {
                 float d = half(q);
                 for(int i = 0; i < 32; i++) y[i] = d * (float)(int8_t)q[2 + i];
+                break;
+            }
+
+            case 6: {
+                float d = half(q);
+                uint32_t qh;
+                memcpy(&qh, q + 2, 4);
+                for(int i = 0; i < 16; i++){
+                    int lo = ((q[6 + i] & 15) | (((qh >> i) & 1) << 4)) - 16;
+                    int hi = ((q[6 + i] >> 4) | (((qh >> (i + 16)) & 1) << 4)) - 16;
+                    y[i] = d * (float)lo;
+                    y[i + 16] = d * (float)hi;
+                }
                 break;
             }
 

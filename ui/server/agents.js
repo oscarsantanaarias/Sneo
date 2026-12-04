@@ -1366,7 +1366,7 @@ Do not delete files unless the user clearly asks.
 
   run.usage.contextLimit = window;
 
-  const missingToolsPattern = /\b(?:only (?:available |defined )?(?:tool|function)|contains (?:only|exactly) one (?:tool|function)|only have (?:[`'"]?visual_check[`'"]?|one (?:tool|function))|my (?:function|tool) (?:schema|set|list|configuration).{0,50}(?:visual_check|one (?:tool|function)))\b|\b(?:write_file|read_file|replace_in_file|create_folder|run_command|list_files|file(?:system)? tools?|edit tools?)\b.{0,80}\b(?:not (?:available|defined|exposed)|aren'?t defined|don'?t exist|do not exist|missing|cannot call)\b|\b(?:don'?t have|do not have|no)\b.{0,40}\b(?:[`'"]?(?:write_file|read_file|replace_in_file|create_folder|run_command|list_files)[`'"]?|filesystem|file(?:system)?|edit|write) tools?\b/i;
+  const missingToolsPattern = /\b(?:only (?:available |defined )?(?:tools?|functions?)|contains (?:only|exactly) one (?:tool|function)|only have (?:[`'"]?visual_check[`'"]?|one (?:tool|function))|my (?:function|tool) (?:schema|set|list|configuration).{0,50}(?:visual_check|one (?:tool|function)))\b|\b(?:write_file|read_file|replace_in_file|create_folder|run_command|list_files|file(?:system)? tools?|edit tools?)\b.{0,120}\b(?:not (?:available|defined|exposed)|aren'?t defined|don'?t exist|do not exist|missing|cannot call)\b|\b(?:don'?t have|do not have|no)\b.{0,120}\b(?:[`'"]?(?:write_file|read_file|replace_in_file|create_folder|run_command|list_files)[`'"]?|filesystem|file(?:system)?|edit|write) (?:tools?|in my (?:tool|function)|available)\b|\b(?:don'?t have|do not have)\b.{0,40}\b(?:write_file|read_file|replace_in_file|create_folder|run_command|list_files)\b/i;
 
   history.slice(firstKept).forEach((item, offset) => {
     if(!keepInHistory(item)){

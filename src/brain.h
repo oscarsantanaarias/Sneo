@@ -45,6 +45,7 @@ struct Brain {
     uint64_t ramBudget = 0;
     std::string gpuProblem;
     bool wantDraft = false;
+    std::string draftSource = "auto";
     int draftLength = 3;
     int copyReach = 8;
     std::string cpuPlan = "all";
@@ -136,11 +137,37 @@ struct Brain {
             next->helperFirst = helperFirst;
             next->helperOrdinal = helperGpu;
             next->helperCap = (uint64_t)(helperGb * 1073741824.0);
+            auto findOwnDraft = [&](const std::string& modelPath) -> std::string {
+                std::error_code ec;
+                std::filesystem::path dir = std::filesystem::path(modelPath).parent_path();
+                for(int up = 0; up < 2 && !dir.empty(); up++, dir = dir.parent_path()){
+                    for(const char* sub : {"", "MTP"}){
+                        std::filesystem::path scan = *sub ? (dir / sub) : dir;
+                        if(!std::filesystem::is_directory(scan, ec)) continue;
+                        for(auto& entry : std::filesystem::directory_iterator(scan, ec)){
+                            if(!entry.is_regular_file(ec)) continue;
+                            std::string name = entry.path().filename().string();
+                            std::string lower = name;
+                            std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+                            if(lower.size() < 5 || lower.substr(lower.size() - 5) != ".gguf") continue;
+                            if(lower == "qwen3.8-flash-next.draft-q2.gguf") continue;
+                            if(lower.find(".draft") != std::string::npos || lower.rfind("mtp", 0) == 0) return entry.path().string();
+                        }
+                    }
+                }
+                return "";
+            };
             std::filesystem::path beside = std::filesystem::path(path).parent_path() / "Qwen3.8-Flash-Next.draft-q2.gguf";
             std::filesystem::path shared = std::filesystem::path(runtimeFolder()).parent_path() / "modelos" / "Qwen3.8-Flash-Next.draft-q2.gguf";
             bool blob = std::filesystem::path(path).parent_path().filename() == "blobs";
+            std::string sneoDraft = blob ? sharedDraftOf(path) : (std::filesystem::exists(beside) ? beside : shared).string();
+            std::string ownDraft = blob ? "" : findOwnDraft(path);
             // SNEO_NO_DRAFT=1 deja solo la copia del contexto para medir cuanto aporta el borrador
-            if(wantDraft && !std::getenv("SNEO_NO_DRAFT")) next->draftPath = blob ? sharedDraftOf(path) : (std::filesystem::exists(beside) ? beside : shared).string();
+            if(wantDraft && !std::getenv("SNEO_NO_DRAFT")){
+                if(draftSource == "sneo") next->draftPath = sneoDraft;
+                else if(draftSource == "model") next->draftPath = ownDraft;
+                else next->draftPath = !ownDraft.empty() ? ownDraft : sneoDraft;
+            }
             next->relayLimit = std::max(2, std::min(33, std::max(draftLength, copyReach) + 1));
             next->graphRows = std::max(5, std::min(9, std::max(draftLength, copyReach) + 1));
             next->foresee = foresee;

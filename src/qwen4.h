@@ -24,7 +24,7 @@ const int expertCount = 512;
 inline int expertsUsed = 10;
 inline int expertWidth = 640;
 const int pleHeads = 16;
-const int pleRowWidth = 160;
+inline int pleRowWidth = 160;
 const int pleTaps = 9;
 const int endToken = 248044;
 const int chunkTokens = 32;
@@ -52,6 +52,7 @@ inline bool readShape(const ModelFile& file, std::string& problem) {
     hcRank = single ? 0 : (int)metaWhole(file, a + ".hyper_connection.low_rank", 320);
     hcWidth = hidden * hcCount;
     indexHeads = single ? 0 : (int)metaWhole(file, a + ".attention.indexer.head_count", 4);
+    pleRowWidth = (int)metaWhole(file, a + ".embedding_length_per_layer_input", hidden / pleHeads);
     int keyLength = (int)metaWhole(file, a + ".attention.key_length", 256);
     int stateSize = (int)metaWhole(file, a + ".ssm.state_size", 128);
     bool fits = keyLength == headWidth
@@ -189,6 +190,26 @@ struct Model {
             out.stride = rowBytes(t->type, t->dims[0]);
         };
 
+        auto matrixSlice = [&](const std::string& name, int rowStart, int rowCount, Matrix& out) {
+            const TensorInfo* t = findTensor(file, name);
+            if(!t || !knownType(t->type)){
+                if(problem.empty()) problem = t
+                    ? name + " is " + typeInfo(t->type).name + ", a tensor type the engine cannot read yet"
+                    : "missing tensor " + name;
+                return;
+            }
+            uint64_t totalRows = t->elements / t->dims[0];
+            if((uint64_t)(rowStart + rowCount) > totalRows){
+                if(problem.empty()) problem = name + " has unexpected row count";
+                return;
+            }
+            out.type = t->type;
+            out.cols = (int)t->dims[0];
+            out.rows = rowCount;
+            out.stride = rowBytes(t->type, t->dims[0]);
+            out.data = maps[t->file].base + t->offset + (size_t)rowStart * out.stride;
+        };
+
         auto floats = [&](const std::string& name) -> const float* {
             Matrix m;
             matrix(name, m);
@@ -225,9 +246,14 @@ struct Model {
             const char* halves[2] = {"hc_attn_", "hc_ffn_"};
             for(int h = 0; h < 2; h++){
                 L.hcNorm[h] = floats(p + halves[h] + "norm.weight");
-                matrix(p + halves[h] + "down.weight", L.hcDown[h]);
+                if(findTensor(file, p + halves[h] + "down.weight")){
+                    matrix(p + halves[h] + "down.weight", L.hcDown[h]);
+                    matrix(p + halves[h] + "inject.weight", L.hcInject[h]);
+                } else {
+                    matrixSlice(p + halves[h] + "down_inject.weight", 0, hcRank, L.hcDown[h]);
+                    matrixSlice(p + halves[h] + "down_inject.weight", hcRank, hcCount, L.hcInject[h]);
+                }
                 matrix(p + halves[h] + "up.weight", L.hcUp[h]);
-                matrix(p + halves[h] + "inject.weight", L.hcInject[h]);
             }
 
             if(L.attention){
@@ -242,10 +268,20 @@ struct Model {
                 L.indexQueryNorm = floats(p + "indexer.q_norm.weight");
                 L.indexKeyNorm = floats(p + "indexer.k_norm.weight");
             } else {
-                matrix(p + "attn_qkv.weight", L.qkv);
-                matrix(p + "attn_gate.weight", L.gate);
-                matrix(p + "ssm_alpha.weight", L.alpha);
-                matrix(p + "ssm_beta.weight", L.beta);
+                if(findTensor(file, p + "attn_qkv.weight")){
+                    matrix(p + "attn_qkv.weight", L.qkv);
+                    matrix(p + "attn_gate.weight", L.gate);
+                } else {
+                    matrixSlice(p + "attn_qkv_gate.weight", 0, convWidth, L.qkv);
+                    matrixSlice(p + "attn_qkv_gate.weight", convWidth, innerWidth, L.gate);
+                }
+                if(findTensor(file, p + "ssm_alpha.weight")){
+                    matrix(p + "ssm_alpha.weight", L.alpha);
+                    matrix(p + "ssm_beta.weight", L.beta);
+                } else {
+                    matrixSlice(p + "ssm_beta_alpha.weight", 0, valueHeads, L.beta);
+                    matrixSlice(p + "ssm_beta_alpha.weight", valueHeads, valueHeads, L.alpha);
+                }
                 matrix(p + "ssm_out.weight", L.ssmOut);
                 L.convWeight = floats(p + "ssm_conv1d.weight");
                 L.decay = floats(p + "ssm_a");
@@ -268,7 +304,7 @@ struct Model {
 
         if(!problem.empty()) return false;
 
-        if(embed.cols != hidden || head.cols != hidden || layers.size() != 48 || pleTable.cols != pleRowWidth || pleConv.size() != (size_t)4 * hcWidth){
+        if(embed.cols != hidden || head.cols != hidden || layers.empty() || pleTable.cols != pleRowWidth || pleConv.size() != (size_t)4 * hcWidth){
             problem = "unexpected tensor shapes for qwen4exp";
             return false;
         }

@@ -10,6 +10,7 @@
 #include "vision.h"
 #include "budget.h"
 #include <array>
+#include <deque>
 #include <iostream>
 #include <set>
 #include <unordered_map>
@@ -1346,6 +1347,7 @@ struct GpuModel {
 
         std::vector<std::pair<const TensorInfo*, uint64_t*>> wanted;
         std::vector<std::pair<std::vector<uint16_t>, uint64_t*>> narrowed;
+        std::deque<TensorInfo> slices;
 
         auto matrix = [&](const std::string& name, GpuMatrix& out) {
             const TensorInfo* t = findTensor(file, name);
@@ -1382,6 +1384,67 @@ struct GpuModel {
             std::vector<uint16_t> half((size_t)t->elements);
             for(int r = 0; r < out.rows; r++){
                 dequantRow(t->type, from + (uint64_t)r * inRow, row.data(), out.cols);
+                for(int c = 0; c < out.cols; c++){
+                    uint32_t bits;
+                    memcpy(&bits, &row[c], 4);
+                    bits += 0x7FFF + ((bits >> 16) & 1);
+                    half[(size_t)r * out.cols + c] = (uint16_t)(bits >> 16);
+                }
+            }
+            narrowed.push_back({std::move(half), &out.data});
+        };
+
+        auto matrixSlice = [&](const std::string& name, int rowStart, int rowCount, GpuMatrix& out) {
+            const TensorInfo* t = findTensor(file, name);
+            if(!t || !knownType(t->type)){
+                if(problem.empty()) problem = t
+                    ? name + " is " + typeInfo(t->type).name + ", a tensor type the engine cannot read yet"
+                    : "missing tensor " + name;
+                return;
+            }
+            if(t->type == 40 && name.size() > 7 && findTensor(file, name.substr(0, name.size() - 7) + ".scale")){
+                if(problem.empty()) problem = name + " is NVFP4 with a separate scale, which the engine does not apply yet";
+                return;
+            }
+            uint64_t totalRows = t->elements / t->dims[0];
+            if((uint64_t)(rowStart + rowCount) > totalRows){
+                if(problem.empty()) problem = name + " has unexpected row count";
+                return;
+            }
+            out.type = t->type;
+            out.cols = (int)t->dims[0];
+            out.rows = rowCount;
+            out.stride = rowBytes(t->type, t->dims[0]);
+            TensorInfo s = *t;
+            s.dims[1] = (uint64_t)rowCount;
+            s.elements = t->dims[0] * (uint64_t)rowCount;
+            s.bytes = out.stride * (uint64_t)rowCount;
+            s.offset = t->offset + (uint64_t)rowStart * out.stride;
+            slices.push_back(std::move(s));
+            wanted.push_back({&slices.back(), &out.data});
+        };
+
+        auto narrowSlice = [&](const std::string& name, int rowStart, int rowCount, GpuMatrix& out) {
+            const TensorInfo* t = findTensor(file, name);
+            if(!t || t->type == 30 || t->type == 1 || !knownType(t->type)){
+                matrixSlice(name, rowStart, rowCount, out);
+                return;
+            }
+            uint64_t totalRows = t->elements / t->dims[0];
+            if((uint64_t)(rowStart + rowCount) > totalRows){
+                if(problem.empty()) problem = name + " has unexpected row count";
+                return;
+            }
+            out.type = 30;
+            out.cols = (int)t->dims[0];
+            out.rows = rowCount;
+            out.stride = (uint64_t)out.cols * 2;
+            const uint8_t* from = maps[t->file].base + t->offset;
+            uint64_t inRow = rowBytes(t->type, t->dims[0]);
+            std::vector<float> row((size_t)out.cols);
+            std::vector<uint16_t> half((size_t)out.cols * rowCount);
+            for(int r = 0; r < rowCount; r++){
+                dequantRow(t->type, from + (uint64_t)(rowStart + r) * inRow, row.data(), out.cols);
                 for(int c = 0; c < out.cols; c++){
                     uint32_t bits;
                     memcpy(&bits, &row[c], 4);
@@ -1455,9 +1518,14 @@ struct GpuModel {
             const char* halves[2] = {"hc_attn_", "hc_ffn_"};
             for(int h = 0; h < 2 && !single; h++){
                 floats(p + halves[h] + "norm.weight", L.hcNorm[h]);
-                narrow(p + halves[h] + "down.weight", L.hcDown[h]);
+                if(findTensor(file, p + halves[h] + "down.weight")){
+                    narrow(p + halves[h] + "down.weight", L.hcDown[h]);
+                    narrow(p + halves[h] + "inject.weight", L.hcInject[h]);
+                } else {
+                    narrowSlice(p + halves[h] + "down_inject.weight", 0, hcRank, L.hcDown[h]);
+                    narrowSlice(p + halves[h] + "down_inject.weight", hcRank, hcCount, L.hcInject[h]);
+                }
                 narrow(p + halves[h] + "up.weight", L.hcUp[h]);
-                narrow(p + halves[h] + "inject.weight", L.hcInject[h]);
             }
             if(single){
                 floats(p + "attn_norm.weight", L.hcNorm[0]);
@@ -1478,10 +1546,20 @@ struct GpuModel {
                     floats(p + "indexer.k_norm.weight", L.indexKeyNorm);
                 }
             } else {
-                matrix(p + "attn_qkv.weight", L.qkv);
-                matrix(p + "attn_gate.weight", L.gate);
-                narrow(p + "ssm_alpha.weight", L.alpha);
-                narrow(p + "ssm_beta.weight", L.beta);
+                if(findTensor(file, p + "attn_qkv.weight")){
+                    matrix(p + "attn_qkv.weight", L.qkv);
+                    matrix(p + "attn_gate.weight", L.gate);
+                } else {
+                    matrixSlice(p + "attn_qkv_gate.weight", 0, convWidth, L.qkv);
+                    matrixSlice(p + "attn_qkv_gate.weight", convWidth, innerWidth, L.gate);
+                }
+                if(findTensor(file, p + "ssm_alpha.weight")){
+                    narrow(p + "ssm_alpha.weight", L.alpha);
+                    narrow(p + "ssm_beta.weight", L.beta);
+                } else {
+                    narrowSlice(p + "ssm_beta_alpha.weight", 0, valueHeads, L.beta);
+                    narrowSlice(p + "ssm_beta_alpha.weight", valueHeads, valueHeads, L.alpha);
+                }
                 matrix(p + "ssm_out.weight", L.ssmOut);
                 floats(p + "ssm_conv1d.weight", L.convWeight);
                 floats(p + "ssm_a", L.decay);
@@ -1531,7 +1609,7 @@ struct GpuModel {
 
         bool shapes = !layers.empty() && (layers.size() < 64 || (dense && layers.size() <= 128))
             && (!last || (embed.cols == hidden && head.cols == hidden && (!usePle || pleTable.cols == pleRowWidth)))
-            && (!lead || !usePle || ((conv.type == 1 || conv.type == 0) && conv.cols * conv.rows == 4 * hcWidth));
+            && (!lead || !usePle || ((conv.type == 1 || conv.type == 0 || conv.type == 30) && conv.cols * conv.rows == 4 * hcWidth));
         if(!shapes){
             problem = "unexpected tensor shapes for " + file.arch;
             return false;
@@ -3539,9 +3617,18 @@ struct GpuModel {
             problem = "draft layer: " + error;
             return false;
         }
+        if(!findTensor(shape, "draft.embed_proj") && !findTensor(shape, "draft.hidden_norm")){
+            problem = "draft layer: raw MTP format is not supported yet, use Sneo draft";
+            return false;
+        }
         for(const TensorInfo& t : shape.tensors){
             if(!t.expert || t.dimCount < 3 || (int)t.dims[2] == draftExpertCount()) continue;
             problem = "the draft layer has " + std::to_string(t.dims[2]) + " experts and this model " + std::to_string(expertCount);
+            return false;
+        }
+        const TensorInfo* embedProj = findTensor(shape, "draft.embed_proj");
+        if(embedProj && (int)embedProj->dims[0] != hidden){
+            problem = "the draft layer has hidden " + std::to_string(embedProj->dims[0]) + " and this model " + std::to_string(hidden);
             return false;
         }
         FILE* f = nullptr;

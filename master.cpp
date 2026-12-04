@@ -110,6 +110,7 @@ struct Engine {
     std::vector<GpuCard> gpus;
     std::string folderArg = "modelos";
     int draftLength = 3;
+    std::string draftSource = "auto";
     int copyReach = 8;
     std::string cpuPlan = "all";
     int warmShare = 2;
@@ -632,6 +633,7 @@ void loadBrain(std::string path, uint64_t ticket) {
     boundary.clear();
     turnBoundary.clear();
     brain.wantDraft = engine.speculate;
+    brain.draftSource = engine.draftSource;
     brain.draftLength = engine.draftLength;
     brain.copyReach = engine.copyReach;
     brain.cpuPlan = engine.cpuPlan;
@@ -759,7 +761,7 @@ void loadBrain(std::string path, uint64_t ticket) {
         std::error_code e;
         bool draftHere = fs::exists(fs::path(modelsHome()) / "Qwen3.8-Flash-Next.draft-q2.gguf", e) || fs::exists(fs::path(path).parent_path() / "Qwen3.8-Flash-Next.draft-q2.gguf", e);
         if(!brain.gpu->packed && !fits && !brain.gpu->hy4 && !brain.gpu->glm) queuePrepare("pack:" + path);
-        if(!draftHere && expertCount == 512 && engine.speculate && !brain.gpu->hy4 && !brain.gpu->glm) queuePrepare("draft");
+        if(!draftHere && expertCount == 512 && engine.speculate && engine.draftSource != "model" && !brain.gpu->hy4 && !brain.gpu->glm) queuePrepare("draft");
     }
     if(brain.gpu && brain.gpu->remote) std::cout << "layers 0.." << brain.firstLayer - 1 << " run on " << frontNode << ", layers " << brain.firstLayer << ".." << brain.gpu->layers.size() - 1 << " on this pc" << std::endl;
     busy.unlock();
@@ -795,7 +797,7 @@ std::string hashText(const std::string& text) {
 
 void savePool() {
     std::ostringstream out;
-    out << "{\"backend\":" << quoteJson(engine.backend) << ",\"speculate\":" << (engine.speculate ? "true" : "false") << ",\"fastRouting\":" << (engine.fastRouting ? "true" : "false") << ",\"foresee\":" << (engine.foresee ? "true" : "false") << ",\"mainGpu\":" << engine.mainGpu << ",\"secondGpu\":" << (engine.secondGpu ? "true" : "false") << ",\"helperGpu\":" << engine.helperGpu << ",\"helperGb\":" << engine.helperGb << ",\"helperFirst\":" << (engine.helperFirst ? "true" : "false") << ",\"frontLayers\":" << engine.frontCap << ",\"draftLength\":" << engine.draftLength << ",\"copyReach\":" << engine.copyReach << ",\"cpuPlan\":" << quoteJson(engine.cpuPlan) << ",\"warmShare\":" << engine.warmShare << ",\"tuned\":1,\"holdRam\":" << (engine.holdRam ? "true" : "false") << ",\"ramWhole\":" << (engine.ramWhole ? "true" : "false") << ",\"pinShare\":" << engine.pinShare << ",\"pinGb\":" << engine.pinGb << ",\"vision\":" << (engine.vision ? "true" : "false") << ",\"visionGpu\":" << engine.visionGpu << ",\"draftSure\":" << engine.draftSure << ",\"context\":" << engine.context << ",\"acceptRequests\":" << (engine.acceptRequests ? "true" : "false") << ",\"doorPort\":" << engine.doorPort
+    out << "{\"backend\":" << quoteJson(engine.backend) << ",\"speculate\":" << (engine.speculate ? "true" : "false") << ",\"draftSource\":" << quoteJson(engine.draftSource) << ",\"fastRouting\":" << (engine.fastRouting ? "true" : "false") << ",\"foresee\":" << (engine.foresee ? "true" : "false") << ",\"mainGpu\":" << engine.mainGpu << ",\"secondGpu\":" << (engine.secondGpu ? "true" : "false") << ",\"helperGpu\":" << engine.helperGpu << ",\"helperGb\":" << engine.helperGb << ",\"helperFirst\":" << (engine.helperFirst ? "true" : "false") << ",\"frontLayers\":" << engine.frontCap << ",\"draftLength\":" << engine.draftLength << ",\"copyReach\":" << engine.copyReach << ",\"cpuPlan\":" << quoteJson(engine.cpuPlan) << ",\"warmShare\":" << engine.warmShare << ",\"tuned\":1,\"holdRam\":" << (engine.holdRam ? "true" : "false") << ",\"ramWhole\":" << (engine.ramWhole ? "true" : "false") << ",\"pinShare\":" << engine.pinShare << ",\"pinGb\":" << engine.pinGb << ",\"vision\":" << (engine.vision ? "true" : "false") << ",\"visionGpu\":" << engine.visionGpu << ",\"draftSure\":" << engine.draftSure << ",\"context\":" << engine.context << ",\"acceptRequests\":" << (engine.acceptRequests ? "true" : "false") << ",\"doorPort\":" << engine.doorPort
         << ",\"apiListen\":" << quoteJson(engine.apiListen) << ",\"model\":" << quoteJson(engine.modelPath.empty() ? engine.savedModel : engine.modelPath) << ",\"folder\":" << quoteJson(engine.modelFolder) << ",\"slots\":[";
     for(size_t i = 0; i < engine.slots.size(); i++){
         const PoolSlot& s = engine.slots[i];
@@ -830,6 +832,8 @@ void loadPool() {
     engine.fastRouting = saved["fastRouting"].truthy(true);
     engine.foresee = saved["foresee"].truthy(false);
     engine.draftLength = std::max(1, std::min(16, (int)saved["draftLength"].num(3)));
+    engine.draftSource = saved["draftSource"].str("auto");
+    if(engine.draftSource != "sneo" && engine.draftSource != "model") engine.draftSource = "auto";
     engine.copyReach = std::max(0, std::min(32, (int)saved["copyReach"].num(8)));
     engine.cpuPlan = saved["cpuPlan"].str("all");
     if(engine.cpuPlan != "performance" && engine.cpuPlan != "performance-ht" && engine.cpuPlan != "auto") engine.cpuPlan = "all";
@@ -1663,7 +1667,7 @@ std::string poolJson() {
     out << "{\"self\":" << quoteJson(engine.selfName) << ",\"selfScreen\":" << engine.selfScreen << ",\"backend\":" << quoteJson(engine.backend) << ",\"running\":" << quoteJson(engine.running) << ",\"generation\":\"" << brainName() << "\",\"context\":" << engine.context
         << ",\"pinned\":" << (brainState == 2 && brain.gpu ? brain.gpu->warmPinnedBytes : 0)
         << ",\"mainGpu\":" << engine.mainGpu << ",\"secondGpu\":" << (engine.secondGpu ? "true" : "false") << ",\"helperGpu\":" << engine.helperGpu << ",\"helperGb\":" << engine.helperGb << ",\"helperFirst\":" << (engine.helperFirst ? "true" : "false") << ",\"frontLayers\":" << engine.frontCap << ",\"frontEnd\":" << engine.frontEnd
-        << ",\"draftLength\":" << engine.draftLength << ",\"copyReach\":" << engine.copyReach << ",\"cpuPlan\":" << quoteJson(engine.cpuPlan) << ",\"warmShare\":" << engine.warmShare << ",\"holdRam\":" << (engine.holdRam ? "true" : "false") << ",\"ramWhole\":" << (engine.ramWhole ? "true" : "false") << ",\"pinShare\":" << engine.pinShare << ",\"pinGb\":" << engine.pinGb << ",\"vision\":" << (engine.vision ? "true" : "false") << ",\"visionGpu\":" << engine.visionGpu << ",\"visionReady\":" << (brainState == 2 && brain.gpu && brain.gpu->seeing ? "true" : "false") << ",\"visionProblem\":" << quoteJson(brain.gpu ? brain.gpu->visionProblem : std::string()) << ",\"draftSure\":" << engine.draftSure << ",\"speculate\":" << (engine.speculate ? "true" : "false")
+        << ",\"draftLength\":" << engine.draftLength << ",\"draftSource\":" << quoteJson(engine.draftSource) << ",\"copyReach\":" << engine.copyReach << ",\"cpuPlan\":" << quoteJson(engine.cpuPlan) << ",\"warmShare\":" << engine.warmShare << ",\"holdRam\":" << (engine.holdRam ? "true" : "false") << ",\"ramWhole\":" << (engine.ramWhole ? "true" : "false") << ",\"pinShare\":" << engine.pinShare << ",\"pinGb\":" << engine.pinGb << ",\"vision\":" << (engine.vision ? "true" : "false") << ",\"visionGpu\":" << engine.visionGpu << ",\"visionReady\":" << (brainState == 2 && brain.gpu && brain.gpu->seeing ? "true" : "false") << ",\"visionProblem\":" << quoteJson(brain.gpu ? brain.gpu->visionProblem : std::string()) << ",\"draftSure\":" << engine.draftSure << ",\"speculate\":" << (engine.speculate ? "true" : "false")
         << ",\"fastRouting\":" << (engine.fastRouting ? "true" : "false") << ",\"foresee\":" << (engine.foresee ? "true" : "false") << ",\"gpus\":[";
     for(size_t i = 0; i < engine.gpus.size(); i++){
         const GpuCard& g = engine.gpus[i];
@@ -2545,6 +2549,8 @@ void handleClient(SOCKET client) {
             int share = body.has("warmShare") ? std::max(0, std::min(8, (int)body["warmShare"].num(2))) : engine.warmShare;
             double sure = body.has("draftSure") ? std::max(0.0, std::min(0.99, body["draftSure"].num(0.6))) : engine.draftSure;
             bool guessing = body.has("speculate") ? body["speculate"].truthy(true) : engine.speculate;
+            std::string source = body.has("draftSource") ? body["draftSource"].str("auto") : engine.draftSource;
+            if(source != "sneo" && source != "model") source = "auto";
             bool skipping = body.has("fastRouting") ? body["fastRouting"].truthy(true) : engine.fastRouting;
             bool reading = body.has("foresee") ? body["foresee"].truthy(false) : engine.foresee;
             engine.holdRam = body.has("holdRam") ? body["holdRam"].truthy(true) : engine.holdRam;
@@ -2554,7 +2560,7 @@ void handleClient(SOCKET client) {
             bool whole = body.has("ramWhole") ? body["ramWhole"].truthy(false) : engine.ramWhole;
             int seeingGpu = body.has("visionGpu") ? (int)body["visionGpu"].num(-1) : engine.visionGpu;
             if(seeingGpu < -1 || seeingGpu >= (int)engine.gpus.size()) seeingGpu = -1;
-            gpusMoved = pickedGpu != engine.mainGpu || helping != engine.secondGpu || helperPick != engine.helperGpu || helperRoom != engine.helperGb || helperAhead != engine.helperFirst || frontCap != engine.frontCap || drafts != engine.draftLength || reach != engine.copyReach || plan != engine.cpuPlan || share != engine.warmShare
+            gpusMoved = pickedGpu != engine.mainGpu || helping != engine.secondGpu || helperPick != engine.helperGpu || helperRoom != engine.helperGb || helperAhead != engine.helperFirst || frontCap != engine.frontCap || drafts != engine.draftLength || source != engine.draftSource || reach != engine.copyReach || plan != engine.cpuPlan || share != engine.warmShare
                 || sure != engine.draftSure || guessing != engine.speculate || skipping != engine.fastRouting || reading != engine.foresee || seeing != engine.vision || seeingGpu != engine.visionGpu || pinning != engine.pinShare || pinSize != engine.pinGb || whole != engine.ramWhole;
             engine.ramWhole = whole;
             engine.pinShare = pinning;
@@ -2568,6 +2574,7 @@ void handleClient(SOCKET client) {
             engine.helperFirst = helperAhead;
             engine.frontCap = frontCap;
             engine.draftLength = drafts;
+            engine.draftSource = source;
             engine.copyReach = reach;
             engine.cpuPlan = plan;
             engine.warmShare = share;

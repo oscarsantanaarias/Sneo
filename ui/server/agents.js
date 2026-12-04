@@ -1341,7 +1341,7 @@ DESIGN (do NOT leave it generic or bland): a web page that "works" but looks ugl
 If the task is big, create a plan with plan_create.
 If you need context, use context_index/context_pick/context_read.
 Save preferences or durable facts with memory_add.
-Use terminal_start for long sessions and for servers that keep running. If run_command answers with background: true, the server is already running in a terminal session: do not start it again, go on with the task.
+Use terminal_start for long sessions and for servers that keep running (run the command directly without wrapping it in Windows "start" or "Start-Process", so Sneo captures the startup console log and you can inspect errors/success with terminal_read). If run_command answers with background: true, the server is already running in a terminal session: do not start it again, go on with the task.
 Ports 3001, 8000, 9090, 9096 and 9097 belong to Sneo on this PC: a project server must never listen on them. Use the port the user asks for, or a free one such as 5050-5059. Never stop programs by name (taskkill /IM node.exe, Stop-Process -Name node, killall node): Sneo itself runs on Node and would die with them. Stop your own servers with terminal_stop, or kill the single PID that holds a port.
 To edit code with preview/approve, use propose_patch.
 After editing, report file, lines added/removed/changed and location.

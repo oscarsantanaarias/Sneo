@@ -52,6 +52,8 @@ export const terminalAdopt = async ({project, command, cwd, child, output}) => {
   return await followChild(session, child);
 };
 
+const readyTalk = /\b(listening|running|started|ready|serving)\b[^\n]{0,80}(\bport\b|https?:\/\/|localhost|127\.0\.0\.1|:\d{2,5}\b)|https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?/i;
+
 export const terminalStart = async ({project, command}) => {
   const projectPath = await getProjectPath(project);
   const cleanCommand = cleanText(command) || 'cmd.exe';
@@ -74,7 +76,19 @@ export const terminalStart = async ({project, command}) => {
   });
 
   trackChild(child);
-  return await followChild(session, child);
+  await followChild(session, child);
+
+  // espera breve para capturar el log de arranque o un fallo inmediato sin bloquear si el servidor sigue corriendo
+  const deadline = Date.now() + 2500;
+  while(Date.now() < deadline && session.status === 'running'){
+    if(readyTalk.test(session.output)){
+      await new Promise(r => setTimeout(r, 300));
+      break;
+    }
+    await new Promise(r => setTimeout(r, 150));
+  }
+
+  return session;
 };
 
 export const terminalRead = async ({id}) => {

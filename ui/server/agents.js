@@ -1375,13 +1375,19 @@ Do not delete files unless the user clearly asks.
 
   run.usage.contextLimit = window;
 
+  const missingToolsPattern = /\b(?:only (?:available |defined )?(?:tool|function)|contains (?:only|exactly) one (?:tool|function)|only have (?:[`'"]?visual_check[`'"]?|one (?:tool|function))|my (?:function|tool) (?:schema|set|list|configuration).{0,50}(?:visual_check|one (?:tool|function)))\b|\b(?:write_file|read_file|replace_in_file|create_folder|run_command|list_files|file(?:system)? tools?|edit tools?)\b.{0,80}\b(?:not (?:available|defined|exposed)|aren'?t defined|don'?t exist|do not exist|missing|cannot call)\b|\b(?:don'?t have|do not have|no)\b.{0,40}\b(?:[`'"]?(?:write_file|read_file|replace_in_file|create_folder|run_command|list_files)[`'"]?|filesystem|file(?:system)?|edit|write) tools?\b/i;
+
   history.slice(firstKept).forEach((item, offset) => {
     if(!keepInHistory(item)){
       return;
     }
 
     // un chat viejo puede traer razonamiento guardado como respuesta: al modelo vuelve solo lo que contesto
-    const entry = {role: item.role, content: item.role === 'assistant' ? withoutThinking(item.content) || item.content : item.content};
+    let pastText = item.role === 'assistant' ? withoutThinking(item.content) || item.content : item.content;
+    if(item.role === 'assistant' && missingToolsPattern.test(String(pastText || ''))){
+      pastText = '[Previous assistant reply omitted: mistakenly claimed file/command tools were missing. Full toolset is active.]';
+    }
+    const entry = {role: item.role, content: pastText};
     origin.set(entry, firstKept + offset);
     past.push(entry);
   });
@@ -1727,6 +1733,10 @@ Do not delete files unless the user clearly asks.
   const availableTools = mode === 'plan'
     ? offeredTools.filter(item => ['free', 'reverse'].includes(toolKind(item.function?.name)) || item.function?.name === 'run_command')
     : offeredTools;
+  const activeToolNames = availableTools.map(item => item.function?.name).filter(Boolean);
+  if(activeToolNames.length && typeof currentUser?.content === 'string'){
+    currentUser.content = `ACTIVE TOOLS IN THIS SESSION (${activeToolNames.length}): ${activeToolNames.join(', ')}.\n\n${currentUser.content}`;
+  }
   const asksForTool = /\b(ghidra|ida|decompil|disassembl|xref|read_file|list_files|search_files|grep|sandbox|terminal|run_command|web_search|web_fetch|plugin|memory|re_search|re_map)\b/i.test(String(message || ''));
   const maxToolLoops = Math.max(1, Number(settings.maxToolLoops) || 50);
   const verifyTools = ['sandbox_run', 'run_command'];
@@ -2029,13 +2039,13 @@ Do not delete files unless the user clearly asks.
 
       const didWrite = toolResults.some(item => writeTools.includes(item.tool) && !item.result?.error);
       const hasFsTools = availableTools.some(item => ['read_file', 'write_file', 'replace_in_file'].includes(item.function?.name));
-      const claimsMissingTools = hasFsTools && /\b(only available (tool|function)|only have (`?visual_check`?|visual_check)|don'?t have|do not have|no (`?write_file`?|`?read_file`?|edit|filesystem|file) tools?|not (available|defined|exposed) in my (tool|function)|cannot call (those|file|write|edit) tools?)\b/i.test(answer);
+      const claimsMissingTools = hasFsTools && missingToolsPattern.test(answer);
 
-      if(mode !== 'plan' && claimsMissingTools && missingToolRetries < 2){
+      if(mode !== 'plan' && claimsMissingTools && missingToolRetries < 3){
         missingToolRetries++;
         onEvent?.({type: 'tool', tool: 'correcting toolset: reminding model of available tools'});
         messages.push({role: 'assistant', content: answer});
-        messages.push({role: 'user', content: `SYSTEM CORRECTION: You DO have full tool access in this session. Your active toolset includes: ${availableTools.map(item => item.function?.name).filter(Boolean).join(', ')}. Stop claiming tools are missing and call the needed tool NOW.`});
+        messages.push({role: 'user', content: `SYSTEM CORRECTION: Your function schema DOES contain all ${activeToolNames.length} tools: ${activeToolNames.join(', ')}. Saying that only visual_check exists or that write_file/read_file/run_command/list_files are undefined is FALSE. Do NOT repeat that claim. Call the needed tool NOW using <tool_call><function=...>.`});
         continue;
       }
 

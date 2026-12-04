@@ -35,6 +35,7 @@ const execNoInput = (command, {cwd, timeout, maxBuffer, env}) => new Promise((re
   let heardAt = began;
   let timedOut = false;
   let settled = false;
+  let exitGrace = null;
 
   const timer = setTimeout(() => {
     timedOut = true;
@@ -55,6 +56,7 @@ const execNoInput = (command, {cwd, timeout, maxBuffer, env}) => new Promise((re
     settled = true;
     clearTimeout(timer);
     clearInterval(watch);
+    if(exitGrace) clearTimeout(exitGrace);
     act();
   };
 
@@ -68,6 +70,23 @@ const execNoInput = (command, {cwd, timeout, maxBuffer, env}) => new Promise((re
     heardAt = Date.now();
   });
   child.on('error', err => settle(() => reject(Object.assign(err, {stdout, stderr}))));
+  child.on('exit', code => {
+    if(settled || exitGrace) return;
+    exitGrace = setTimeout(() => settle(() => {
+      child.stdout?.removeAllListeners('data');
+      child.stderr?.removeAllListeners('data');
+      if(code === 0 || code === null){
+        const detachedSpawn = /\bstart\s+["']|\bStart-Process\b/i.test(command) || serverTalk.test(`${stdout}\n${stderr}`.slice(-6000));
+        if(detachedSpawn){
+          return resolve({stdout, stderr, child, served: true});
+        }
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        return resolve({stdout, stderr});
+      }
+      reject(Object.assign(new Error(`Command failed: ${command}\n${(stderr.trim() ? stderr : stdout).slice(-8000)}`), {code, stdout, stderr}));
+    }), 1500);
+  });
   child.on('close', code => settle(() => {
     if(code === 0){
       return resolve({stdout, stderr});

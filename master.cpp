@@ -2558,11 +2558,18 @@ void handleClient(SOCKET client) {
         }
         applyMemoryCap();
         if(brainState == 2 && brain.gpu) brain.gpu->holdRam = engine.holdRam;
-        if(resized) std::cout << "context set to " << engine.context << " tokens, reloading the model" << std::endl;
         if((switchBackend || resized || gpusMoved) && split) splitDirty = true;
-        if(limitsMoved && brainState != 0) std::cout << "memory limits changed, reloading the model" << std::endl;
-        if(gpusMoved && brainState != 0) std::cout << "gpu roles changed, reloading the model" << std::endl;
-        if((switchBackend || resized || limitsMoved || gpusMoved) && !split && !engine.modelPath.empty() && brainState != 0) std::thread(loadBrain, engine.modelPath, nextLoad()).detach();
+        if((switchBackend || resized || limitsMoved || gpusMoved) && !split && brainState != 0){
+            stopGenerating = true;
+            nextLoad();
+            {
+                std::unique_lock<std::mutex> busy(thinking);
+                releaseBrain();
+            }
+            stopGenerating = false;
+            releaseNodes();
+            std::cout << "settings changed, model unloaded (video memory and ram released)" << std::endl;
+        }
         replyHttp(client, 200, poolJson());
         closesocket(client);
         return;

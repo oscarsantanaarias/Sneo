@@ -728,6 +728,7 @@ function App(){
   const [engineFiles, setEngineFiles] = useState({list: [], current: '', reachable: false, ready: false, warming: false, prepare: null});
   const [pickedFile, setPickedFile] = useState('');
   const [fileBusy, setFileBusy] = useState('');
+  const [savingSettings, setSavingSettings] = useState(false);
   const [memoryPlan, setMemoryPlan] = useState({self: '', screen: -1, slots: [], vramTotal: 0, ramTotal: 0, vram: 0, ram: 0, savedVram: 0, savedRam: 0, gpus: [], mainGpu: -1, savedMainGpu: -1, secondGpu: true, savedSecondGpu: true, helperGpu: -1, savedHelperGpu: -1, helperGb: 0, savedHelperGb: 0, helperFirst: false, savedHelperFirst: false, drafts: 3, savedDrafts: 3, draftSource: 'auto', savedDraftSource: 'auto', copyReach: 8, savedCopyReach: 8, holdRam: true, savedHoldRam: true, pinShare: 50, savedPinShare: 50, pinGb: 0, savedPinGb: 0, vision: false, savedVision: false, visionGpu: -1, savedVisionGpu: -1, visionReady: false, visionProblem: ''});
   const [recipeBusy, setRecipeBusy] = useState('');
   const [recipePlan, setRecipePlan] = useState(null);
@@ -1264,6 +1265,8 @@ function App(){
       if(wholeMoved) setMemoryPlan(prev => ({...prev, savedRamWhole: prev.ramWhole}));
       if(pinMoved) setMemoryPlan(prev => ({...prev, savedPinShare: prev.pinShare, savedPinGb: prev.pinGb}));
       if(visionMoved) setMemoryPlan(prev => ({...prev, savedVision: prev.vision, savedVisionGpu: prev.visionGpu}));
+      await loadEngineFiles();
+      await loadEngineContext();
     } catch(e) {
       await uiAlert(e.message);
     }
@@ -3588,7 +3591,7 @@ function App(){
                       <button
                         type="button"
                         className="btn btn-primary"
-                        disabled={!pickedFile || pickedFile === engineFiles.current || !!fileBusy || engineFiles.ready || engineFiles.warming}
+                        disabled={!pickedFile || pickedFile === engineFiles.current || !!fileBusy || savingSettings || engineFiles.ready || engineFiles.warming}
                         onClick={() => switchEngineFile()}
                       >
                         {fileBusy === 'load' ? tr('Loading...') : tr('Load')}
@@ -3596,7 +3599,7 @@ function App(){
                       <button
                         type="button"
                         className="btn btn-ghost"
-                        disabled={!!fileBusy || (!engineFiles.ready && !engineFiles.warming)}
+                        disabled={!!fileBusy || savingSettings || (!engineFiles.ready && !engineFiles.warming)}
                         onClick={freeEngineMemory}
                       >
                         {fileBusy === 'free' ? tr('Freeing memory...') : tr('Unload')}
@@ -4326,17 +4329,23 @@ function App(){
 
             <div className="settings-foot">
               <span className="composer-spacer"></span>
-              <button type="button" className="btn" onClick={closeSettings}>{tr('Cancel')}</button>
+              <button type="button" className="btn" disabled={savingSettings} onClick={closeSettings}>{tr('Cancel')}</button>
               <button
                 type="button"
                 className="btn btn-primary"
+                disabled={savingSettings}
                 onClick={async () => {
-                  await saveSettings(settings);
-                  await saveEngineContext();
-                  setSettingsOpen(false);
+                  setSavingSettings(true);
+                  try {
+                    await saveSettings(settings);
+                    await saveEngineContext();
+                    setSettingsOpen(false);
+                  } finally {
+                    setSavingSettings(false);
+                  }
                 }}
               >
-                {tr('Save')}
+                {savingSettings ? tr('Freeing memory...') : tr('Save')}
               </button>
             </div>
           </div>

@@ -3594,13 +3594,25 @@ struct GpuModel {
             problem = "draft layer: " + error;
             return false;
         }
-        if(!findTensor(shape, "draft.embed_proj") && !findTensor(shape, "draft.hidden_norm")){
-            problem = "draft layer: raw MTP format is not supported yet, use Sneo draft";
+        std::string raw;
+        for(const TensorInfo& t : shape.tensors){
+            size_t at = t.name.find("nextn.eh_proj.weight");
+            if(at == std::string::npos) continue;
+            raw = t.name.substr(0, at);
+            break;
+        }
+        if(raw.empty() && !findTensor(shape, "draft.embed_proj") && !findTensor(shape, "draft.hidden_norm")){
+            problem = "draft layer: unknown draft format";
             return false;
         }
         for(const TensorInfo& t : shape.tensors){
             if(!t.expert || t.dimCount < 3 || (int)t.dims[2] == draftExpertCount()) continue;
             problem = "the draft layer has " + std::to_string(t.dims[2]) + " experts and this model " + std::to_string(expertCount);
+            return false;
+        }
+        const TensorInfo* joinedProj = raw.empty() ? nullptr : findTensor(shape, raw + "nextn.eh_proj.weight");
+        if(joinedProj && ((int)joinedProj->dims[0] != 2 * hidden || (int)joinedProj->dims[1] != hidden)){
+            problem = "the draft layer has hidden " + std::to_string(joinedProj->dims[1]) + " and this model " + std::to_string(hidden);
             return false;
         }
         const TensorInfo* embedProj = findTensor(shape, "draft.embed_proj");
@@ -3614,10 +3626,20 @@ struct GpuModel {
             problem = "draft layer: cannot open " + path;
             return false;
         }
+        auto named = [&](const std::string& name) -> std::string {
+            if(raw.empty()) return name;
+            if(name == "draft.embed_norm") return raw + "nextn.enorm.weight";
+            if(name == "draft.hidden_norm") return raw + "nextn.hnorm.weight";
+            if(name == "draft.out_hc_norm") return raw + "nextn.hc_head_norm.weight";
+            if(name == "draft.out_hc_down") return raw + "nextn.hc_head_down.weight";
+            if(name == "draft.out_hc_up") return raw + "nextn.hc_head_up.weight";
+            if(name.rfind("blk.0.", 0) == 0) return raw + name.substr(6);
+            return name;
+        };
         auto upload = [&](const std::string& name, const TensorInfo** info) -> uint64_t {
-            const TensorInfo* t = findTensor(shape, name);
+            const TensorInfo* t = findTensor(shape, named(name));
             if(!t){
-                if(problem.empty()) problem = "draft layer is missing " + name;
+                if(problem.empty()) problem = "draft layer is missing " + named(name);
                 return 0;
             }
             std::vector<uint8_t> bytes((size_t)t->bytes);
@@ -3650,8 +3672,47 @@ struct GpuModel {
             allocations.push_back(ptr);
             return ptr;
         };
+        auto halfSlice = [&](const std::string& name, int firstRow, int rowCount, int firstCol, int colCount, GpuMatrix& m) {
+            const TensorInfo* t = findTensor(shape, named(name));
+            if(!t || !knownType(t->type)){
+                if(problem.empty()) problem = "draft layer is missing " + named(name);
+                return;
+            }
+            int cols = (int)t->dims[0];
+            int rows = (int)(t->elements / t->dims[0]);
+            if(rowCount < 0) rowCount = rows - firstRow;
+            if(colCount < 0) colCount = cols - firstCol;
+            if(firstRow + rowCount > rows || firstCol + colCount > cols){
+                if(problem.empty()) problem = "unexpected shape of " + named(name);
+                return;
+            }
+            uint64_t inRow = rowBytes(t->type, cols);
+            std::vector<uint8_t> bytes((size_t)(inRow * rowCount));
+            _fseeki64(f, (int64_t)(t->offset + inRow * firstRow), SEEK_SET);
+            if(fread(bytes.data(), 1, bytes.size(), f) != bytes.size()){
+                if(problem.empty()) problem = "draft layer: cannot load " + named(name);
+                return;
+            }
+            std::vector<float> row((size_t)cols);
+            std::vector<uint16_t> half((size_t)rowCount * colCount);
+            for(int r = 0; r < rowCount; r++){
+                dequantRow(t->type, bytes.data() + (uint64_t)r * inRow, row.data(), cols);
+                for(int c = 0; c < colCount; c++){
+                    uint32_t bits;
+                    memcpy(&bits, &row[firstCol + c], 4);
+                    bits += 0x7FFF + ((bits >> 16) & 1);
+                    half[(size_t)r * colCount + c] = (uint16_t)(bits >> 16);
+                }
+            }
+            m.type = 30;
+            m.cols = colCount;
+            m.rows = rowCount;
+            m.stride = (uint64_t)colCount * 2;
+            m.data = grabbed(half.size() * 2);
+            if(m.data) cudaLink().copyUp(m.data, half.data(), half.size() * 2);
+        };
 
-        const TensorInfo* normInfo = findTensor(shape, "draft.embed_norm");
+        const TensorInfo* normInfo = findTensor(shape, named("draft.embed_norm"));
         if(normInfo && normInfo->elements == (uint64_t)hidden){
             std::vector<float> wide((size_t)hcWidth);
             _fseeki64(f, (int64_t)normInfo->offset, SEEK_SET);
@@ -3662,18 +3723,30 @@ struct GpuModel {
         }
         draftHiddenNorm = upload("draft.hidden_norm", nullptr);
         draftOutNorm = upload("draft.out_hc_norm", nullptr);
-        matrix("draft.embed_proj", draftEmbedProj);
-        matrix("draft.hidden_proj", draftHiddenProj);
-        matrix("draft.out_hc_down", draftOutDown);
-        matrix("draft.out_hc_up", draftOutUp);
-
         draft.attention = true;
         const char* halves[2] = {"hc_attn_", "hc_ffn_"};
-        for(int h = 0; h < 2; h++){
-            draft.hcNorm[h] = upload(std::string("blk.0.") + halves[h] + "norm.weight", nullptr);
-            matrix(std::string("blk.0.") + halves[h] + "down.weight", draft.hcDown[h]);
-            matrix(std::string("blk.0.") + halves[h] + "up.weight", draft.hcUp[h]);
-            matrix(std::string("blk.0.") + halves[h] + "inject.weight", draft.hcInject[h]);
+        if(raw.empty()){
+            matrix("draft.embed_proj", draftEmbedProj);
+            matrix("draft.hidden_proj", draftHiddenProj);
+            matrix("draft.out_hc_down", draftOutDown);
+            matrix("draft.out_hc_up", draftOutUp);
+            for(int h = 0; h < 2; h++){
+                draft.hcNorm[h] = upload(std::string("blk.0.") + halves[h] + "norm.weight", nullptr);
+                matrix(std::string("blk.0.") + halves[h] + "down.weight", draft.hcDown[h]);
+                matrix(std::string("blk.0.") + halves[h] + "up.weight", draft.hcUp[h]);
+                matrix(std::string("blk.0.") + halves[h] + "inject.weight", draft.hcInject[h]);
+            }
+        } else {
+            halfSlice("blk.0.nextn.eh_proj.weight", 0, -1, 0, hidden, draftEmbedProj);
+            halfSlice("blk.0.nextn.eh_proj.weight", 0, -1, hidden, hidden, draftHiddenProj);
+            halfSlice("draft.out_hc_down", 0, -1, 0, -1, draftOutDown);
+            halfSlice("draft.out_hc_up", 0, -1, 0, -1, draftOutUp);
+            for(int h = 0; h < 2; h++){
+                draft.hcNorm[h] = upload(std::string("blk.0.") + halves[h] + "norm.weight", nullptr);
+                halfSlice(std::string("blk.0.") + halves[h] + "down_inject.weight", 0, hcRank, 0, -1, draft.hcDown[h]);
+                halfSlice(std::string("blk.0.") + halves[h] + "down_inject.weight", hcRank, hcCount, 0, -1, draft.hcInject[h]);
+                halfSlice(std::string("blk.0.") + halves[h] + "up.weight", 0, -1, 0, -1, draft.hcUp[h]);
+            }
         }
         matrix("blk.0.attn_q.weight", draft.query);
         matrix("blk.0.attn_k.weight", draft.key);
@@ -3685,8 +3758,13 @@ struct GpuModel {
         draft.keyNorm = upload("blk.0.attn_k_norm.weight", nullptr);
         draft.indexQueryNorm = upload("blk.0.indexer.q_norm.weight", nullptr);
         draft.indexKeyNorm = upload("blk.0.indexer.k_norm.weight", nullptr);
-        matrix("blk.0.ffn_gate_inp.weight", draft.router);
-        matrix("blk.0.ffn_gate_inp_shexp.weight", draft.sharedScalar);
+        if(raw.empty()){
+            matrix("blk.0.ffn_gate_inp.weight", draft.router);
+            matrix("blk.0.ffn_gate_inp_shexp.weight", draft.sharedScalar);
+        } else {
+            halfSlice("blk.0.ffn_gate_inp.weight", 0, -1, 0, -1, draft.router);
+            halfSlice("blk.0.ffn_gate_inp_shexp.weight", 0, -1, 0, -1, draft.sharedScalar);
+        }
         matrix("blk.0.ffn_gate_shexp.weight", draft.sharedGate);
         matrix("blk.0.ffn_up_shexp.weight", draft.sharedUp);
         matrix("blk.0.ffn_down_shexp.weight", draft.sharedDown);

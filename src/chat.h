@@ -15,6 +15,7 @@ struct ChatOptions {
     bool hy = false;
     bool glm = false;
     bool ink = false;
+    bool lfm = false;
 };
 
 struct ToolCall {
@@ -748,7 +749,79 @@ inline bool renderInk(const Json& messages, const Json& tools, const ChatOptions
     return true;
 }
 
+inline bool renderLfm(const Json& messages, const Json& tools, const ChatOptions& options, std::string& prompt, std::string& error) {
+    if(messages.kind != JSON_LIST || messages.items.empty()){
+        error = "No messages provided.";
+        return false;
+    }
+    const std::vector<Json>& list = messages.items;
+    prompt = "<|startoftext|>";
+    std::string system;
+    size_t first = 0;
+    if(list[0]["role"].str() == "system" || list[0]["role"].str() == "developer"){
+        if(!renderContent(list[0]["content"], true, system, error)) return false;
+        first = 1;
+    }
+    std::string lines;
+    for(size_t t = 0; tools.kind == JSON_LIST && t < tools.items.size(); t++){
+        const Json& fn = tools.items[t].has("function") ? tools.items[t]["function"] : tools.items[t];
+        if(fn["defer_loading"].truthy(false)) continue;
+        std::string one = "{";
+        for(const auto& field : fn.fields){
+            if(field.first == "defer_loading") continue;
+            one += (one.size() > 1 ? ", " : "") + quotePython(field.first) + ": " + dumpPython(field.second);
+        }
+        lines += (lines.empty() ? "" : "\n") + one + "}";
+    }
+    if(!lines.empty()) system += (system.empty() ? "" : "\n\n") + std::string("<tools>\n") + lines + "\n</tools>";
+    if(!system.empty()) prompt += "<|im_start|>system\n" + system + "<|im_end|>\n";
+    size_t lastUser = std::string::npos;
+    for(size_t i = first; i < list.size(); i++) if(list[i]["role"].str() == "user") lastUser = i;
+    bool keepAll = options.keepThinking.value_or(false);
+    for(size_t i = first; i < list.size(); i++){
+        const Json& message = list[i];
+        std::string role = message["role"].str();
+        std::string content;
+        if(!renderContent(message["content"], false, content, error)) return false;
+        if(role == "tool"){
+            prompt += "<|im_start|>tool\n";
+            prompt += content.find("<tool_response>") != std::string::npos ? content : "<tool_response>\n" + content + "\n</tool_response>";
+            prompt += "<|im_end|>\n";
+            continue;
+        }
+        if(role != "assistant"){
+            prompt += "<|im_start|>" + role + "\n" + content + "<|im_end|>\n";
+            continue;
+        }
+        prompt += "<|im_start|>assistant\n";
+        bool keep = keepAll || lastUser == std::string::npos || i > lastUser;
+        std::string thinking = message["reasoning_content"].str();
+        if(keep){
+            if(!thinking.empty()) prompt += "<think>" + thinking + "</think>";
+            else if(content.find("</think>") == std::string::npos) prompt += "<think></think>";
+        } else {
+            size_t close = content.rfind("</think>");
+            if(close != std::string::npos) content = trimText(content.substr(close + 8));
+            content = "<think></think>" + content;
+        }
+        prompt += content;
+        const Json& calls = message["tool_calls"];
+        for(size_t c = 0; calls.kind == JSON_LIST && c < calls.items.size(); c++){
+            const Json& call = calls.items[c].has("function") ? calls.items[c]["function"] : calls.items[c];
+            Json arguments = call["arguments"];
+            if(arguments.kind == JSON_TEXT && !trimText(arguments.text).empty()) arguments = parseJson(arguments.text);
+            prompt += (c > 0 ? "\n\n" : "") + std::string("<tool_call>\n<function=") + call["name"].str() + ">\n";
+            for(const auto& field : arguments.fields) prompt += "<parameter=" + field.first + ">\n" + (field.second.kind == JSON_TEXT ? field.second.text : dumpPython(field.second)) + "\n</parameter>\n";
+            prompt += "</function>\n</tool_call>";
+        }
+        prompt += "<|im_end|>\n";
+    }
+    if(options.generation) prompt += options.thinking.value_or(true) ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>";
+    return true;
+}
+
 inline bool renderChat(const Json& messages, const Json& tools, const ChatOptions& options, std::string& prompt, std::string& error) {
+    if(options.lfm) return renderLfm(messages, tools, options, prompt, error);
     if(options.ink) return renderInk(messages, tools, options, prompt, error);
     if(options.glm) return renderGlm(messages, tools, options, prompt, error);
     if(options.hy) return renderHy(messages, tools, options, prompt, error);

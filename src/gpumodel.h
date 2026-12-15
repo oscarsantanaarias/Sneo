@@ -29,6 +29,7 @@ struct GpuMatrix {
 #include "hy4.h"
 #include "glm5.h"
 #include "ink.h"
+#include "lfm3.h"
 #include "safetensors.h"
 
 inline std::atomic<bool> stopLoading{false};
@@ -323,6 +324,10 @@ struct GpuModel {
     std::vector<InkLayer> inkLayers;
     std::vector<InkRun> inkRuns;
     int inkTop = 0;
+    bool lfm = false;
+    LfmShape lfmShape;
+    LfmBuffers lfmBuffers;
+    std::vector<LfmLayer> lfmLayers;
     FrontLink* remote = nullptr;
     std::vector<float> frontStack;
     // en el nodo del pool: cada parte de filas lista sale apenas se copia de la tarjeta
@@ -659,7 +664,7 @@ struct GpuModel {
         seer.close();
         vramBudget.close();
         processVram.close();
-        if(ready && !hy4 && !glm && !ink) saveHeat();
+        if(ready && !hy4 && !glm && !ink && !lfm) saveHeat();
         if(ready && (hy4 || glm)) hySaveHeat();
         if(hy4 || glm) hyStopUploads();
         if(helper.context) closeHelper();
@@ -1143,6 +1148,11 @@ struct GpuModel {
     void inkLayerRun(int l, int r, uint64_t h, uint64_t next, int count, int boundary, int n, bool messages);
     bool inkChunk(const int* ids, const int* positions, int n, bool last);
     std::vector<float> forwardInk(const std::vector<int>& ids, const std::vector<int>& positions);
+    bool loadLfm(const std::string& path, int threads);
+    void lfmReset();
+    bool moveLfm(int slot, bool keep);
+    bool lfmChunk(const int* ids, const int* positions, int n, bool last);
+    std::vector<float> forwardLfm(const std::vector<int>& ids, const std::vector<int>& positions);
     void gemmaPack(uint64_t input, int count, PackedInput& packed);
     void gemmaExpertRows(const GpuMatrix& m, uint64_t expertBytes, int perToken, uint64_t input, PackedInput& packed, uint64_t output, int slots);
     int gemmaSplits(const GemmaLayer& L, int n, int top);
@@ -1170,6 +1180,7 @@ struct GpuModel {
         if(file.arch == "hy_v4_flash") return loadHy4(path, threads);
         if(file.arch == "glm5-next") return loadGlm(path, threads);
         if(file.arch == "inkling2_loop") return loadInk(path, threads);
+        if(file.arch == "lfm3") return loadLfm(path, threads);
         dense = file.arch == "qwen35";
         if(dense) residual = false;
         if(endLayer <= 0 || endLayer > (int)file.layers) endLayer = (int)file.layers;
@@ -2970,6 +2981,10 @@ struct GpuModel {
             inkReset();
             return;
         }
+        if(lfm){
+            lfmReset();
+            return;
+        }
         if(!ready || !useCuda()) return;
         if(remote) remote->state(STATE_RESET, 0);
         for(int l = firstLayer; l < endLayer; l++){
@@ -4159,7 +4174,7 @@ struct GpuModel {
     std::vector<int> draftPropose(int token, int most) {
         if(gemma) return gemmaPropose(token, most);
         if(hy4) return hyPropose(token, most);
-        if(glm || ink) return {};
+        if(glm || ink || lfm) return {};
         settleTail();
         std::vector<int> drafts;
         if(!drafting || draftPendingAt < 0 || most <= 0) return drafts;
@@ -7022,6 +7037,7 @@ struct GpuModel {
         if(hy4) return moveHy4(slot, keep);
         if(glm) return moveGlm(slot, keep);
         if(ink) return moveInk(slot, keep);
+        if(lfm) return moveLfm(slot, keep);
         if(!ready || slot < 0 || slot >= 4 || !useCuda()) return false;
         settleTail();
         if(!keep && !snapshots[slot] && !hostSnapshots[slot]) return false;
@@ -7092,6 +7108,7 @@ struct GpuModel {
         if(hy4) return forwardHy4(ids, positions);
         if(glm) return forwardGlm(ids, positions);
         if(ink) return forwardInk(ids, positions);
+        if(lfm) return forwardLfm(ids, positions);
         settleTail();
         std::vector<float> logits;
         if(!ready || ids.empty() || ids.size() != positions.size()) return logits;
@@ -7321,3 +7338,4 @@ struct GpuModel {
 #include "hy4draft.h"
 #include "glm5run.h"
 #include "inkrun.h"
+#include "lfm3run.h"

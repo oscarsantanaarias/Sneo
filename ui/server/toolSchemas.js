@@ -66,6 +66,9 @@ const defs = [
   def('parallel_agents', 'Launch up to 5 subagents in parallel with different roles to review/explore the project', {project: S, task: S, agents: [{type: 'array', items: {type: 'object', properties: {name: {type: S}, role: {type: S}}}}]}, ['task']),
   def('orchestrate', 'Multi-agent orchestrator for BIG tasks: a planner (big model) splits the task into up to 15 subtasks, worker subagents (small model) run in parallel waves, then a synthesis merges everything. Use for large audits, building big features, reverse-engineering swarms, or wide research. mode = audit | build | reverse | research | auto.', {project: S, task: S, mode: S, maxAgents: {type: 'number'}}, ['task']),
   def('plugin_list', 'List installed plugins (external MCP servers) and the extra tools they expose', {}),
+  def('use_skill', 'Read an installed skill: expert instructions (for example how to design a web UI that does not look generic). Without file it returns the SKILL.md instructions and the list of its files; with file it returns that reference file', {name: S, file: S}, ['name']),
+  def('skill_install', 'Install agent skills from a GitHub repository link (every SKILL.md folder in it), e.g. https://github.com/owner/repo', {url: S}, ['url']),
+  def('skill_remove', 'Remove an installed skill by name', {name: S}, ['name']),
   def('plugin_reload', 'Reconnect the plugins declared in data/plugins.json (after adding or editing a server)', {}),
   def('vector_remember', 'Save a piece of text into long-term semantic (vector) memory so it can be recalled later by meaning', {text: S, tags: [{type: 'array', items: {type: S}}]}, ['text']),
   def('vector_recall', 'Search the semantic (vector) memory by meaning and return the most similar saved items', {query: S, k: N}, ['query']),
@@ -84,6 +87,6 @@ const defs = [
 
 export const toolSchemas = defs;
 
-const subAgentNames = ['list_files', 'read_file', 'read_range', 'search_files', 'glob', 'grep', 'ghidra', 'ida', 're_index', 're_search', 're_map', 'pc_search', 'web_search', 'web_fetch', 'sandbox_run', 'git_status', 'git_diff', 'context_index', 'context_get', 'context_pick', 'context_read', 'codebase_search', 'memory_search', 'memory_list'];
+const subAgentNames = ['list_files', 'read_file', 'read_range', 'search_files', 'glob', 'grep', 'ghidra', 'ida', 're_index', 're_search', 're_map', 'pc_search', 'web_search', 'web_fetch', 'sandbox_run', 'git_status', 'git_diff', 'context_index', 'context_get', 'context_pick', 'context_read', 'codebase_search', 'memory_search', 'memory_list', 'use_skill'];
 
 export const subAgentToolSchemas = defs.filter(item => subAgentNames.includes(item.function.name));

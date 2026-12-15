@@ -4,14 +4,16 @@ import path from 'path';
 import { once } from 'events';
 
 const repos = [
-  {repo: 'ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF', family: 'Qwen3.8 Flash Next', kind: 'Coder', arch: 'qwen4exp', tuned: true},
-  {repo: 'ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF', family: 'Qwen3.8 Flash Next', kind: 'General', arch: 'qwen4exp', tuned: true},
-  {repo: 'unsloth/Qwen3.8-Flash-Next-GGUF', family: 'Qwen3.8 Flash Next', kind: 'General', arch: 'qwen4exp', tuned: false, base: 'Qwen3.8-Flash-Next-'},
+  {repo: 'ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF', family: 'Qwen3.8 Flash Next', kind: 'Coder', arch: 'qwen4exp', tuned: true, sneoDraft: true},
+  {repo: 'ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF', family: 'Qwen3.8 Flash Next', kind: 'General', arch: 'qwen4exp', tuned: true, sneoDraft: true},
+  {repo: 'unsloth/Qwen3.8-Flash-Next-GGUF', family: 'Qwen3.8 Flash Next', kind: 'General', arch: 'qwen4exp', tuned: false, base: 'Qwen3.8-Flash-Next-', sneoDraft: true},
+  {repo: 'unsloth/Qwen4-35B-A3B-GGUF', family: 'Qwen4 35B-A3B', kind: 'General', arch: 'qwen4exp', tuned: false, base: 'Qwen4-35B-A3B-', sub: 'Qwen4-35B-A3B', mtp: true},
   {repo: 'unsloth/Qwen3.6-35B-A3B-GGUF', family: 'Qwen3.6 35B-A3B', kind: 'General', arch: 'qwen35moe', tuned: false, base: 'Qwen3.6-35B-A3B-'}
 ];
 const knownTypes = new Set([0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 39, 42]);
 const valueSizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8};
 const gb = 1024 ** 3;
+const sneoDraftBytes = 889036800;
 
 let catalog = null;
 let stopper = null;
@@ -34,7 +36,8 @@ const readCatalog = async () => {
 
   const options = [];
 
-  for(const {repo, family, kind, arch, tuned, base} of repos){
+  for(const {repo, family, kind, arch, tuned, base, sub, sneoDraft, mtp} of repos){
+    const placed = (from) => sub ? path.posix.join(sub, from) : from;
     const info = await hubJson(`https://huggingface.co/api/models/${repo}`);
     const tree = await hubJson(`https://huggingface.co/api/models/${repo}/tree/${info.sha}?recursive=1`);
     const groups = new Map();
@@ -55,20 +58,25 @@ const readCatalog = async () => {
       }
 
       const id = `${repo}:${quant}`;
-      const group = groups.get(id) || {id, repo, revision: info.sha, family, kind, arch, tuned, quant, label: `${kind} ${quant}`, files: [], total: 0};
-      group.files.push({path: entry.path, name, size: entry.size || entry.lfs?.size || 0, oid: entry.lfs?.oid || entry.oid || ''});
+      const group = groups.get(id) || {id, repo, revision: info.sha, family, kind, arch, tuned, sneoDraft, quant, label: `${kind} ${quant}`, files: [], total: 0};
+      group.files.push({path: placed(entry.path), from: entry.path, name, size: entry.size || entry.lfs?.size || 0, oid: entry.lfs?.oid || entry.oid || ''});
       group.total += entry.size || entry.lfs?.size || 0;
       groups.set(id, group);
     }
 
     const readers = tree.filter(entry => entry.type === 'file' && /^mmproj.*\.gguf$/i.test(path.posix.basename(entry.path || '')));
     const reader = [/bf16/i, /(^|[^b])f16/i, /f32/i].map(kind => readers.find(entry => kind.test(path.posix.basename(entry.path)))).find(Boolean);
+    const drafts = tree.filter(entry => entry.type === 'file' && /^mtp.*\.gguf$/i.test(path.posix.basename(entry.path || '')));
+    const draft = drafts.find(entry => /q8_0/i.test(entry.path)) || drafts[0];
 
     for(const group of groups.values()){
       group.files.sort((a, b) => a.name.localeCompare(b.name));
       if(reader && arch === 'qwen4exp'){
         const name = path.posix.basename(reader.path);
         group.reader = {path: path.posix.join(path.posix.dirname(group.files[0].path), name), from: reader.path, name, size: reader.size || reader.lfs?.size || 0, oid: reader.lfs?.oid || reader.oid || ''};
+      }
+      if(draft && mtp){
+        group.draft = {path: placed(draft.path), from: draft.path, name: path.posix.basename(draft.path), size: draft.size || draft.lfs?.size || 0, oid: draft.lfs?.oid || draft.oid || ''};
       }
       options.push(group);
     }
@@ -114,6 +122,7 @@ const engineInfo = async (baseUrl) => {
   return {
     folder: models.folder || '',
     architectures: Array.isArray(models.architectures) ? models.architectures : ['qwen4exp'],
+    sneoDraft: models.sneoDraft === true,
     ramTotal: Number(stats.ramTotal) || 0,
     vramTotal: Number(stats.gpu?.vramTotal) || 0
   };
@@ -168,6 +177,10 @@ export const modelCatalog = async (baseUrl) => {
     const needed = option.total - present - shared;
     const readerThere = !option.reader || !facts.folder || [path.join(facts.folder, ...option.reader.path.split('/')), path.join(facts.folder, option.reader.name)].some(place => fs.existsSync(place) && fs.statSync(place).size === option.reader.size);
     const readerNeeded = readerThere ? 0 : option.reader.size;
+    const draftThere = !option.draft || local.get(option.draft.name.toLowerCase())?.size === option.draft.size;
+    const draftNeeded = option.sneoDraft
+      ? facts.sneoDraft ? 0 : sneoDraftBytes
+      : draftThere ? 0 : option.draft.size;
     return {
       id: option.id,
       label: option.label,
@@ -183,7 +196,9 @@ export const modelCatalog = async (baseUrl) => {
       shared,
       needed,
       readerNeeded,
-      diskOk: needed + readerNeeded <= Math.max(0, diskFree - 2 * gb),
+      draftNeeded,
+      draftApart: !!option.sneoDraft,
+      diskOk: needed + readerNeeded + (option.sneoDraft ? 0 : draftNeeded) <= Math.max(0, diskFree - 2 * gb),
       ratio,
       runs:
         ratio <= 1 ? 'Runs from memory' :
@@ -383,11 +398,11 @@ const fetchFile = async (url, file, target, signal) => {
   await fsp.rename(part, target);
 };
 
-const runDownload = async (option, folder, baseUrl) => {
+const runDownload = async (option, folder, baseUrl, part) => {
   const options = await readCatalog();
   const signal = stopper.signal;
   const link = (file) => `https://huggingface.co/${option.repo}/resolve/${option.revision}/${(file.from || file.path).split('/').map(encodeURIComponent).join('/')}`;
-  const files = option.reader ? [...option.files, option.reader] : option.files;
+  const files = part === 'draft' ? [option.draft] : [...option.files, option.reader, option.draft].filter(Boolean);
   job = {state: 'checking', id: option.id, label: option.label, file: option.files[0].name, done: 0, total: files.reduce((sum, file) => sum + file.size, 0), speed: 0, problem: '', note: 'checking the model header'};
 
   await checkHeader(link(option.files[0]), option.arch, signal);
@@ -400,7 +415,7 @@ const runDownload = async (option, folder, baseUrl) => {
     job.file = file.name;
 
     const there = await fsp.stat(target).catch(() => null);
-    const above = file === option.reader ? await fsp.stat(path.join(folder, file.name)).catch(() => null) : null;
+    const above = file === option.reader || file === option.draft ? await fsp.stat(path.join(folder, file.name)).catch(() => null) : null;
 
     if((there && there.size === file.size) || (above && above.size === file.size)){
       job.done += file.size;
@@ -428,7 +443,7 @@ const runDownload = async (option, folder, baseUrl) => {
   await fetch(`${baseUrl}/api/models/scan`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({dir: folder}), signal: AbortSignal.timeout(30000)}).catch(() => {});
 };
 
-export const startDownload = async (id, baseUrl) => {
+export const startDownload = async (id, baseUrl, part) => {
   if(['checking', 'downloading'].includes(job.state)){
     throw new Error(`${job.label} is already downloading`);
   }
@@ -447,7 +462,17 @@ export const startDownload = async (id, baseUrl) => {
   }
 
   stopper = new AbortController();
-  runDownload(option, facts.folder, baseUrl).catch(e => {
+  if(part === 'draft' && option.sneoDraft){
+    const res = await fetch(`${baseUrl}/api/prepare/draft`, {method: 'POST', signal: AbortSignal.timeout(10000)});
+    if(!res.ok) throw new Error(`the engine answered ${res.status} to the draft request`);
+    return {...job, note: 'Sneo is downloading and building the draft layer, the model menu shows how it goes'};
+  }
+
+  if(part === 'draft' && !option.draft){
+    throw new Error('this model has no draft layer');
+  }
+
+  runDownload(option, facts.folder, baseUrl, part).catch(e => {
     job.speed = 0;
     job.state = stopper?.signal.aborted ? 'paused' : 'error';
     job.problem = stopper?.signal.aborted ? '' : e.message;

@@ -391,15 +391,6 @@ export const parseDirectIntent = (text, project) => {
     return {tool: 'read_file', args: {project: cleanProject, file: readMatch[1]}};
   }
 
-  const writeMatch = source.match(/\b(?:create|make|write|crea|haz|escribe)\b[\s\S]*?\b(?:file|archivo)\s+(?:called|named|llamado|de nombre)?\s*[`"']?([^\s`"']+)[`"']?[\s\S]*?\b(?:inside|with|containing|dentro|contenido|con)\b\s*[:=-]?\s*[`"']?([\s\S]+?)[`"']?$/i);
-
-  if(writeMatch){
-    return {
-      tool: 'write_file',
-      args: {project: cleanProject, file: writeMatch[1], content: writeMatch[2].trim()}
-    };
-  }
-
   return null;
 };
 
@@ -426,7 +417,8 @@ const brokenToolRe = new RegExp('^\\s*(?:CALLED:\\s*)?(?:<\\/?\\s*(?:' + [...TOO
 
 const hasBrokenToolCall = (text) => {
   const source = String(text || '');
-  return /<\/?tool_call>|<function\s*=|<parameter\s*=|^\s*\{\s*"tool"\s*:|"arguments"\s*:\s*[{"]|<\s*(?:file_created|create_file|new_file|save_file|write_file)\s+[a-z]+\s*=/im.test(source) || brokenToolRe.test(source);
+  const spoken = isKnownTool(source.replace(/```[^\n]*\n?/g, '').trim().split(/\s/)[0]);
+  return spoken || /<\/?tool_call>|<function\s*=|<parameter\s*=|^\s*\{\s*"tool"\s*:|"arguments"\s*:\s*[{"]|<\s*(?:file_created|create_file|new_file|save_file|write_file)\s+[a-z]+\s*=/im.test(source) || brokenToolRe.test(source);
 };
 
 const toolJsonFixMessage = `
@@ -970,10 +962,22 @@ export const detectBuildIntent = (message, project = '') => {
 
 export const codeBlocksOf = (text) => {
   return [...String(text || '').matchAll(/```([^\n`]*)\n([\s\S]*?)```/g)]
-    .map(match => ({raw: match[0], info: match[1].trim(), code: match[2].replace(/\s+$/, ''), at: match.index}))
+    .map(match => {
+      const code = match[2].replace(/\s+$/, '');
+      const spoken = code.match(/^\s*write_file\s+["'`]?([\w.\-\/\\]+\.[a-z0-9]{1,6})["'`]?[ \t]*\n?/i);
+      let args = null;
+      try { args = /^\s*\{/.test(code) ? JSON.parse(code) : null; } catch(e) {}
+      const asArgs = args?.arguments && typeof args.arguments === 'object' ? args.arguments : args;
+      if(typeof asArgs?.file === 'string' && typeof asArgs?.content === 'string'){
+        return {raw: match[0], info: match[1].trim(), code: asArgs.content, file: asArgs.file, at: match.index};
+      }
+      return spoken
+        ? {raw: match[0], info: match[1].trim(), code: code.slice(spoken[0].length), file: spoken[1], at: match.index}
+        : {raw: match[0], info: match[1].trim(), code, at: match.index};
+    })
     .filter(block => block.code.trim().length > 40)
     .filter(block => !decompiledCode.test(block.code))
-    .filter(block => !/^(bash|sh|shell|zsh|cmd|bat|powershell|ps1|pwsh|console|terminal|text|txt|plaintext|output|log|diff)$/i.test(block.info.split(/[\s:{]/)[0]));
+    .filter(block => block.file || !/^(bash|sh|shell|zsh|cmd|bat|powershell|ps1|pwsh|console|terminal|text|txt|plaintext|output|log|diff)$/i.test(block.info.split(/[\s:{]/)[0]));
 };
 
 const blockName = (block, blocks, answer, message, used) => {
@@ -989,7 +993,8 @@ const blockName = (block, blocks, answer, message, used) => {
       ? html.match(/<script[^>]+src=["']([^"':]+\.js)["']/i)?.[1]
       : '';
   const asked = [...String(message || '').matchAll(/([\w.\/\\-]+\.([a-z0-9]{1,6}))\b/gi)].find(item => item[2].toLowerCase() === extension)?.[1];
-  const named = block.info.match(/([\w.\-\/\\]*[\w-]\.[a-z0-9]{1,6})/i)?.[1]
+  const named = block.file
+    || block.info.match(/([\w.\-\/\\]*[\w-]\.[a-z0-9]{1,6})/i)?.[1]
     || block.code.split('\n')[0].match(/^\s*(?:<!--|\/\/|\/\*|#|--)\s*([\w.\-\/\\]+\.[a-z0-9]{1,6})\s*(?:-->|\*\/)?\s*$/i)?.[1]
     || [...before.matchAll(/([\w.\-\/\\]*[\w-]\.([a-z0-9]{1,6}))/gi)].map(item => item[1]).find(fits)
     || (fits(linked) ? linked : '')
@@ -1384,6 +1389,9 @@ Do not delete files unless the user clearly asks.
 
     // un chat viejo puede traer razonamiento guardado como respuesta: al modelo vuelve solo lo que contesto
     let pastText = item.role === 'assistant' ? withoutThinking(item.content) || item.content : item.content;
+    if(item.role === 'assistant' && hasBrokenToolCall(pastText)){
+      pastText = '[Previous assistant reply omitted: it wrote a tool name as text instead of calling the tool.]';
+    }
     if(item.role === 'assistant' && missingToolsPattern.test(String(pastText || ''))){
       pastText = '[Previous assistant reply omitted: mistakenly claimed file/command tools were missing. Full toolset is active.]';
     }
@@ -1750,7 +1758,8 @@ Do not delete files unless the user clearly asks.
     let text = answer;
 
     for(const block of blocks){
-      const name = blockName(block, blocks, answer, message, used);
+      const picked = blockName(block, blocks, answer, message, used);
+      const name = picked.toLowerCase().startsWith(`${String(target).toLowerCase()}/`) ? picked.slice(String(target).length + 1) : picked;
       const file = buildIntent.folder ? `${buildIntent.folder.replace(/[\\/]+$/, '')}/${name}` : name;
       used.add(name.toLowerCase());
 
@@ -2029,7 +2038,7 @@ Do not delete files unless the user clearly asks.
         return endRun(await saveCodeBlocks(answer, codeBlocks));
       }
 
-      if(mode !== 'plan' && toolResults.length === 0 && announcesWork(answer) && announceRetries < 2){
+      if(mode !== 'plan' && (buildIntent || asksForTool) && toolResults.length === 0 && announcesWork(answer) && announceRetries < 2){
         announceRetries++;
         onEvent?.({type: 'tool', tool: 'you announced work but did nothing, act now'});
         messages.push({role: 'assistant', content: answer});

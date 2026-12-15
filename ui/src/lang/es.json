@@ -604,6 +604,8 @@
   "The picture reader lets the model see pictures when Vision is on in Settings": "El lector de imágenes deja que el modelo vea imágenes cuando Visión está encendida en Ajustes",
   "Starting...": "Iniciando...",
   "Get picture reader {0}": "Conseguir el lector de imágenes {0}",
+  "The draft layer guesses the next words so the model writes faster": "La capa borrador adivina las siguientes palabras para que el modelo escriba más rápido",
+  "Get draft {0}": "Conseguir el borrador {0}",
   "Installed": "Instalado",
   "Needs {0} free on the disk": "Necesita {0} libres en el disco",
   "Not enough disk": "No hay espacio en el disco",
@@ -662,7 +664,7 @@
   "From {0}": "De {0}",
   "Send this answer to another agent": "Mandar esta respuesta a otro agente",
   "Send to...": "Mandar a...",
-  "Message {0}...": "Mensaje para {0}...",
+  "Message {0}...": "Hablarle a {0}...",
   "{0} is still answering, wait or stop it first.": "{0} todavía está respondiendo, espera o detenlo primero.",
   "Pick the model this agent answers with first.": "Primero elige el modelo con el que responde este agente.",
   "The models could not be saved, look at the Models tab.": "No se pudieron guardar los modelos, mira la pestaña Modelos.",
@@ -819,8 +821,7 @@
   "Load its model first": "Primero carga su modelo",
   "The model of {0} is not loaded yet. Load it in Agents, Models.": "El modelo de {0} todavía no está cargado. Cárgalo en Agentes, Modelos.",
   "Load the models of these agents first": "Primero carga los modelos de estos agentes",
-  "Load the models of the team first, in Models": "Primero carga los modelos del equipo, en Modelos"
-,
+  "Load the models of the team first, in Models": "Primero carga los modelos del equipo, en Modelos",
   "Opening the model": "Abriendo el modelo",
   "Building the GPU kernels": "Armando los kernels de la GPU",
   "Reading the weights into video memory": "Leyendo los pesos a la memoria de video",
@@ -969,5 +970,6 @@
   "When enabled, parallel_agents and orchestrate can edit files and run commands with your workspace permissions.": "Cuando está activado, parallel_agents y orchestrate pueden editar archivos y ejecutar comandos con los mismos permisos de tu workspace.",
   "Load second only": "Cargar solo el segundo",
   "Stop this subagent": "Parar este subagente",
-  "Message {0}...": "Hablarle a {0}..."
+  "Delete these {0} items?": "¿Borrar estos {0} elementos?",
+  "Delete {0} items": "Borrar {0} elementos"
 }

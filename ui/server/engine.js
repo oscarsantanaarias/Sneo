@@ -526,7 +526,7 @@ router.get('/download', (req, res) => {
 
 router.post('/download', async (req, res) => {
   try {
-    return res.status(200).json(await startDownload(String(req.body?.id || ''), await engineBase()));
+    return res.status(200).json(await startDownload(String(req.body?.id || ''), await engineBase(), req.body?.part === 'draft' ? 'draft' : ''));
   } catch(e) {
     return res.status(400).json({message: e.message});
   }

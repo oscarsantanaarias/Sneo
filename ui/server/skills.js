@@ -79,11 +79,12 @@ export const useSkill = async ({name, file} = {}) => {
     if(!target.startsWith(skill.folder + path.sep) || !existsSync(target)){
       return {error: `The skill "${skill.name}" has no file "${file}"`, files: await filesOf(skill.folder)};
     }
-    const content = await readFile(target, 'utf8');
-    return {skill: skill.name, file, content: content.slice(0, largestRead), cut: content.length > largestRead};
+    const content = (await readFile(target, 'utf8')).replaceAll('<skill-dir>', skill.folder);
+    return {skill: skill.name, folder: skill.folder, file, content: content.slice(0, largestRead), cut: content.length > largestRead};
   }
   const {body} = readFront(await readFile(path.join(skill.folder, 'SKILL.md'), 'utf8'));
-  return {skill: skill.name, instructions: body.slice(0, largestRead), files: await filesOf(skill.folder), note: 'Follow these instructions. Read a listed file with use_skill name + file when the instructions point to it.'};
+  const instructions = body.replaceAll('<skill-dir>', skill.folder);
+  return {skill: skill.name, folder: skill.folder, instructions: instructions.slice(0, largestRead), files: await filesOf(skill.folder), note: `Follow these instructions. The skill folder is ${skill.folder}: scripts it mentions live there, run them with that full path (node "${skill.folder}${path.sep}scripts${path.sep}name.mjs"). Read a listed file with use_skill name + file when the instructions point to it.`};
 };
 
 const github = async (url) => {

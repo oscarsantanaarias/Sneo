@@ -29,6 +29,7 @@ struct GenerateRequest {
     float repeatPenalty = 1.0f;
     int shortlist = 0;
     int logprobs = -1;
+    bool uncensored = false;
     std::string effort = "medium";
     int thinkBudget = 0;
     bool thinking = true;
@@ -106,6 +107,7 @@ inline GenerateRequest readGenerateRequest(const Json& body) {
     req.thinkBudget = (int)body["thinking_budget"].num(0);
     req.thinking = req.effort != "none" && body["chat_template_kwargs"]["enable_thinking"].truthy(true);
     req.seed = (uint64_t)body["seed"].num((double)time(nullptr));
+    req.uncensored = body["uncensored"].truthy(false);
     if(body["logprobs"].truthy(false)) req.logprobs = std::max(0, std::min(20, (int)body["top_logprobs"].num(0)));
 
     const Json& stop = body["stop"];

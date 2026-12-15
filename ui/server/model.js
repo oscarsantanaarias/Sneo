@@ -107,6 +107,7 @@ const openaiChatRequest = async (currentModel, messages, tools, provider, run, s
     }
   } else {
     body.sneo_side = side;
+    body.uncensored = settings.uncensored === true;
     body.max_tokens = room;
     body.temperature = typeof settings.temperature === 'number'
       ? settings.temperature

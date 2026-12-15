@@ -727,6 +727,7 @@ function App(){
     reverseTool: 'auto',
     agentEdits: true,
     globalMemory: false,
+    uncensored: false,
     ghidraPort: 5093,
     idaPort: 5073
   });
@@ -3549,6 +3550,23 @@ function App(){
                       ))}
                     </div>
                     <em className="field-help">{tr('When enabled, saved memories from previous chats are injected into new conversations.')}</em>
+                  </div>
+
+                  <div className="field field-wide">
+                    <span className="field-label">{tr('Remove refusals')}</span>
+                    <div className="segmented">
+                      {[{value: false, label: 'Disabled'}, {value: true, label: 'Enabled'}].map(item => (
+                        <button
+                          key={String(item.value)}
+                          type="button"
+                          className={(settings.uncensored ?? false) === item.value ? 'active' : ''}
+                          onClick={() => changeSetting('uncensored', item.value)}
+                        >
+                          {tr(item.label)}
+                        </button>
+                      ))}
+                    </div>
+                    <em className="field-help">{tr('Uses a refusal vector from modelos/vectors when the loaded model has one. See docs/REFUSAL_VECTORS.md.')}</em>
                   </div>
                 </div>
               </section>

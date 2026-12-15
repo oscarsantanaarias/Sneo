@@ -402,7 +402,7 @@ void reloadPrepared(const std::string& job) {
         front = engine.frontNode;
     }
     if(path.empty() || brainState != 2 || !brain.gpu || !front.empty() || brain.firstLayer > 0) return;
-    if(job == "draft" ? brain.gpu->file.arch != "qwen4exp" : job.substr(5) != path) return;
+    if(job == "draft" ? brain.gpu->file.arch != "qwen4exp" || brain.gpu->expertCount != 512 : job.substr(5) != path) return;
     std::cout << (job == "draft" ? "draft layer ready, loading the model again to use it" : "expert pack ready, loading the model again to use it") << std::endl;
     busy.unlock();
     std::thread(loadBrain, path, nextLoad()).detach();
@@ -1586,7 +1586,12 @@ std::vector<FoundModel> scanModels(const std::string& folder) {
             std::error_code missing;
             uint64_t bytes = fs::file_size(blob, missing);
             if(missing) continue;
-            found.push_back({blob.string(), bytes, title, true});
+            auto same = std::find_if(found.begin(), found.end(), [&](const FoundModel& item){ return item.path == blob.string(); });
+            if(same == found.end()){
+                found.push_back({blob.string(), bytes, title, true});
+                continue;
+            }
+            if(same->name.size() > 7 && same->name.compare(same->name.size() - 7, 7, ":latest") == 0) same->name = title;
         }
     }
     return found;
@@ -2814,6 +2819,17 @@ void handleClient(SOCKET client) {
         return;
     }
 
+    if(route == "POST /api/prepare/draft"){
+        {
+            std::lock_guard<std::mutex> guard(preparing.lock);
+            preparing.tried.erase("draft");
+        }
+        queuePrepare("draft");
+        replyHttp(client, 200, "{\"status\":\"ok\"}");
+        closesocket(client);
+        return;
+    }
+
     if(route == "GET /api/models" || route == "GET /api/tags" || route == "POST /api/models/scan"){
         std::string folder;
         {
@@ -2840,6 +2856,7 @@ void handleClient(SOCKET client) {
         {
             std::lock_guard<std::mutex> held(preparing.lock);
             out << ",\"architectures\":[\"qwen4exp\",\"qwen35moe\",\"qwen35\",\"gemma4\",\"hy_v4_flash\",\"glm5-next\",\"inkling2_loop\"]";
+            out << ",\"sneoDraft\":" << (fs::exists(fs::path(modelsHome()) / "Qwen3.8-Flash-Next.draft-q2.gguf") ? "true" : "false");
             out << ",\"prepare\":{\"task\":" << quoteJson(preparing.task) << ",\"done\":" << preparing.done << ",\"total\":" << preparing.total
                 << ",\"problem\":" << quoteJson(preparing.problem) << ",\"note\":" << quoteJson(preparing.note) << "}";
         }

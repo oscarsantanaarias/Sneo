@@ -3767,8 +3767,14 @@ struct GpuModel {
             halfSlice("draft.out_hc_up", 0, -1, 0, -1, draftOutUp);
             for(int h = 0; h < 2; h++){
                 draft.hcNorm[h] = upload(std::string("blk.0.") + halves[h] + "norm.weight", nullptr);
-                halfSlice(std::string("blk.0.") + halves[h] + "down_inject.weight", 0, hcRank, 0, -1, draft.hcDown[h]);
-                halfSlice(std::string("blk.0.") + halves[h] + "down_inject.weight", hcRank, hcCount, 0, -1, draft.hcInject[h]);
+                std::string joined = std::string("blk.0.") + halves[h] + "down_inject.weight";
+                if(findTensor(shape, named(joined))){
+                    halfSlice(joined, 0, hcRank, 0, -1, draft.hcDown[h]);
+                    halfSlice(joined, hcRank, hcCount, 0, -1, draft.hcInject[h]);
+                } else {
+                    halfSlice(std::string("blk.0.") + halves[h] + "down.weight", 0, -1, 0, -1, draft.hcDown[h]);
+                    halfSlice(std::string("blk.0.") + halves[h] + "inject.weight", 0, -1, 0, -1, draft.hcInject[h]);
+                }
                 halfSlice(std::string("blk.0.") + halves[h] + "up.weight", 0, -1, 0, -1, draft.hcUp[h]);
             }
         }

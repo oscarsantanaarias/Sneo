@@ -67,13 +67,13 @@ export default function ModelStore({apiUrl, onClose, onReady}) {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const download = async (id) => {
+  const download = async (id, part = '') => {
     setBusy(id);
     try {
       const req = await fetch(`${apiUrl}/api/engine/download`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({id})
+        body: JSON.stringify({id, part})
       });
       const res = await req.json();
       if(!req.ok) throw new Error(res.message);
@@ -172,6 +172,17 @@ export default function ModelStore({apiUrl, onClose, onReady}) {
                     {busy === item.id ? tr('Starting...') : tr('Get picture reader {0}', gb(item.readerNeeded))}
                   </button>
                 )}
+                {item.draftNeeded > 0 && (item.installed || item.draftApart) && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    disabled={running || !!busy || !store.folder}
+                    title={tr('The draft layer guesses the next words so the model writes faster')}
+                    onClick={() => download(item.id, 'draft')}
+                  >
+                    {busy === item.id ? tr('Starting...') : tr('Get draft {0}', gb(item.draftNeeded))}
+                  </button>
+                )}
                 {item.installed
                   ? <span className="store-have"><i className="fa-solid fa-check"></i>{tr('Installed')}</span>
                   : (
@@ -186,7 +197,7 @@ export default function ModelStore({apiUrl, onClose, onReady}) {
                         ? tr('Starting...')
                         : !item.diskOk
                           ? tr('Not enough disk')
-                          : tr('Download {0}', gb(item.needed + item.readerNeeded))}
+                          : tr('Download {0}', gb(item.needed + item.readerNeeded + (item.draftApart ? 0 : item.draftNeeded || 0)))}
                     </button>
                   )}
               </div>

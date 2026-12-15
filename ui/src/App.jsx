@@ -627,7 +627,7 @@ function ChangesView({before, after}) {
   return <div className="diff-view">{shown.length ? shown : <div className="diff-gap">{tr('No differences.')}</div>}</div>;
 }
 
-function FileItem({item, level = 0, onOpen, openFile, onContext}) {
+function FileItem({item, level = 0, onOpen, openFile, onContext, picked, onPick}) {
   const folder = item.type === 'folder';
   const holds = folder && !!openFile && (openFile.startsWith(item.path + '/') || openFile.startsWith(item.path + '\\'));
   const [open, setOpen] = useState(holds);
@@ -640,9 +640,14 @@ function FileItem({item, level = 0, onOpen, openFile, onContext}) {
     <div>
       <button
         type="button"
-        className={item.path === openFile ? 'tree-item active' : 'tree-item'}
+        className={`tree-item${item.path === openFile ? ' active' : ''}${picked.includes(item.path) ? ' picked' : ''}`}
         style={{paddingLeft: `${8 + level * 14}px`}}
-        onClick={() => folder ? setOpen(!open) : onOpen(item.path)}
+        data-path={item.path}
+        onClick={(e) => {
+          if(onPick(e, item.path)) return;
+          if(folder) setOpen(!open);
+          else onOpen(item.path);
+        }}
         onContextMenu={(e) => onContext(e, item)}
         aria-expanded={folder ? open : undefined}
       >
@@ -659,6 +664,8 @@ function FileItem({item, level = 0, onOpen, openFile, onContext}) {
           onOpen={onOpen}
           openFile={openFile}
           onContext={onContext}
+          picked={picked}
+          onPick={onPick}
         />
       ))}
     </div>
@@ -771,6 +778,8 @@ function App(){
   const gridRef = useRef(null);
   const [loadedContent, setLoadedContent] = useState('');
   const [contextMenu, setContextMenu] = useState(null);
+  const [pickedPaths, setPickedPaths] = useState([]);
+  const pickAnchor = useRef('');
   const [pending, setPending] = useState([]);
   const [dialog, setDialog] = useState(null);
   const [queuePosition, setQueuePosition] = useState(0);
@@ -1885,25 +1894,30 @@ function App(){
   };
 
   const deleteProjectPath = async (target) => {
+    const targets = pickedPaths.includes(target) && pickedPaths.length > 1 ? pickedPaths : [target];
+
     if(!project || !target){
       return;
     }
 
-    if(!await uiConfirm(`${tr('Delete')}: ${target}?`)){
+    if(!await uiConfirm(targets.length > 1 ? tr('Delete these {0} items?', targets.length) : `${tr('Delete')}: ${target}?`)){
       return;
     }
 
     try {
-      const req = await fetch(`${apiUrl}/api/projects/${encodeURIComponent(project)}/path?path=${encodeURIComponent(target)}`, {
-        method: 'DELETE'
-      });
+      for(const each of targets){
+        const req = await fetch(`${apiUrl}/api/projects/${encodeURIComponent(project)}/path?path=${encodeURIComponent(each)}`, {
+          method: 'DELETE'
+        });
 
-      const res = await req.json();
+        const res = await req.json();
 
-      if(!req.ok){
-        throw new Error(res.message);
+        if(!req.ok && !/not found|no such|ENOENT/i.test(res.message || '')){
+          throw new Error(res.message);
+        }
       }
 
+      setPickedPaths([]);
       await loadFiles(project);
       setEditorRefresh(count => count + 1);
 
@@ -1950,9 +1964,38 @@ function App(){
     }
   };
 
+  // como el explorador de windows: ctrl suma o quita, shift toma el rango visible desde el ultimo clic
+  const pickPath = (e, path) => {
+    if(e.ctrlKey || e.metaKey){
+      pickAnchor.current = path;
+      setPickedPaths(prev => prev.includes(path) ? prev.filter(item => item !== path) : [...prev, path]);
+      return true;
+    }
+
+    if(e.shiftKey && pickAnchor.current){
+      const shown = [...document.querySelectorAll('.tree [data-path]')].map(item => item.dataset.path);
+      const from = shown.indexOf(pickAnchor.current);
+      const to = shown.indexOf(path);
+
+      if(from >= 0 && to >= 0){
+        setPickedPaths(shown.slice(Math.min(from, to), Math.max(from, to) + 1));
+        return true;
+      }
+    }
+
+    pickAnchor.current = path;
+    setPickedPaths([path]);
+    return false;
+  };
+
   const openContextMenu = (e, item) => {
     e.preventDefault();
     e.stopPropagation();
+
+    if(!pickedPaths.includes(item.path)){
+      pickAnchor.current = item.path;
+      setPickedPaths([item.path]);
+    }
 
     setContextMenu({
       x: e.clientX,
@@ -3381,6 +3424,8 @@ function App(){
                   onOpen={openProjectFile}
                   openFile={openFile}
                   onContext={openContextMenu}
+                  picked={pickedPaths}
+                  onPick={pickPath}
                 />
               ))
             ) : (
@@ -4415,7 +4460,7 @@ function App(){
             {tr('Rename')}
           </button>
           <button type="button" className="danger" onClick={() => deleteProjectPath(contextMenu.item.path)}>
-            {tr('Delete')}
+            {pickedPaths.length > 1 && pickedPaths.includes(contextMenu.item.path) ? tr('Delete {0} items', pickedPaths.length) : tr('Delete')}
           </button>
         </div>
       )}

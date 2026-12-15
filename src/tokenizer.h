@@ -200,7 +200,7 @@ struct Tokenizer {
         auto tokenList = model.meta.find("tokenizer.ggml.tokens");
         auto mergeList = model.meta.find("tokenizer.ggml.merges");
         if(tokenList == model.meta.end() || mergeList == model.meta.end()){
-            error = "the model has no tokenizer";
+            error = tokenList == model.meta.end() ? "this is not a chat model (architecture " + model.arch + "), it has no vocabulary: image and video models run in an image tool" : "the model has no tokenizer";
             return false;
         }
 

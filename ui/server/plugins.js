@@ -44,8 +44,12 @@ const connectServer = async (server) => {
 
   const listed = await client.listTools();
   connections.set(name, client);
+  const allowed = Array.isArray(server.tools) && server.tools.length ? new Set(server.tools.map(String)) : null;
 
   for(const tool of listed.tools || []){
+    if(allowed && !allowed.has(tool.name)){
+      continue;
+    }
     pluginTools.push({
       type: 'function',
       function: {

@@ -16,14 +16,18 @@ import { memoryList } from './memory.js';
 import { ensurePluginsLoaded, getPluginTools, isPluginTool, runPluginTool, reloadPlugins, listPlugins } from './plugins.js';
 import { chatProject, getProjectPath } from './projects.js';
 import { resolveCall, unknownTool, writesFiles } from './toolAliases.js';
+import { installSkills, installedSkillsBlock, removeSkill, useSkill } from './skills.js';
 
 const dispatchTool = async (name, callArgs, run) => {
-  if(isPluginTool(name) || name === 'plugin_reload'){
+  if(isPluginTool(name) || name === 'plugin_reload' || name === 'skill_install' || name === 'skill_remove'){
     await checkTool(name, callArgs);
   }
 
   if(isPluginTool(name)) return await runPluginTool(name, callArgs);
   if(name === 'plugin_list') return await listPlugins();
+  if(name === 'use_skill') return await useSkill(callArgs);
+  if(name === 'skill_install') return await installSkills(callArgs);
+  if(name === 'skill_remove') return await removeSkill(callArgs);
   if(name === 'plugin_reload') return await reloadPlugins();
   if(name === 'parallel_agents') return await toolParallelAgents(callArgs, run);
   if(name === 'orchestrate') return await orchestrate({...callArgs, onEvent: run?.onEvent, run});
@@ -1351,7 +1355,7 @@ Ports 3001, 8000, 9090, 9096 and 9097 belong to Sneo on this PC: a project serve
 To edit code with preview/approve, use propose_patch.
 After editing, report file, lines added/removed/changed and location.
 Do not delete files unless the user clearly asks.
-`.trim() + seniorBlock + skillsBlock + await styleBlock(settings.styleFiles) + planBlock;
+`.trim() + seniorBlock + skillsBlock + await installedSkillsBlock() + await styleBlock(settings.styleFiles) + planBlock;
 
   const window = await contextWindow(settings);
   const guard = new LoopWatch({mode, window});

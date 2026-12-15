@@ -548,7 +548,7 @@ const freeTools = new Set([
   'sandbox_read', 'sandbox_stop', 'terminal_read', 'terminal_stop', 'terminal_list', 'git_status', 'git_diff',
   'context_index', 'context_get', 'context_pick', 'context_read', 'codebase_search', 'codebase_index',
   'plan_create', 'plan_update', 'plan_list', 'memory_add', 'memory_search', 'memory_list',
-  'parallel_agents', 'orchestrate', 'plugin_list', 'vector_remember', 'vector_recall', 'vector_forget',
+  'parallel_agents', 'orchestrate', 'plugin_list', 'use_skill', 'vector_remember', 'vector_recall', 'vector_forget',
   'read_document', 'deep_research', 'speak', 'generate_image', 'note_add', 'note_list',
   'task_add', 'task_list', 'task_done', 'compare_models'
 ]);

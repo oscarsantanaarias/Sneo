@@ -28,6 +28,7 @@ struct GenerateRequest {
     float minP = 0.0f;
     float repeatPenalty = 1.0f;
     int shortlist = 0;
+    int logprobs = -1;
     std::string effort = "medium";
     int thinkBudget = 0;
     bool thinking = true;
@@ -85,6 +86,7 @@ struct GenerateResult {
     bool clientGone = false;
     std::string thinkingCut;
     int thinkingTokens = 0;
+    std::vector<std::string> logprobs;
 };
 
 inline GenerateRequest readGenerateRequest(const Json& body) {
@@ -104,6 +106,7 @@ inline GenerateRequest readGenerateRequest(const Json& body) {
     req.thinkBudget = (int)body["thinking_budget"].num(0);
     req.thinking = req.effort != "none" && body["chat_template_kwargs"]["enable_thinking"].truthy(true);
     req.seed = (uint64_t)body["seed"].num((double)time(nullptr));
+    if(body["logprobs"].truthy(false)) req.logprobs = std::max(0, std::min(20, (int)body["top_logprobs"].num(0)));
 
     const Json& stop = body["stop"];
     if(stop.kind == JSON_TEXT) req.stops.push_back(stop.text);
@@ -312,6 +315,45 @@ inline bool stuckThinking(const std::vector<int>& seen, size_t start, const std:
         if(words[span] * 4 >= (int)span) return true;
     }
     return false;
+}
+
+inline std::string logprobJson(const std::vector<float>& logits, int token, int top, const std::function<std::string(int)>& piece) {
+    float most = *std::max_element(logits.begin(), logits.end());
+    double total = 0;
+    for(float value : logits) total += std::exp((double)(value - most));
+    double floor = most + std::log(total);
+    auto entry = [&](int id) {
+        std::string text = piece(id), bytes, shown;
+        for(unsigned char letter : text) bytes += (bytes.empty() ? "" : ",") + std::to_string((int)letter);
+        for(size_t at = 0; at < text.size();){
+            unsigned char lead = (unsigned char)text[at];
+            size_t length = lead < 0x80 ? 1 : (lead >> 5) == 6 ? 2 : (lead >> 4) == 14 ? 3 : (lead >> 3) == 30 ? 4 : 0;
+            bool whole = length > 0 && at + length <= text.size();
+            for(size_t next = 1; whole && next < length; next++) whole = ((unsigned char)text[at + next] >> 6) == 2;
+            if(!whole){
+                shown += "\xEF\xBF\xBD";
+                at++;
+                continue;
+            }
+            shown += text.substr(at, length);
+            at += length;
+        }
+        return "\"token\":" + quoteJson(shown) + ",\"logprob\":" + std::to_string((double)logits[id] - floor) + ",\"bytes\":[" + bytes + "]";
+    };
+    std::vector<int> order(logits.size());
+    for(size_t at = 0; at < order.size(); at++) order[at] = (int)at;
+    size_t keep = std::min(order.size(), (size_t)top);
+    std::partial_sort(order.begin(), order.begin() + keep, order.end(), [&](int left, int right){ return logits[left] > logits[right]; });
+    std::string choices;
+    for(size_t at = 0; at < keep; at++) choices += (at ? ",{" : "{") + entry(order[at]) + "}";
+    return "{" + entry(token) + ",\"top_logprobs\":[" + choices + "]}";
+}
+
+inline std::string logprobsJson(const GenerateResult& result) {
+    if(result.logprobs.empty()) return "";
+    std::string content;
+    for(const std::string& one : result.logprobs) content += (content.empty() ? "" : ",") + one;
+    return ",\"logprobs\":{\"content\":[" + content + "]}";
 }
 
 inline int sampleToken(std::vector<float>& logits, const GenerateRequest& req, const std::vector<int>& recent, std::mt19937_64& random) {
@@ -766,7 +808,7 @@ inline GenerateResult runGenerate(SOCKET client, const GenerateRequest& req, Gen
     bool looping = false;
     int quiet = 0;
     int misses = 0;
-    bool drafting = hooks.verify && hooks.mark && hooks.rewind && hooks.verifyLimit > 1;
+    bool drafting = hooks.verify && hooks.mark && hooks.rewind && hooks.verifyLimit > 1 && req.logprobs < 0;
     int most = std::max(1, std::min(hooks.draftLimit > 0 ? hooks.draftLimit : 8, hooks.verifyLimit - 1));
     int depth = hooks.guessStart > 0 ? std::min(most, hooks.guessStart) : most;
     int longest = std::min(hooks.copyLimit, hooks.verifyLimit - 1);
@@ -797,6 +839,7 @@ inline GenerateResult runGenerate(SOCKET client, const GenerateRequest& req, Gen
             lastSent = toldSpeed;
         }
         if(hooks.isStop(token)) return 1;
+        if(req.logprobs >= 0) result.logprobs.push_back(logprobJson(logits, token, req.logprobs, hooks.piece));
 
         recent.push_back(token);
         if(recent.size() > 64) recent.erase(recent.begin());
@@ -1054,7 +1097,7 @@ inline GenerateResult runGenerate(SOCKET client, const GenerateRequest& req, Gen
     message += "}";
 
     std::string body = "{\"id\":" + quoteJson(id) + ",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) + ",\"model\":" + quoteJson(req.model)
-        + ",\"choices\":[{\"index\":0,\"message\":" + message + ",\"finish_reason\":" + quoteJson(result.finish) + "}]," + usageJson(result) + "}";
+        + ",\"choices\":[{\"index\":0,\"message\":" + message + logprobsJson(result) + ",\"finish_reason\":" + quoteJson(result.finish) + "}]," + usageJson(result) + "}";
     std::string head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n";
     sendText(client, head + body);
     return result;

@@ -2051,6 +2051,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     options.glm = glmModel;
     bool inkModel = brain.gpu && brain.gpu->ink;
     options.ink = inkModel;
+    options.lfm = brain.gpu && brain.gpu->lfm;
     std::string prompt, error;
     if(!renderChat(request.messages, request.tools, options, prompt, error)){
         replyHttp(client, 400, problemJson(error));
@@ -2333,7 +2334,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     uint64_t roundsBefore = frontLink.rounds;
     uint64_t sentBefore = frontLink.sentBytes, gotBefore = frontLink.gotBytes;
     double waitedBefore = brain.gpu ? brain.gpu->frontMs : 0;
-    bool narrow = brain.gpu && request.repeatPenalty == 1.0f && (request.temperature <= 0.0f || (request.topK > 0 && request.topK <= 64));
+    bool narrow = brain.gpu && request.logprobs < 0 && request.repeatPenalty == 1.0f && (request.temperature <= 0.0f || (request.topK > 0 && request.topK <= 64));
     request.shortlist = narrow ? 64 : 0;
     if(brain.gpu) brain.gpu->shortlist = request.shortlist;
     GenerateResult result = runGenerate(client, request, hooks);
@@ -2361,7 +2362,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     std::cout << "generated " << result.outputTokens << " tokens (" << record.outputSpeed << " tok/s), prompt " << result.promptTokens << " tokens with " << result.cachedTokens << " reused (" << record.promptSpeed << " tok/s), drafts kept " << result.kept << " of " << result.drafted << ", model " << result.modelMs << " ms of " << result.outputMs << " ms decoding, vram hit " << hit << "%";
     if(result.drafted) std::cout << ", propose " << proposeMs << " ms, verify " << verifyMs << " ms (draft feed " << (brain.gpu->feedMs - feedBefore) << " ms), snapshot " << markMs << " ms, commit " << commitMs << " ms";
     if(result.copied) std::cout << ", copied from the prompt " << result.copyKept << " of " << result.copied;
-    if(brain.gpu && !brain.gpu->gemma && !brain.gpu->hy4 && !brain.gpu->glm && !brain.gpu->ink){
+    if(brain.gpu && !brain.gpu->gemma && !brain.gpu->hy4 && !brain.gpu->glm && !brain.gpu->ink && !brain.gpu->lfm){
         unsigned long long probeMemory[3] = {0, 0, 0};
         NvmlLink& probeNv = nvmlLink();
         if(probeNv.ready) probeNv.getMemory(probeNv.device, probeMemory);
@@ -2467,6 +2468,7 @@ void handleClient(SOCKET client) {
         counted.hy = brain.gpu && brain.gpu->hy4;
         counted.glm = brain.gpu && brain.gpu->glm;
         counted.ink = brain.gpu && brain.gpu->ink;
+        counted.lfm = brain.gpu && brain.gpu->lfm;
         if(!renderChat(chat["messages"], chat["tools"], counted, prompt, error)){
             replyHttp(client, 400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":" + quoteJson(error) + "}}");
             closesocket(client);
@@ -2855,7 +2857,7 @@ void handleClient(SOCKET client) {
         }
         {
             std::lock_guard<std::mutex> held(preparing.lock);
-            out << ",\"architectures\":[\"qwen4exp\",\"qwen35moe\",\"qwen35\",\"gemma4\",\"hy_v4_flash\",\"glm5-next\",\"inkling2_loop\"]";
+            out << ",\"architectures\":[\"qwen4exp\",\"qwen35moe\",\"qwen35\",\"gemma4\",\"hy_v4_flash\",\"glm5-next\",\"inkling2_loop\",\"lfm3\"]";
             out << ",\"sneoDraft\":" << (fs::exists(fs::path(modelsHome()) / "Qwen3.8-Flash-Next.draft-q2.gguf") ? "true" : "false");
             out << ",\"prepare\":{\"task\":" << quoteJson(preparing.task) << ",\"done\":" << preparing.done << ",\"total\":" << preparing.total
                 << ",\"problem\":" << quoteJson(preparing.problem) << ",\"note\":" << quoteJson(preparing.note) << "}";

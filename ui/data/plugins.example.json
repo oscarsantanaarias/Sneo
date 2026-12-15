@@ -2,6 +2,22 @@
   "_help": "Copia servers de aca a plugins.json y pone enabled:true. Paths con / no con backslash. El agente reconecta con plugin_reload o al reiniciar.",
   "servers": [
     {
+      "name": "astryx",
+      "_desc": "Astryx: componentes, templates, temas y docs del design system (local, sin cuenta). tools limita las herramientas que ve el modelo",
+      "command": "astryx.cmd",
+      "args": [
+        "mcp"
+      ],
+      "tools": [
+        "search",
+        "build",
+        "template",
+        "component",
+        "docs"
+      ],
+      "enabled": false
+    },
+    {
       "name": "fs",
       "_desc": "Filesystem: leer/escribir/buscar en una carpeta",
       "command": "npx.cmd",

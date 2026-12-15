@@ -358,19 +358,36 @@ const runQuiet = (file, args) => new Promise(done => {
   execFile(file, args, {windowsHide: true, timeout: 120000}, (error, stdout) => done({ok: !error, out: String(stdout || '')}));
 });
 
+// una regla de bloqueo para este node (la que windows crea cuando se cierra su aviso con cancelar) le gana a cualquier permiso
+const programBlocked = async () => {
+  const found = await runQuiet('netsh', ['advfirewall', 'firewall', 'show', 'rule', 'name=all', 'dir=in', 'verbose']);
+  const exe = process.execPath.toLowerCase();
+
+  return found.out.split(/\r?\n\s*\r?\n/).some(block => {
+    const field = name => (block.match(new RegExp(`^${name}:\\s*(.*)$`, 'mi')) || [])[1]?.trim().toLowerCase() || '';
+    return field('Program') === exe && field('Action') === 'block' && field('Enabled') === 'yes' && /private/.test(field('Profiles'));
+  });
+};
+
 export const firewallOpen = async (port) => {
   if(process.platform !== 'win32'){
     return true;
   }
 
   const found = await runQuiet('netsh', ['advfirewall', 'firewall', 'show', 'rule', `name=${firewallRule}`]);
-  return found.ok && found.out.includes(String(port));
+  return found.ok && found.out.includes(String(port)) && !(await programBlocked());
 };
 
-// la regla solo deja entrar a este puerto en redes privadas como el wifi de la casa y windows pide permiso con su ventana
+// la regla solo deja entrar a este puerto en redes privadas como el wifi de la casa, quita los bloqueos de este node y windows pide permiso con su ventana
 const openFirewall = async (port) => {
   await runQuiet('netsh', ['advfirewall', 'firewall', 'delete', 'rule', `name=${firewallRule}`]);
-  const command = `Start-Process netsh -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList 'advfirewall firewall add rule name="${firewallRule}" dir=in action=allow protocol=TCP localport=${port} profile=private'`;
+  const script = [
+    `netsh advfirewall firewall add rule name="${firewallRule}" dir=in action=allow protocol=TCP localport=${port} profile=private`,
+    `$exe = '${process.execPath.replace(/'/g, "''")}'`,
+    `Get-NetFirewallApplicationFilter | Where-Object { $_.Program -ieq $exe } | Get-NetFirewallRule | Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' } | Remove-NetFirewallRule`
+  ].join('; ');
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  const command = `Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '-NoProfile -EncodedCommand ${encoded}'`;
   await runQuiet('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command]);
   return await firewallOpen(port);
 };
@@ -419,6 +436,10 @@ export const phoneAdmin = (routers) => {
 
     await savePhone(state);
     const result = await applyPhone(routers);
+
+    if(req.body?.enabled === true && result.listening && !(await firewallOpen(state.port))){
+      await openFirewall(state.port);
+    }
 
     if(state.enabled && result.listening && !pairing){
       pairing = {code: newCode(), expiresAt: Date.now() + codeLife};

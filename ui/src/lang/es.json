@@ -964,6 +964,8 @@
   "Allow AI subagents in Workspace to write files and use the same permissions as the main agent.": "Permite que los subagentes de la IA en Workspace escriban archivos y usen los mismos permisos que el agente principal.",
   "Subagent permissions": "Permisos de los subagentes",
   "Global memory": "Memoria global",
+  "Remove refusals": "Quitar negativas",
+  "Uses a refusal vector from modelos/vectors when the loaded model has one. See docs/REFUSAL_VECTORS.md.": "Usa un vector de negativas de modelos/vectors cuando el modelo cargado tiene uno. Mira docs/REFUSAL_VECTORS.md.",
   "When enabled, saved memories from previous chats are injected into new conversations.": "Cuando está activado, las memorias guardadas de chats anteriores se inyectan en las conversaciones nuevas.",
   "Enabled": "Activado",
   "Read-only": "Solo lectura",

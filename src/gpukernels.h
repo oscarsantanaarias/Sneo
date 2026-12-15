@@ -3549,6 +3549,17 @@ extern "C" __global__ void addSpread(const float* streams, const float* shared, 
     R[i] = streams[i] + shared[(i / HCW) * HIDDEN + i % HIDDEN];
 }
 
+// quita de cada flujo la direccion de negativas de la capa: h -= (h.u) u, con u ya escalado
+extern "C" __global__ void steerProject(float* R, const float* dirs, const int* on) {
+    if(!*on) return;
+    __shared__ float scratch[32];
+    float* h = R + (u64)blockIdx.x * HIDDEN;
+    float sum = 0.0f;
+    for(int d = threadIdx.x; d < HIDDEN; d += blockDim.x) sum += h[d] * dirs[d];
+    float dot = blockSum(sum, scratch);
+    for(int d = threadIdx.x; d < HIDDEN; d += blockDim.x) h[d] -= dot * dirs[d];
+}
+
 extern "C" __global__ void streamNorm(const float* in, const float* weight, float* out) {
     __shared__ float scratch[32];
     const float* x = in + (u64)blockIdx.x * HIDDEN;

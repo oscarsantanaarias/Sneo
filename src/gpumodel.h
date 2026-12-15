@@ -16,6 +16,8 @@
 #include <set>
 #include <unordered_map>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 
 struct GpuMatrix {
     uint64_t data = 0;
@@ -576,6 +578,10 @@ struct GpuModel {
     std::atomic<bool> warmDone{false};
     bool locking = true;
     size_t savedTokens[4] = {};
+    uint64_t steerDirs = 0, steerFlag = 0;
+    std::vector<char> steerLayer;
+    std::string steerName;
+    bool steerSent = false;
     bool useGraphs = true;
     bool splitAttention = true;
     bool groupAttention = true;
@@ -5976,6 +5982,7 @@ struct GpuModel {
         if(relay) go("awaitHost", 1, 1, 1, 1, mappedFlags + 128, mappedFlags, l, spillCounts + 4ULL * l, mappedFlags + 192, mappedFlags + 160);
         if(relay && timing) go("stampTime", 1, 1, 1, 1, mappedTimeline + 32ULL * l + 16);
         go("writeExperts", (unsigned int)((n * hidden + 255) / 256), 1, 256, 1, stack, shared, scalar, expertOut, spillFrom, spillBase, routeWeights, lists, inj, n);
+        if(steerDirs && l >= 0 && l < (int)steerLayer.size() && steerLayer[l]) go("steerProject", (unsigned int)(n * hcCount), 1, 256, 1, stack, steerDirs + 4ULL * l * hidden, steerFlag);
     }
 
     void front(GpuLayer& L, int l, int n, int top) {
@@ -7086,6 +7093,91 @@ struct GpuModel {
 
     bool saveState(int slot = 0) {
         return moveState(slot, true);
+    }
+
+    // vectores de negativas (controlvector gguf): el primero de la carpeta que coincide con el modelo
+    bool loadSteer(const std::string& folder) {
+        if(dense || hy4 || glm || gemma || ink || lfm || file.arch != "qwen4exp" || !useCuda()) return false;
+        std::error_code missing;
+        for(auto& entry : std::filesystem::directory_iterator(folder, missing)){
+            std::string path = entry.path().string();
+            if(!entry.is_regular_file(missing) || path.size() < 10 || path.substr(path.size() - 10) != ".cvec.gguf") continue;
+            ModelFile vector;
+            std::string error;
+            if(!readGgufFile(path, 0, vector, error)) continue;
+            auto kind = vector.meta.find("general.architecture");
+            auto hint = vector.meta.find("controlvector.model_hint");
+            if(kind == vector.meta.end() || kind->second.text != "controlvector") continue;
+            if(hint != vector.meta.end() && hint->second.text != file.arch) continue;
+            int first = 0, last = (int)layers.size() - 1;
+            double scale = 1.0;
+            std::ifstream sideFile(path.substr(0, path.size() - 5) + ".json");
+            if(sideFile){
+                std::stringstream text;
+                text << sideFile.rdbuf();
+                Json side = parseJson(text.str());
+                if(side["layer_range"].kind == JSON_LIST && side["layer_range"].items.size() == 2){
+                    first = (int)side["layer_range"].items[0].num(0);
+                    last = (int)side["layer_range"].items[1].num(last);
+                }
+                scale = side["scale"].num(1.0);
+            }
+            std::vector<float> host((size_t)layers.size() * hidden, 0.0f);
+            std::vector<char> active(layers.size(), 0);
+            bool fits = true;
+            FILE* input = nullptr;
+            fopen_s(&input, path.c_str(), "rb");
+            if(!input) continue;
+            for(const TensorInfo& tensor : vector.tensors){
+                if(tensor.name.rfind("direction.", 0) != 0) continue;
+                int layer = atoi(tensor.name.c_str() + 10);
+                if(tensor.type != 0 || tensor.elements != (uint64_t)hidden){
+                    fits = false;
+                    break;
+                }
+                if(layer < first || layer > last || layer >= (int)layers.size()) continue;
+                std::vector<float> direction(hidden);
+                if(_fseeki64(input, (long long)tensor.offset, SEEK_SET) != 0 || fread(direction.data(), 4, hidden, input) != (size_t)hidden){
+                    fits = false;
+                    break;
+                }
+                double length = 0.0;
+                for(float value : direction) length += (double)value * value;
+                length = sqrt(length);
+                if(length <= 0.0 || scale <= 0.0) continue;
+                double strength = sqrt(length * scale) / length;
+                for(int d = 0; d < hidden; d++) host[(size_t)layer * hidden + d] = (float)(direction[d] * strength);
+                active[layer] = 1;
+            }
+            fclose(input);
+            if(!fits || std::find(active.begin(), active.end(), 1) == active.end()) continue;
+            uint64_t dirs = 0, flag = 0;
+            int off = 0;
+            if(cudaLink().alloc(&dirs, host.size() * 4) != 0) return false;
+            allocations.push_back(dirs);
+            if(cudaLink().alloc(&flag, 256) != 0) return false;
+            allocations.push_back(flag);
+            if(cudaLink().copyUp(dirs, host.data(), host.size() * 4) != 0 || cudaLink().copyUp(flag, &off, 4) != 0) return false;
+            steerDirs = dirs;
+            steerFlag = flag;
+            steerLayer = active;
+            steerSent = false;
+            steerName = entry.path().filename().string();
+            int count = (int)std::count(active.begin(), active.end(), 1);
+            std::cout << "refusal vector: " << steerName << ", " << count << " layers from " << first << " to " << last << ", off until a request turns it on" << std::endl;
+            return true;
+        }
+        return false;
+    }
+
+    bool setSteer(bool on) {
+        if(!steerDirs || on == steerSent) return false;
+        int value = on ? 1 : 0;
+        if(waitStream() != 0 || cudaLink().copyUp(steerFlag, &value, 4) != 0) return false;
+        steerSent = on;
+        reset();
+        for(size_t& kept : savedTokens) kept = 0;
+        return true;
     }
 
     bool restoreState(int slot = 0) {

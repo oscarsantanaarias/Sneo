@@ -151,6 +151,7 @@ export const readSettings = async () => {
     reverseTool: ['auto', 'ghidra', 'ida'].includes(data.reverseTool) ? data.reverseTool : 'auto',
     agentEdits: data.agentEdits !== false,
     globalMemory: data.globalMemory === true,
+    uncensored: data.uncensored === true,
     ghidraPort: Number(data.ghidraPort) || Number(process.env.GHIDRA_PORT) || 5093,
     idaPort: Number(data.idaPort) || Number(process.env.IDA_PORT) || 5073,
     providerBaseUrl: data.providerBaseUrl || 'http://localhost:8000/v1',

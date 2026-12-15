@@ -688,6 +688,7 @@ void loadBrain(std::string path, uint64_t ticket) {
         engine.vramHeld = brain.gpu ? brain.gpu->vramHeld : 0;
     }
     brainState = 2;
+    if(brain.gpu) brain.gpu->loadSteer((fs::path(modelsHome()) / "vectors").string());
     std::cout << "generation ready on the " << brain.kind << " in " << (nowMs() - start) / 1000.0 << " s, ram budget " << (double)brain.ramBudget / gib << " GB" << std::endl;
     if(!brain.gpuProblem.empty() && !brain.gpu) std::cout << "gpu load failed, running on the cpu instead: " << brain.gpuProblem << std::endl;
     if(!brain.gpuProblem.empty() && brain.gpu) std::cout << "gpu: " << brain.gpuProblem << std::endl;
@@ -2303,6 +2304,10 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     double waitedBefore = brain.gpu ? brain.gpu->frontMs : 0;
     bool narrow = brain.gpu && request.logprobs < 0 && request.repeatPenalty == 1.0f && (request.temperature <= 0.0f || (request.topK > 0 && request.topK <= 64));
     request.shortlist = narrow ? 64 : 0;
+    if(brain.gpu && !side && brain.gpu->setSteer(request.uncensored)){
+        boundary.clear();
+        turnBoundary.clear();
+    }
     if(brain.gpu) brain.gpu->shortlist = request.shortlist;
     GenerateResult result = runGenerate(client, request, hooks);
     if(brain.gpu) brain.gpu->shortlist = 0;
@@ -2814,7 +2819,8 @@ void handleClient(SOCKET client) {
         {
             std::lock_guard<std::mutex> guard(engine.lock);
             out << "{\"status\":\"ok\",\"currentModel\":" << quoteJson(engine.loaded ? engine.modelPath : "") << ",\"loaded\":" << (engine.loaded ? "true" : "false")
-                << ",\"ready\":" << (brainState == 2 ? "true" : "false") << ",\"warming\":" << (brainState == 1 ? "true" : "false");
+                << ",\"ready\":" << (brainState == 2 ? "true" : "false") << ",\"warming\":" << (brainState == 1 ? "true" : "false")
+                << ",\"refusalVector\":" << quoteJson(brainState == 2 && brain.gpu ? brain.gpu->steerName : "");
             if(brainState == -1) out << ",\"problem\":" << quoteJson(brainProblem);
             if(brainState == 1){
                 std::lock_guard<std::mutex> step(loadStatus.lock);

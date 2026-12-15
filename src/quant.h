@@ -24,7 +24,7 @@ inline uint64_t rowBytes(uint32_t type, uint64_t elements) {
 inline bool knownType(uint32_t type) {
     switch(type){
         case 0: case 1: case 11: case 12: case 13: case 14: case 16: case 17: case 18:
-        case 6: case 7: case 8: case 20: case 21: case 22: case 23: case 29: case 30: case 39: case 40: case 42:
+        case 6: case 7: case 8: case 20: case 21: case 22: case 23: case 19: case 29: case 30: case 39: case 40: case 42:
             return true;
     }
     return false;
@@ -326,6 +326,21 @@ inline void dequantRow(uint32_t type, const uint8_t* src, float* out, int64_t co
                         __m256 v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_cvtsi64_si128((long long)grid1s[q[4 * ib + l] | ((h & 7) << 8)])));
                         float scale = d * (float)(2 * ((s >> (3 * (l / 2))) & 7) + 1);
                         _mm256_storeu_ps(y + 32 * ib + 8 * l, _mm256_mul_ps(_mm256_add_ps(v, _mm256_set1_ps(h & 8 ? -1.0f : 1.0f)), _mm256_set1_ps(scale)));
+                    }
+                }
+                break;
+            }
+
+            case 19: {
+                float d = half(q) * 0.125f;
+                for(int ib = 0; ib < 8; ib++){
+                    uint16_t qh;
+                    memcpy(&qh, q + 34 + 2 * ib, 2);
+                    float scale = d * (float)(2 * ((qh >> 12) & 7) + 1);
+                    __m256 shift = _mm256_set1_ps(qh & 0x8000 ? -1.0f : 1.0f);
+                    for(int l = 0; l < 4; l++){
+                        __m256 v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_cvtsi64_si128((long long)grid1s[q[2 + 4 * ib + l] | (((qh >> (3 * l)) & 7) << 8)])));
+                        _mm256_storeu_ps(y + 32 * ib + 8 * l, _mm256_mul_ps(_mm256_add_ps(v, shift), _mm256_set1_ps(scale)));
                     }
                 }
                 break;

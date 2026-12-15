@@ -483,6 +483,20 @@ __device__ __forceinline__ void unpackGroup(int type, const u8* block, int g, in
         return;
     }
 
+    if(type == 19){
+        u16 qh = word(block + 34 + 2 * g);
+        u32 drop = qh & 0x8000 ? 0x01010101u : 0xFFFFFFFFu;
+        #pragma unroll
+        for(int l = 0; l < 4; l++){
+            u64 grid = __ldg(t.iq1s + (block[2 + 4 * g + l] | (((qh >> (3 * l)) & 7) << 8)));
+            w[2 * l] = (int)__vsub4((u32)grid, drop);
+            w[2 * l + 1] = (int)__vsub4((u32)(grid >> 32), drop);
+        }
+        low = half(word(block)) * 0.125f * (float)(2 * ((qh >> 12) & 7) + 1);
+        high = low;
+        return;
+    }
+
     if(type == 8){
         float d = half(word(block));
         #pragma unroll
@@ -886,6 +900,7 @@ DOT_ROWS(21)
 DOT_ROWS(22)
 DOT_ROWS(23)
 DOT_ROWS(29)
+DOT_ROWS(19)
 DOT_ROWS(39)
 DOT_ROWS(40)
 DOT_ROWS(42)

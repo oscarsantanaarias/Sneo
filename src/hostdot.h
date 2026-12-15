@@ -88,7 +88,7 @@ inline void hostSwiglu(float* gate, const float* up, size_t count) {
 }
 
 inline bool hostDotType(uint32_t type) {
-    return type == 16 || type == 17 || type == 18 || type == 20 || type == 21 || type == 22 || type == 42 || type == 23 || type == 8 || type == 7 || type == 12 || type == 13 || type == 14 || type == 29 || type == 39 || type == 40;
+    return type == 16 || type == 17 || type == 18 || type == 20 || type == 21 || type == 22 || type == 42 || type == 23 || type == 8 || type == 7 || type == 12 || type == 13 || type == 14 || type == 29 || type == 19 || type == 39 || type == 40;
 }
 
 inline __m256i bitBytes(uint32_t bits) {
@@ -248,6 +248,15 @@ inline void groupCodes(const uint8_t* block, int g, float base, __m256i& mag, __
         mag = _mm256_sign_epi8(w, w);
         sign = w;
         scale = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(nvScale(block[2 * g]))), _mm_set1_ps(nvScale(block[2 * g + 1])), 1);
+    } else if constexpr(TYPE == 19){
+        uint16_t qh;
+        memcpy(&qh, block + 34 + 2 * g, 2);
+        long long parts[4];
+        for(int l = 0; l < 4; l++) parts[l] = (long long)grid1s[block[2 + 4 * g + l] | (((qh >> (3 * l)) & 7) << 8)];
+        __m256i w = _mm256_add_epi8(_mm256_set_epi64x(parts[3], parts[2], parts[1], parts[0]), _mm256_set1_epi8(qh & 0x8000 ? -1 : 1));
+        mag = _mm256_sign_epi8(w, w);
+        sign = w;
+        scale = _mm256_set1_ps(base * 0.125f * (float)(2 * ((qh >> 12) & 7) + 1));
     } else if constexpr(TYPE == 29){
         const uint8_t* qs = block + 4 * g;
         const uint8_t* qh = block + 32 + 2 * g;
@@ -340,6 +349,8 @@ inline void rowDots(const uint8_t* row, int cols, const HostPacked& in, size_t a
                                                 ? 24
                                                 : TYPE == 29
                                                     ? 56
+                                                    : TYPE == 19
+                                                        ? 50
                                                     : TYPE == 39
                                                         ? 17
                                                         : TYPE == 40
@@ -588,6 +599,7 @@ inline void productRowsOf(const HostProduct& job, int first, int end) {
         case 13: productRows<13, RESIDUAL, VNNI>(job, first, end); break;
         case 14: productRows<14, RESIDUAL, VNNI>(job, first, end); break;
         case 29: productRows<29, RESIDUAL, VNNI>(job, first, end); break;
+        case 19: productRows<19, RESIDUAL, VNNI>(job, first, end); break;
         case 39: productRows<39, RESIDUAL, VNNI>(job, first, end); break;
         case 40: productRows<40, RESIDUAL, VNNI>(job, first, end); break;
         default: productRows<42, RESIDUAL, VNNI>(job, first, end); break;

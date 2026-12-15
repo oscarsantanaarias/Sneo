@@ -345,6 +345,17 @@ __device__ float dotGroup(int type, const u8* block, int g, const float* x, cons
         return half(bits) * 0.125f * sum;
     }
 
+    if(type == 19){
+        u16 qh = word(block + 34 + 2 * g);
+        float shift = qh & 0x8000 ? -1.0f : 1.0f;
+        float sum = 0.0f;
+        for(int l = 0; l < 4; l++){
+            u64 grid = t.iq1s[block[2 + 4 * g + l] | (((qh >> (3 * l)) & 7) << 8)];
+            for(int j = 0; j < 8; j++) sum += ((float)(i8)(grid >> (8 * j)) + shift) * x[8 * l + j];
+        }
+        return half(word(block)) * 0.125f * (float)(2 * ((qh >> 12) & 7) + 1) * sum;
+    }
+
     if(type == 8){
         float d = half(word(block));
         float sum = 0.0f;
@@ -414,6 +425,7 @@ __device__ __forceinline__ int blockBytes(int type) {
         case 22: return 82;
         case 23: return 136;
         case 29: return 56;
+        case 19: return 50;
         case 39: return 17;
         case 40: return 36;
         case 42: return 18;
@@ -650,6 +662,19 @@ __device__ float dotGroupQ8(int type, const u8* block, int g, const int* q, floa
         float low = (float)(2 * (sc & 7) + 1);
         float high = (float)(2 * ((sc >> 3) & 7) + 1);
         return half(bits) * 0.125f * dx * (low * halves[0] + high * halves[1]);
+    }
+
+    if(type == 19){
+        u16 qh = word(block + 34 + 2 * g);
+        u32 drop = qh & 0x8000 ? 0x01010101u : 0xFFFFFFFFu;
+        int sum = 0;
+        #pragma unroll
+        for(int l = 0; l < 4; l++){
+            u64 grid = t.iq1s[block[2 + 4 * g + l] | (((qh >> (3 * l)) & 7) << 8)];
+            sum = __dp4a((int)__vsub4((u32)grid, drop), q[2 * l], sum);
+            sum = __dp4a((int)__vsub4((u32)(grid >> 32), drop), q[2 * l + 1], sum);
+        }
+        return half(word(block)) * 0.125f * (float)(2 * ((qh >> 12) & 7) + 1) * dx * sum;
     }
 
     if(type == 8){

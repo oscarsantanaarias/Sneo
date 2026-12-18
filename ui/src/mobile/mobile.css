@@ -81,49 +81,16 @@ body.phone-body textarea {
 }
 
 .m-top {
-  position: relative;
   flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: calc(8px + env(safe-area-inset-top)) 12px 8px 16px;
+  padding-top: env(safe-area-inset-top);
   background: #101013;
-  border-bottom: 1px solid var(--border-soft);
-}
-
-.m-brand {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  font-size: 16px;
-  font-weight: 700;
-}
-
-.m-mark {
-  width: 28px;
-  height: 28px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: #1a1200;
-  background: linear-gradient(140deg, var(--accent-hi), var(--accent));
-  border-radius: 8px;
-  font-size: 13px;
 }
 
 .m-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  right: 10px;
-  z-index: 20;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 12px;
-  background: var(--bg-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
+  padding: 14px 16px;
   font-size: 13px;
 }
 
@@ -149,9 +116,9 @@ body.phone-body textarea {
 .m-tabs {
   flex: 0 0 auto;
   display: flex;
-  padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+  padding: 6px 8px;
   background: #101013;
-  border-top: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--border-soft);
 }
 
 .m-tab {
@@ -181,6 +148,7 @@ body.phone-body textarea {
   height: 100%;
   display: flex;
   flex-direction: column;
+  padding-top: env(safe-area-inset-top);
 }
 
 .m-bar {
@@ -206,7 +174,8 @@ body.phone-body textarea {
 }
 
 .m-drawer {
-  max-height: 45%;
+  max-height: 75%;
+  flex: 0 0 auto;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -290,11 +259,12 @@ body.phone-body textarea {
 .m-steps {
   margin-bottom: 8px;
   color: var(--text-faint);
-  font-size: 12.5px;
+  font-size: 15px;
 }
 
 .m-thoughts div {
-  max-height: 200px;
+  max-height: 60dvh;
+  line-height: 1.55;
   overflow-y: auto;
   margin-top: 6px;
   white-space: pre-wrap;
@@ -361,10 +331,17 @@ body.phone-body textarea {
 }
 
 .m-live-thoughts {
-  max-height: 96px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  max-height: 220px;
   overflow: hidden;
-  color: var(--text-faint);
-  font-size: 12.5px;
+  padding: 0;
+  text-align: left;
+  background: none;
+  border: 0;
+  color: var(--text-dim);
+  font-size: 15px;
   line-height: 1.45;
   white-space: pre-wrap;
   mask-image: linear-gradient(to bottom, transparent, black 30%);
@@ -514,4 +491,28 @@ body.phone-body textarea {
 
 .m-scroll .chats-grid {
   grid-auto-rows: 400px;
+}
+
+.m-input {
+  padding-bottom: calc(10px + env(safe-area-inset-bottom));
+}
+
+.m-reader {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+  background: var(--bg-0);
+}
+
+.m-reader-text {
+  flex: 1;
+  overflow-y: auto;
+  padding: 14px 16px;
+  color: var(--text);
+  font-size: 17px;
+  line-height: 1.6;
+  white-space: pre-wrap;
 }

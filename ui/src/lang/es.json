@@ -973,5 +973,14 @@
   "Load second only": "Cargar solo el segundo",
   "Stop this subagent": "Parar este subagente",
   "Delete these {0} items?": "¿Borrar estos {0} elementos?",
-  "Delete {0} items": "Borrar {0} elementos"
+  "Delete {0} items": "Borrar {0} elementos",
+  "Share with a friend": "Compartir con un amigo",
+  "Your friend uses the model loaded here from their own agent. They can only talk to the model: whatever their agent runs, runs on their PC.": "Tu amigo usa el modelo cargado aquí desde su propio agente. Solo puede hablar con el modelo: lo que su agente ejecute, se ejecuta en su PC.",
+  "Opening the connection, the first time it downloads the tunnel program...": "Abriendo la conexión, la primera vez descarga el programa del túnel...",
+  "API address": "Dirección de la API",
+  "Working from another device": "Trabajando desde otro aparato",
+  "See what they asked": "Ver lo que pidieron",
+  "Hide activity": "Ocultar actividad",
+  "Refresh": "Actualizar",
+  "Nothing yet.": "Nada todavía."
 }

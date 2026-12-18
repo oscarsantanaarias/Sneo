@@ -77,7 +77,6 @@ export default function MobileApp(){
   const [projects, setProjects] = useState([]);
   const [routes, setRoutes] = useState([]);
   const [language, setLang] = useState('en');
-  const [menu, setMenu] = useState(false);
 
   const check = async () => {
     try {
@@ -105,7 +104,6 @@ export default function MobileApp(){
 
   const forget = async () => {
     await fetch('/phone/forget', {method: 'POST'}).catch(() => {});
-    setMenu(false);
     setPaired(false);
   };
 
@@ -117,33 +115,32 @@ export default function MobileApp(){
     return <Pair onDone={check} />;
   }
 
+  const nav = (
+    <nav className="m-tabs">
+      {tabs.map(item => (
+        <button key={item.value} type="button" className={tab === item.value ? 'm-tab active' : 'm-tab'} onClick={() => setTab(item.value)}>
+          <i className={item.icon}></i>
+          <span>{tr(item.label)}</span>
+        </button>
+      ))}
+    </nav>
+  );
+
+  const footer = (
+    <div className="m-menu">
+      <span>{tr('Paired as {0}', name || tr('this phone'))}</span>
+      <button type="button" className="agents-small agents-danger" onClick={forget}><i className="fa-solid fa-link-slash"></i> {tr('Unpair this phone')}</button>
+    </div>
+  );
+
   return (
     <div className="m-app" data-language={language}>
-      <header className="m-top">
-        <div className="m-brand"><span className="m-mark"><i className="fa-solid fa-cube"></i></span> Sneo</div>
-        <button type="button" className="icon-btn" title={tr('This phone')} onClick={() => setMenu(prev => !prev)}><i className="fa-solid fa-ellipsis-vertical"></i></button>
-        {menu && (
-          <div className="m-menu">
-            <span>{tr('Paired as {0}', name || tr('this phone'))}</span>
-            <button type="button" className="agents-small agents-danger" onClick={forget}><i className="fa-solid fa-link-slash"></i> {tr('Unpair this phone')}</button>
-          </div>
-        )}
-      </header>
-
+      {tab !== 'chat' && <header className="m-top">{nav}</header>}
       <main className="m-main">
-        <div className="m-panel" hidden={tab !== 'chat'}><MobileChat projects={projects} /></div>
+        <div className="m-panel" hidden={tab !== 'chat'}><MobileChat projects={projects} nav={nav} footer={footer} /></div>
         <div className="m-panel m-scroll" hidden={tab !== 'agents'}><AgentChats apiUrl="" routes={routes} projects={projects} project="" /></div>
         <div className="m-panel m-scroll" hidden={tab !== 'engine'}><MobileEngine visible={tab === 'engine'} /></div>
       </main>
-
-      <nav className="m-tabs">
-        {tabs.map(item => (
-          <button key={item.value} type="button" className={tab === item.value ? 'm-tab active' : 'm-tab'} onClick={() => setTab(item.value)}>
-            <i className={item.icon}></i>
-            <span>{tr(item.label)}</span>
-          </button>
-        ))}
-      </nav>
     </div>
   );
 }

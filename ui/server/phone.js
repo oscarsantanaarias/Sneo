@@ -146,6 +146,7 @@ const phoneRoutes = [
   ['DELETE', /^\/api\/chats\/[\w-]+$/],
   ['GET', /^\/api\/projects$/],
   ['POST', /^\/api\/chat\/stream$/],
+  ['GET', /^\/api\/chat\/live$/],
   ['POST', /^\/api\/chat\/(stop|steer)$/],
   ['GET', /^\/api\/pending$/],
   ['POST', /^\/api\/pending\/[\w-]+\/(approve|deny)$/],

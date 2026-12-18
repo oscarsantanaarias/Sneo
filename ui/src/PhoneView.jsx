@@ -1,6 +1,7 @@
 import React from 'react';
 import { useEffect, useState } from 'react';
 import { tr } from './i18n.js';
+import ShareCard from './ShareCard.jsx';
 
 const when = (value) => {
   const time = Date.parse(value || '');
@@ -120,6 +121,8 @@ export default function PhoneView({apiUrl}){
               </div>
             )}
           </section>
+
+          <ShareCard apiUrl={apiUrl} />
         </div>
 
         <div className="agents-col">

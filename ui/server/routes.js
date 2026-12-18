@@ -959,6 +959,33 @@ router.post('/chat/stop', async (req, res) => {
   return res.status(200).json({active: true, stopped: true});
 });
 
+// lo que va haciendo una respuesta, para que la pc y el celular vean el mismo chat
+const noteLive = (live, event) => {
+  if(event.type === 'thought' && event.thought){
+    live.thoughts = event.delta && live.fresh ? `${live.thoughts}${event.thought}` : live.thoughts ? `${live.thoughts}\n\n${event.thought}` : event.thought;
+    live.fresh = Boolean(event.delta);
+  }
+
+  if(event.type === 'step' && event.step){
+    const at = live.steps.findIndex(item => item.tool === event.step.tool && item.file === event.step.file && item.status === 'running');
+
+    if(at >= 0 && event.step.status !== 'running'){
+      live.steps[at] = event.step;
+    } else {
+      live.steps = [...live.steps, event.step].slice(-30);
+    }
+  }
+
+  if(event.type === 'speed'){
+    live.speed = Number(event.speed) || 0;
+  }
+};
+
+router.get('/chat/live', (req, res) => {
+  const live = liveRuns.get(cleanText(req.query?.chatId))?.live;
+  return res.status(200).json(live ? {active: true, ...live} : {active: false});
+});
+
 router.post('/chat/steer', async (req, res) => {
   const control = liveRuns.get(cleanText(req.body?.chatId));
   const text = cleanText(req.body?.message);
@@ -970,6 +997,7 @@ router.post('/chat/steer', async (req, res) => {
 
   if(text || image){
     control.steer.push({text, image});
+    control.live?.steers.push(text);
   }
 
   return res.status(200).json({active: true, queued: true});
@@ -1263,7 +1291,10 @@ router.post('/chat/stream', async (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
 
+  const live = {message: cleanText(body.message), steers: [], thoughts: '', steps: [], speed: 0, fresh: false};
   const sendEvent = (data) => {
+    noteLive(live, data);
+
     if(!res.writableEnded && !res.destroyed){
       res.write(`data: ${JSON.stringify(data)}\n\n`);
     }
@@ -1274,6 +1305,7 @@ router.post('/chat/stream', async (req, res) => {
     }
   }, 15000);
   const control = openControl();
+  control.live = live;
   let leave = null;
 
   liveRuns.set(key, control);

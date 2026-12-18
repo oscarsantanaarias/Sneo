@@ -4,6 +4,7 @@ import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { tr } from '../i18n.js';
 import { readEvents } from '../agentsShared.js';
+import useLiveRun from '../useLiveRun.js';
 
 const modes = [
   {value: 'manual', label: 'Ask first'},
@@ -14,7 +15,7 @@ const modes = [
 const html = (text) => ({__html: DOMPurify.sanitize(marked.parse(String(text || '')))});
 const emptyLive = {status: '', thoughts: '', steps: [], speed: 0, queue: 0};
 
-export default function MobileChat({projects = []}){
+export default function MobileChat({projects = [], nav = null, footer = null}){
   const [chats, setChats] = useState([]);
   const [chatId, setChatId] = useState('');
   const [messages, setMessages] = useState([]);
@@ -26,7 +27,9 @@ export default function MobileChat({projects = []}){
   const [pending, setPending] = useState([]);
   const [drawer, setDrawer] = useState(false);
   const [notice, setNotice] = useState('');
+  const [reading, setReading] = useState(false);
   const listRef = useRef(null);
+  const steers = useRef([]);
 
   const loadChats = async () => {
     const res = await fetch('/api/chats').then(answer => answer.json()).catch(() => ({}));
@@ -84,9 +87,19 @@ export default function MobileChat({projects = []}){
     return () => clearInterval(timer);
   }, []);
 
+  const remote = useLiveRun('', chatId, loading, async id => {
+    const found = (await loadChats()).find(item => item.id === id);
+
+    if(found){
+      setMessages(Array.isArray(found.messages) ? found.messages : []);
+    }
+  });
+  const busy = loading || Boolean(remote);
+  const shown = loading ? live : remote;
+
   useEffect(() => {
     listRef.current?.scrollTo({top: listRef.current.scrollHeight, behavior: 'smooth'});
-  }, [messages.length, live.status, live.steps.length, pending.length]);
+  }, [messages.length, live.status, live.steps.length, pending.length, remote?.steps.length, remote?.steers.length]);
 
   const save = async (id, list, where) => {
     await fetch(`/api/chats/${encodeURIComponent(id)}`, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({messages: list, project: where, accessMode: mode})}).catch(() => {});
@@ -114,8 +127,14 @@ export default function MobileChat({projects = []}){
       return;
     }
 
-    if(loading){
+    if(busy){
       setText('');
+
+      if(loading){
+        steers.current.push(clean);
+        setMessages(prev => [...prev, {role: 'user', content: clean, steer: true}]);
+      }
+
       await fetch('/api/chat/steer', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({chatId, message: clean})}).catch(() => {});
       setLive(prev => ({...prev, status: tr('Sent, the agent reads it at its next step')}));
       return;
@@ -127,6 +146,7 @@ export default function MobileChat({projects = []}){
     let final = null;
     let thoughts = '';
     let fresh = false;
+    steers.current = [];
 
     setMessages(next);
     setText('');
@@ -200,13 +220,13 @@ export default function MobileChat({projects = []}){
         throw new Error(tr('The server cut the answer. Try again.'));
       }
 
-      const done = [...next, {role: 'assistant', content: final.message, steps: final.steps || [], thoughts, duration: Math.round((Date.now() - startedAt) / 1000), mode}];
+      const done = [...next, ...steers.current.map(content => ({role: 'user', content, steer: true})), {role: 'assistant', content: final.message, steps: final.steps || [], thoughts, duration: Math.round((Date.now() - startedAt) / 1000), mode}];
       setMessages(done);
       await save(chatId, done, project);
       loadChats();
     } catch(e) {
       setNotice(e.message);
-      await save(chatId, next, project);
+      await save(chatId, [...next, ...steers.current.map(content => ({role: 'user', content, steer: true}))], project);
     } finally {
       setLoading(false);
       setLive(emptyLive);
@@ -232,24 +252,35 @@ export default function MobileChat({projects = []}){
         <button type="button" className="icon-btn" title={tr('New chat')} onClick={newChat}><i className="fa-solid fa-pen-to-square"></i></button>
       </div>
 
-      <div className="m-bar m-options">
-        <select value={project} onChange={(e) => changeProject(e.target.value)} aria-label={tr('Project')}>
-          <option value="">{tr('No project')}</option>
-          {projects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}
-        </select>
-        <select value={mode} onChange={(e) => setMode(e.target.value)} aria-label={tr('What the agent may do')}>
-          {modes.map(item => <option key={item.value} value={item.value}>{tr(item.label)}</option>)}
-        </select>
-      </div>
-
       {drawer && (
         <div className="m-drawer">
+          {nav}
+          <div className="m-bar m-options">
+            <select value={project} onChange={(e) => changeProject(e.target.value)} aria-label={tr('Project')}>
+              <option value="">{tr('No project')}</option>
+              {projects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}
+            </select>
+            <select value={mode} onChange={(e) => setMode(e.target.value)} aria-label={tr('What the agent may do')}>
+              {modes.map(item => <option key={item.value} value={item.value}>{tr(item.label)}</option>)}
+            </select>
+          </div>
           {chats.map(item => (
             <button key={item.id} type="button" className={item.id === chatId ? 'm-chat-item active' : 'm-chat-item'} onClick={() => openChat(item)}>
               <strong>{item.title}</strong>
               <span>{item.project || tr('No project')}</span>
             </button>
           ))}
+          {footer}
+        </div>
+      )}
+
+      {reading && shown && (
+        <div className="m-reader">
+          <div className="m-bar">
+            <strong className="m-title">{tr('Thoughts')}</strong>
+            <button type="button" className="icon-btn" title={tr('Close')} onClick={() => setReading(false)}><i className="fa-solid fa-xmark"></i></button>
+          </div>
+          <div className="m-reader-text">{shown.thoughts}</div>
         </div>
       )}
 
@@ -296,22 +327,29 @@ export default function MobileChat({projects = []}){
           </div>
         ))}
 
-        {loading && (
+        {!loading && remote && (
+          <>
+            <div className="m-bubble m-user">{remote.message}</div>
+            {remote.steers.map((content, i) => <div key={i} className="m-bubble m-user">{content}</div>)}
+          </>
+        )}
+
+        {busy && shown && (
           <div className="m-live">
-            {live.steps.length > 0 && (
+            {shown.steps.length > 0 && (
               <div className="m-live-steps">
-                {live.steps.slice(-4).map((step, i) => (
+                {shown.steps.slice(-4).map((step, i) => (
                   <span key={i} className={`m-live-step m-${step.status || 'running'}`}>
                     <i className={step.status === 'running' ? 'fa-solid fa-spinner fa-spin' : step.status === 'error' ? 'fa-solid fa-xmark' : 'fa-solid fa-check'}></i> {step.tool}{step.file ? ` · ${step.file}` : ''}
                   </span>
                 ))}
               </div>
             )}
-            {live.thoughts && <div className="m-live-thoughts">{live.thoughts.slice(-400)}</div>}
+            {shown.thoughts && <button type="button" className="m-live-thoughts" onClick={() => setReading(true)}>{shown.thoughts.slice(-700)}</button>}
             <div className="m-live-status">
               <span className="chat-typing"><span></span><span></span><span></span></span>
-              {live.status || tr('Working')}
-              {live.speed > 0 && <em>{live.speed.toFixed(0)} tok/s</em>}
+              {(loading && live.status) || tr('Working')}
+              {shown.speed > 0 && <em>{shown.speed.toFixed(0)} tok/s</em>}
             </div>
           </div>
         )}
@@ -323,10 +361,10 @@ export default function MobileChat({projects = []}){
         <textarea
           rows="1"
           value={text}
-          placeholder={loading ? tr('Add something while it works...') : tr('Message Sneo...')}
+          placeholder={busy ? tr('Add something while it works...') : tr('Message Sneo...')}
           onChange={(e) => setText(e.target.value)}
         />
-        {loading && <button type="button" className="m-send m-stop" title={tr('Stop')} onClick={stop}><i className="fa-solid fa-stop"></i></button>}
+        {busy && <button type="button" className="m-send m-stop" title={tr('Stop')} onClick={stop}><i className="fa-solid fa-stop"></i></button>}
         <button type="button" className="m-send" title={tr('Send')} disabled={!text.trim()} onClick={send}><i className="fa-solid fa-arrow-up"></i></button>
       </div>
     </div>

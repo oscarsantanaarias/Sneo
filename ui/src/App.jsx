@@ -8,6 +8,7 @@ import EngineView from './EngineView.jsx';
 import TrainView from './TrainView.jsx';
 import AgentsView from './AgentsView.jsx';
 import PhoneView from './PhoneView.jsx';
+import useLiveRun from './useLiveRun.js';
 import ModelStore from './ModelStore.jsx';
 import { FileIcon } from './fileIcons.jsx';
 import CodeEditor from './CodeEditor.jsx';
@@ -2164,6 +2165,17 @@ function App(){
   };
 
   // lo que se escribe mientras trabaja tambien lleva la foto adjunta y puede ser solo la foto
+  // una respuesta pedida desde el celular se ve tambien aqui
+  const remoteRun = useLiveRun(apiUrl, activeChatId, loading, async id => {
+    const res = await fetch(`${apiUrl}/api/chats`).then(answer => answer.json()).catch(() => null);
+    const found = res?.chats?.find(item => item.id === id);
+
+    if(found && activeChatIdRef.current === id){
+      setChats(res.chats);
+      setMessages(Array.isArray(found.messages) ? found.messages : []);
+    }
+  });
+
   const steerMessage = async () => {
     const cleanText = text.trim();
     const sentImage = image;
@@ -2207,6 +2219,15 @@ function App(){
     if(loading){
       if(!override){
         await steerMessage();
+      }
+
+      return;
+    }
+
+    if(remoteRun){
+      if(!override && cleanText){
+        setText('');
+        await fetch(`${apiUrl}/api/chat/steer`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({chatId: activeChatId, message: cleanText})}).catch(() => {});
       }
 
       return;
@@ -2635,6 +2656,19 @@ function App(){
             onRunPlan={handleRunPlan}
           />
         ))}
+
+        {!loading && remoteRun && (
+          <>
+            {[remoteRun.message, ...remoteRun.steers].map((content, index) => <ChatMessage key={`remote-${index}`} item={{role: 'user', content, steer: index > 0}} onOpenFile={handleOpenProjectFile} />)}
+            <div className="message-row message-row-agent">
+              <div className="agent-line">
+                <span className="avatar"><i className="fa-solid fa-mobile-screen"></i></span>
+                <span className="agent-name">{tr('Working from another device')}</span>
+              </div>
+              <ThoughtTree steps={remoteRun.steps} thoughts={remoteRun.thoughts} tools={[]} duration={0} isLive={true} status="" onOpenFile={openProjectFile} />
+            </div>
+          </>
+        )}
 
         {loading && (
           <div className="message-row message-row-agent">

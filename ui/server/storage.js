@@ -99,8 +99,23 @@ export const startData = async () => {
   });
 };
 
+// las salidas enteras de las herramientas pesaban cientos de megas y la app las lee y escribe todo el tiempo
+const trimText = value => typeof value === 'string' && value.length > 4200 ? `${value.slice(0, 4000)}\n[${value.length - 4000} characters not kept]` : value;
+
+export const trimChats = data => {
+  for(const chat of data.chats || []){
+    for(const message of chat.messages || []){
+      for(const call of message.tools || []){
+        if(call && typeof call === 'object') call.result = trimText(call.result);
+      }
+    }
+  }
+
+  return data;
+};
+
 export const readChats = async () => {
-  return await readJson(paths.chatsFile, {chats: []});
+  return trimChats(await readJson(paths.chatsFile, {chats: []}));
 };
 
 export const saveChats = async (data) => {
@@ -125,7 +140,7 @@ export const updateChats = (change) => {
       return null;
     }
 
-    await writeJson(paths.chatsFile, data);
+    await writeJson(paths.chatsFile, trimChats(data));
     return result;
   };
 

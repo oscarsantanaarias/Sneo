@@ -9,6 +9,7 @@ import TrainView from './TrainView.jsx';
 import AgentsView from './AgentsView.jsx';
 import PhoneView from './PhoneView.jsx';
 import useLiveRun from './useLiveRun.js';
+import useChatScroll from './useChatScroll.js';
 import ModelStore from './ModelStore.jsx';
 import { FileIcon } from './fileIcons.jsx';
 import CodeEditor from './CodeEditor.jsx';
@@ -788,8 +789,7 @@ function App(){
   const [runMode, setRunMode] = useState('');
 
   const bottomRef = useRef(null);
-  const chatStuck = useRef(true);
-  const autoScrolled = useRef(0);
+  const {count: shownCount, stuck: chatStuck, onScroll: onChatScroll, more: showEarlier} = useChatScroll(activeChatId);
   const messagesRef = useRef([]);
   const frozenSteps = useRef(0);
   const thoughtSkip = useRef(0);
@@ -1055,9 +1055,9 @@ function App(){
     messagesRef.current = messages;
   }, [messages]);
 
+
   useEffect(() => {
     if(!chatStuck.current) return;
-    autoScrolled.current = Date.now();
     bottomRef.current?.scrollIntoView({behavior: loading ? 'auto' : 'smooth'});
   }, [messages, loading, liveSteps, liveStatus]);
 
@@ -2609,11 +2609,7 @@ function App(){
 
       <div
         className="messages"
-        onScroll={(e) => {
-          if(Date.now() - autoScrolled.current < 700) return;
-          const el = e.currentTarget;
-          chatStuck.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-        }}
+        onScroll={onChatScroll}
         onClick={(e) => {
           const link = e.target.closest?.('a[href]');
 
@@ -2647,15 +2643,24 @@ function App(){
         }}
       >
         <div className="chat-column">
-        {(Array.isArray(messages) ? messages : []).map((item, index) => (
-          <ChatMessage
-            key={`${item.role}-${index}`}
-            item={item}
-            onOpenFile={handleOpenProjectFile}
-            canRunPlan={!loading && index === messages.length - 1}
-            onRunPlan={handleRunPlan}
-          />
-        ))}
+        {messages.length > shownCount && (
+          <button type="button" className="show-earlier" onClick={showEarlier}>
+            {tr('Show earlier messages ({0})', messages.length - shownCount)}
+          </button>
+        )}
+
+        {(Array.isArray(messages) ? messages : []).slice(-shownCount).map((item, offset) => {
+          const index = Math.max(0, messages.length - shownCount) + offset;
+          return (
+            <ChatMessage
+              key={`${item.role}-${index}`}
+              item={item}
+              onOpenFile={handleOpenProjectFile}
+              canRunPlan={!loading && index === messages.length - 1}
+              onRunPlan={handleRunPlan}
+            />
+          );
+        })}
 
         {!loading && remoteRun && (
           <>

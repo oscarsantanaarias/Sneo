@@ -1308,7 +1308,7 @@ textarea:focus {
 }
 
 .work-thought {
-  max-height: 220px;
+  max-height: 55vh;
   padding-right: 10px;
   overflow-y: auto;
   color: var(--text-faint);
@@ -5305,4 +5305,24 @@ textarea:focus {
   background: var(--bg-1);
   border: 1px solid var(--border);
   border-radius: 7px;
+}
+
+.message-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 160px;
+}
+
+.show-earlier {
+  align-self: center;
+  padding: 6px 14px;
+  color: var(--text-dim);
+  background: var(--bg-2);
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.work-thought {
+  color: var(--text-dim);
+  font-size: 14.5px;
 }

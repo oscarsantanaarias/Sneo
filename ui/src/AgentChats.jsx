@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { tr } from './i18n.js';
+import useChatScroll from './useChatScroll.js';
 import { colorOf, readEvents, short, useLoaded } from './agentsShared.js';
 import AgentOffice from './AgentOffice.jsx';
 
@@ -133,9 +134,11 @@ function AgentCard({agent, index, routes, ready, labelOf, messages, step, live, 
   const state = !route ? 'off' : step ? 'busy' : !ready ? 'wait' : last?.role === 'error' ? 'bad' : 'ok';
   const stateText = state === 'off' ? tr('No model') : state === 'busy' ? step : state === 'wait' ? (second ? tr('Second model off') : tr('No model loaded')) : state === 'bad' ? tr('Failed') : tr('Ready');
 
+  const {count, stuck, onScroll, more} = useChatScroll(agent.id);
+
   useEffect(() => {
-    listRef.current?.scrollTo({top: listRef.current.scrollHeight, behavior: 'smooth'});
-  }, [messages.length, step, live?.length]);
+    if(stuck.current) listRef.current?.scrollTo({top: listRef.current.scrollHeight});
+  }, [messages.length, step, live?.length, draft === '']);
 
   return (
     <section className={step ? 'card chat-card chat-busy' : 'card chat-card'} style={{'--agent': color}}>
@@ -178,7 +181,7 @@ function AgentCard({agent, index, routes, ready, labelOf, messages, step, live, 
         </div>
       )}
 
-      <div className="chat-list" ref={listRef}>
+      <div className="chat-list" ref={listRef} onScroll={onScroll}>
         {!messages.length && (
           <div className="chat-bubble chat-intro">
             {!route
@@ -191,7 +194,12 @@ function AgentCard({agent, index, routes, ready, labelOf, messages, step, live, 
           </div>
         )}
 
-        {messages.map((item, i) => {
+        {messages.length > count && (
+          <button type="button" className="show-earlier" onClick={more}>{tr('Show earlier messages ({0})', messages.length - count)}</button>
+        )}
+
+        {messages.slice(-count).map((item, offset) => {
+          const i = Math.max(0, messages.length - count) + offset;
           if(item.role === 'user'){
             const from = item.from ? others.find(other => other.id === item.from) : null;
             return (

@@ -5,6 +5,7 @@ import DOMPurify from 'dompurify';
 import { tr } from '../i18n.js';
 import { readEvents } from '../agentsShared.js';
 import useLiveRun from '../useLiveRun.js';
+import useChatScroll from '../useChatScroll.js';
 
 const modes = [
   {value: 'manual', label: 'Ask first'},
@@ -14,6 +15,9 @@ const modes = [
 
 const html = (text) => ({__html: DOMPurify.sanitize(marked.parse(String(text || '')))});
 const emptyLive = {status: '', thoughts: '', steps: [], speed: 0, queue: 0};
+
+// el texto de un mensaje viejo no se vuelve a procesar con cada trozo que llega
+const Reply = React.memo(({text}) => <div className="markdown-body" dangerouslySetInnerHTML={html(text)} />);
 
 export default function MobileChat({projects = [], nav = null, footer = null}){
   const [chats, setChats] = useState([]);
@@ -30,6 +34,8 @@ export default function MobileChat({projects = [], nav = null, footer = null}){
   const [reading, setReading] = useState(false);
   const listRef = useRef(null);
   const steers = useRef([]);
+  const {count: shownCount, stuck, onScroll, more} = useChatScroll(chatId);
+  const visible = messages.filter(item => item.role === 'user' || item.role === 'assistant');
 
   const loadChats = async () => {
     const res = await fetch('/api/chats').then(answer => answer.json()).catch(() => ({}));
@@ -98,8 +104,8 @@ export default function MobileChat({projects = [], nav = null, footer = null}){
   const shown = loading ? live : remote;
 
   useEffect(() => {
-    listRef.current?.scrollTo({top: listRef.current.scrollHeight, behavior: 'smooth'});
-  }, [messages.length, live.status, live.steps.length, pending.length, remote?.steps.length, remote?.steers.length]);
+    if(stuck.current) listRef.current?.scrollTo({top: listRef.current.scrollHeight});
+  }, [messages.length, live.status, live.steps.length, live.thoughts, pending.length, remote?.steps.length, remote?.steers.length]);
 
   const save = async (id, list, where) => {
     await fetch(`/api/chats/${encodeURIComponent(id)}`, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({messages: list, project: where, accessMode: mode})}).catch(() => {});
@@ -147,6 +153,7 @@ export default function MobileChat({projects = [], nav = null, footer = null}){
     let thoughts = '';
     let fresh = false;
     steers.current = [];
+    stuck.current = true;
 
     setMessages(next);
     setText('');
@@ -284,8 +291,14 @@ export default function MobileChat({projects = [], nav = null, footer = null}){
         </div>
       )}
 
-      <div className="m-list" ref={listRef}>
-        {messages.filter(item => item.role === 'user' || item.role === 'assistant').map((item, i) => (
+      <div className="m-list" ref={listRef} onScroll={onScroll}>
+        {visible.length > shownCount && (
+          <button type="button" className="show-earlier" onClick={more}>
+            {tr('Show earlier messages ({0})', visible.length - shownCount)}
+          </button>
+        )}
+
+        {visible.slice(-shownCount).map((item, i) => (
           item.role === 'user'
             ? <div key={i} className="m-bubble m-user">{item.content}</div>
             : (
@@ -302,7 +315,7 @@ export default function MobileChat({projects = [], nav = null, footer = null}){
                     {item.steps.map((step, s) => <div key={s} className="m-step">{step.tool}{step.file ? ` · ${step.file}` : ''}</div>)}
                   </details>
                 )}
-                <div className="markdown-body" dangerouslySetInnerHTML={html(item.content)} />
+                <Reply text={item.content} />
                 {item.duration ? <span className="m-meta">{item.duration} s</span> : null}
               </div>
             )
@@ -345,7 +358,7 @@ export default function MobileChat({projects = [], nav = null, footer = null}){
                 ))}
               </div>
             )}
-            {shown.thoughts && <button type="button" className="m-live-thoughts" onClick={() => setReading(true)}>{shown.thoughts.slice(-700)}</button>}
+            {shown.thoughts && <button type="button" className="m-live-thoughts" onClick={() => setReading(true)}>{shown.thoughts.slice(-2000)}</button>}
             <div className="m-live-status">
               <span className="chat-typing"><span></span><span></span><span></span></span>
               {(loading && live.status) || tr('Working')}

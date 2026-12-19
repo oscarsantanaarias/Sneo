@@ -1288,3 +1288,11 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.chat-trace-thought {
+  max-height: 45vh;
+  overflow-y: auto;
+  color: var(--text-dim);
+  font-size: 14px;
+  line-height: 1.55;
+}

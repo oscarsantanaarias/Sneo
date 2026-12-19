@@ -334,7 +334,8 @@ body.phone-body textarea {
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
-  max-height: 220px;
+  min-height: 96px;
+  max-height: 45dvh;
   overflow: hidden;
   padding: 0;
   text-align: left;

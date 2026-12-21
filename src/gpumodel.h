@@ -644,6 +644,7 @@ struct GpuModel {
     bool growKv = true;
     int kvStart = 16384;
     int kvRoom = 0;
+    size_t initialKvPages = 0;
     uint64_t pageGrain = 0;
     struct Stretch {
         uint64_t base = 0;
@@ -4424,6 +4425,7 @@ struct GpuModel {
         s.mapped.assign((size_t)(total / pageGrain), 0);
         stretches.push_back(s);
         if(kvRoom > 0 && !mapStretch(stretches.back(), kvRoom)) return 0;
+        if(kvRoom == kvStart) initialKvPages = stretchPages.size();
         return base;
     }
 
@@ -5004,14 +5006,48 @@ struct GpuModel {
         return release(true);
     }
 
-    bool growContext(int room) {
-        uint64_t adding = 0;
+    void trimContext() {
+        if(!tokens.empty() || remote || !initialKvPages || kvRoom <= kvStart) return;
+        auto& cu = cudaLink();
+        if(!useCuda() || cu.sync()) return;
+        while(stretchPages.size() > initialKvPages){
+            auto page = stretchPages.back();
+            auto pool = std::find_if(stretches.begin(), stretches.end(), [&](const Stretch& s){
+                return page[0] >= s.base && page[0] - s.base < s.size;
+            });
+            if(pool == stretches.end() || cu.unmap(page[0], (size_t)page[1])) break;
+            size_t first = (page[0] - pool->base) / pageGrain;
+            std::fill_n(pool->mapped.begin() + first, page[1] / pageGrain, 0);
+            cu.forget(page[2]);
+            stretchPages.pop_back();
+            dedicatedPeak -= std::min<uint64_t>(dedicatedPeak, page[1]);
+            kvRoom = kvStart;
+        }
+    }
+
+    uint64_t contextAllocation(int room) const {
+        uint64_t bytes = 0;
         std::vector<char> need;
-        for(const Stretch& s : stretches) adding += stretchNeed(s, room, need);
+        for(const Stretch& s : stretches) bytes += stretchNeed(s, room, need);
+        uint64_t reusable = freePages.size() * pageGrain;
+        return bytes > reusable ? bytes - reusable : 0;
+    }
+
+    bool growContext(int room, int required = 0) {
+        uint64_t adding = contextAllocation(room);
         NvmlLink& nv = nvmlLink();
         unsigned long long physical[3] = {0, 0, 0};
-        uint64_t margin = growMargin;
-        if(adding > 0 && nv.ready && nv.getMemory(nv.device, physical) == 0 && physical[0] > 0 && physical[1] < adding + margin && !giveBack(adding + margin - physical[1])){
+        bool known = adding && nv.ready && nv.getMemory(nv.device, physical) == 0 && physical[0] > 0;
+        uint64_t available = physical[1] > growMargin ? physical[1] - growMargin : 0;
+        if(known && adding > available && required > 0 && required < room){
+            room = std::min(room, ((required + 4095) / 4096) * 4096);
+            adding = contextAllocation(room);
+            if(adding > available && room > required){
+                room = required;
+                adding = contextAllocation(room);
+            }
+        }
+        if(known && adding > available && !giveBack(adding - available)){
             problem = "the context cannot grow to " + std::to_string(room) + " tokens: the gpu has " + std::to_string(physical[1] >> 20) + " MB free and it needs " + std::to_string(adding >> 20) + " MB more, close other programs that use the gpu or set a VRAM limit";
             return false;
         }
@@ -5019,6 +5055,7 @@ struct GpuModel {
             if(!mapStretch(s, room)) return false;
         }
         kvRoom = room;
+        if(room == kvStart) initialKvPages = stretchPages.size();
         return true;
     }
 
@@ -5050,7 +5087,7 @@ struct GpuModel {
     bool reachContext(int tokens) {
         readBudget();
         if(stretches.empty() || tokens <= kvRoom) return true;
-        return growContext(std::min(contextLimit, std::max(tokens + 4096, 2 * kvRoom)));
+        return growContext(std::min(contextLimit, std::max(tokens + 4096, 2 * kvRoom)), tokens);
     }
 
     void stagedRows(const StagedSet& s, int inputStride, const PackedInput& a, const PackedInput& b, int rows, int cols) {
@@ -5105,6 +5142,10 @@ struct GpuModel {
         if(L.gateScaleOnGpu) go("gateScaleRoutes", (unsigned int)(n * expertsUsed), 1, 128, 1, expertGateOut, lists, routeIds, L.gateScaleOnGpu, spillBase, expertWidth);
     }
 
+    bool localRoutes() const {
+        return !dense && fixedExperts == expertCount && !stageRing && !foresee && !timing && !profile && !remote;
+    }
+
     void route(GpuLayer& L, int l, int n) {
         bool perLayer = n == 1 || relay;
         uint64_t idsOut = perLayer
@@ -5133,14 +5174,14 @@ struct GpuModel {
         uint64_t warmTeamOn = teamOn ? teamLists + teamSpan() : 0;
         bool ahead = relay && foresee && n <= relayLimit && l + 1 < endLayer;
         if(copied && n == 1 && !ahead && expertCount % 32 == 0 && expertCount <= 1024){
-            uint64_t flag = relay ? mappedFlags + 64 : 0;
+            uint64_t flag = relay && !localRoutes() ? mappedFlags + 64 : 0;
             go("routePlan", 1, 1, 32, 1, routerOut, routeIds, routeWeights, idsOut, L.slots, warmUse, lists, plan, plan + 8ULL * expertCount, plan + 12ULL * expertCount, plan + 16ULL * expertCount, spillCounts + 4ULL * l, warmShare, tail, flag, mappedFlags, l);
             scaleRoutes(L, n * expertsUsed);
             if(timing && relay) go("stampTime", 1, 1, 1, 1, mappedTimeline + 32ULL * l);
             return;
         }
         if(copied && relay && n > 1 && n <= 16 && !ahead && expertCount % 32 == 0 && expertCount <= 1024){
-            go("routePlanBatch", 1, 1, 32 * n, 1, routerOut, routeIds, routeWeights, idsOut, L.slots, warmUse, n, warmShare, lists, plan, plan + 4ULL * planWidth, plan + 8ULL * planWidth, plan + 12ULL * planWidth, plan + 16ULL * planWidth, plan + 20ULL * planWidth, spillCounts + 4ULL * l, tail, mappedFlags + 64, mappedFlags, l, teamOn, warmTeamOn);
+            go("routePlanBatch", 1, 1, 32 * n, 1, routerOut, routeIds, routeWeights, idsOut, L.slots, warmUse, n, warmShare, lists, plan, plan + 4ULL * planWidth, plan + 8ULL * planWidth, plan + 12ULL * planWidth, plan + 16ULL * planWidth, plan + 20ULL * planWidth, spillCounts + 4ULL * l, tail, localRoutes() ? 0ULL : mappedFlags + 64, mappedFlags, l, teamOn, warmTeamOn);
             scaleRoutes(L, n * expertsUsed);
             if(timing) go("stampTime", 1, 1, 1, 1, mappedTimeline + 32ULL * l);
             return;
@@ -5156,7 +5197,7 @@ struct GpuModel {
             go("routeTop", (unsigned int)n, 1, expertCount, 1, routerOut, nextIds, nextWeights);
             go("copyWords", (unsigned int)((n * expertsUsed + 255) / 256), 1, 256, 1, nextIds, mappedNext + 4ULL * l * expertsUsed * n, n * expertsUsed);
         }
-        if(relay) go("tellHost", 1, 1, 1, 1, mappedFlags + 64, mappedFlags, l);
+        if(relay && !localRoutes()) go("tellHost", 1, 1, 1, 1, mappedFlags + 64, mappedFlags, l);
         if(relay && timing) go("stampTime", 1, 1, 1, 1, mappedTimeline + 32ULL * l);
     }
 
@@ -6945,12 +6986,14 @@ struct GpuModel {
             else finish(n, endLayer - 1);
             if(drafting && everyRow && n > 1) draftLayer(stack, embedRows + 4ULL * hidden, n - 1, top - 1, false);
         };
+        bool local = localRoutes();
+        key = key * 2 + int(local);
         bool recorded = n <= graphRows && stageRing == 0 && !graphless.count(key);
         if(recorded && !replay(tokenGraphs[key], work)){
             graphless.insert(key);
             recorded = false;
         }
-        if(!recorded && dense) work();
+        if(!recorded && (dense || local)) work();
         if(dense && hostDenseOut && n <= denseCpuRows){
             // windows junta el trabajo de la gpu en el driver: sin pedirlo el final del paso no sale y la cpu espera para siempre
             queue.query(stream);
@@ -6958,7 +7001,7 @@ struct GpuModel {
                 if(layers[l].hostFfn && !serveDense(l, n)) break;
             }
         }
-        if(!recorded && !dense){
+        if(!recorded && !dense && !local){
             for(int l = firstLayer; l < endLayer; l++){
                 front(layers[l], l, n, top);
                 resident(layers[l], n);
@@ -6975,8 +7018,11 @@ struct GpuModel {
         }
         relay = false;
         queue.query(stream);
-        if(dense){
+        if(dense || local){
             if(queue.eventRecord(routed, stream) != 0 || queue.eventSync(routed) != 0) failed = true;
+            if(local && !failed){
+                for(int l = firstLayer; l < endLayer; l++) gather(layers[l], l, n);
+            }
             relayRows = 0;
             return;
         }
@@ -7355,7 +7401,9 @@ struct GpuModel {
 
         int n = 0;
         bool relayed = false;
-        bool settled = streamPrefill && fine && !exact && ids.size() > (size_t)chunk;
+        bool batchPrompt = !everyRow && !remote && firstLayer == 0 && file.arch == "qwen4exp" &&
+                           fixedExperts == expertCount && !legacy && blas && ids.size() > (size_t)relayLimit && ids.size() >= 40;
+        bool settled = streamPrefill && fine && !exact && (batchPrompt || ids.size() > (size_t)chunk);
         bool lending = settled && !remote && firstLayer == 0 && ids.size() >= (size_t)loanFrom && lend((int)ids.size());
         struct Payback {
             GpuModel* model;

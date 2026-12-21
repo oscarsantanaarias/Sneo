@@ -40,11 +40,27 @@ For focused fixes the agent uses search and replacement or a patch. Sneo hides t
 
 Sneo keeps an undo backup. For same-size edits it writes the byte range between the first and last differences. When the length changes, it rewrites the suffix starting at the first difference.
 
+### Muse Glimmer 1.5 30B — RTX 3090 INT4 & DFlash 2
+
+Sneo now runs **Muse Glimmer 1.5 30B** with a pre-swizzled `m16n8k64` INT4 Tensor Core path (`132 B/block` for uniform `Q4_K` tensors, zero lookup tables), fused `QKVG` and `UpGate+SwiGLU` projections, fused `RMSNorm+Quant`, BF16 Tensor Core draft projections, GPU `softcap`, 2-pass `float4` shortlist and GPU `argmax` verification.
+
+- **Model (recommended):** [`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (15.69 GB)
+- **Draft model:** [`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (1.88 GB)
+- **Where to download:** [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
+
+| Configuration (59-token prompt, 206–234 out) | Decode (tok/s) | Prefill (tok/s) | Verify (16 tok) | Draft (16 tok) |
+|---|---:|---:|---:|---:|
+| `UD-IQ3_M` + DFlash baseline | 25.59 | 224.32 | 85.29 ms | 32.00 ms |
+| `UD-IQ3_M` + DFlash (`m16n8k32`) | 36.49 | 248.67 | 74.19 ms | 9.85 ms |
+| **Meta `INT4-Q4_K` + DFlash (`m16n8k64` + GPU `argmax`)** | **142.13** | **984.41** | **23.26 ms/round** | **3.97 ms/round** |
+
+Windows, one RTX 3090 24 GB, vision off, greedy (`temp = 0`), at least 30 seconds of warmup, measured with `tools/muse_profile.cpp`. Single-token direct decode (`case 1`) reached **18.71 ms (53.4 tok/s)**. Draft selection + commit took **0.013 ms** across 53 rounds (`206 / 53 = 3.89` tokens/round). Non-uniform `Q4_K` and `IQ3_S`/`IQ3_XXS` models fall back automatically to the standard path without affecting other architectures.
+
 ### Experimental model support
 
 | Model | Current status |
 |---|---|
-| Muse Glimmer 1.5 | CUDA text generation, graph replay, batched prefill and optional DFlash 2. Performance work continues on verification, draft projections and acceptance. Direct decoding was faster in our initial comparison. |
+| Muse Glimmer 1.5 | CUDA text generation, graph replay, `m16n8k64` INT4 Tensor Cores for uniform `Q4_K`, fused `QKVG`/`UpGate`, BF16 Tensor Core DFlash 2 draft and GPU `argmax` verification (**142.13 decode / 984.41 prefill tok/s** on Meta `INT4-Q4_K`). Draft tree verification is next. |
 | Mistral 5 Nano / NemoChonk Nano 95B-A7B Preview | Experimental text generation with the tested UD-IQ3_XXS layout, including Q2_K expert projections. Limited to 2,048 tokens total, without tools or MTP. Performance work continues on batching and expert transfers. |
 | DeepSeek V4.1 Flash | GGUF inspection and shard validation. Native inference and performance work are still in progress. No generation benchmark yet. |
 | ERNIE 5.5 Flash | GGUF inspection and shard validation only. Generation is pending. |

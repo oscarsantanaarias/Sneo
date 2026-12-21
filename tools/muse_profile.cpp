@@ -52,6 +52,25 @@ int main(int argc, char** argv) try {
     auto start = Clock::now();
     int generated = 0, rounds = 0;
     double draft = 0, verify = 0, commit = 0;
+    auto suffixMatch = [&](int anchor, int count) {
+        std::vector<int> out;
+        int total = (int)g.tokens.size();
+        int start = std::max(0, total - 4096);
+        int bestLen = 0, bestPos = -1;
+        for(int i = start; i < total - 1; i++) {
+            if(g.tokens[i] != anchor) continue;
+            int len = 1;
+            while(len < 16 && i - len >= start && total - len >= 0 && g.tokens[i - len] == g.tokens[total - len]) len++;
+            if(len >= 5 && len > bestLen) {
+                bestLen = len;
+                bestPos = i;
+            }
+        }
+        if(bestPos >= 0) {
+            for(int j = 1; j <= count && bestPos + j < total; j++) out.push_back(g.tokens[bestPos + j]);
+        }
+        return out;
+    };
     while(generated < 320 && !tok.isStop(anchor)) {
         if(!g.museFlash) {
             scores = run({anchor});
@@ -60,8 +79,13 @@ int main(int argc, char** argv) try {
             continue;
         }
         t = Clock::now();
-        auto ids = g.musePropose(anchor, 15);
-        if(ids.size() != 15) return 3;
+        auto ids = suffixMatch(anchor, 15);
+        if(ids.size() < 4) ids = g.musePropose(anchor, 15);
+        if(ids.size() < 15) {
+            auto pad = g.musePropose(anchor, 15);
+            if(pad.size() != 15) return 3;
+            ids.insert(ids.end(), pad.begin() + ids.size(), pad.end());
+        }
         ids.insert(ids.begin(), anchor);
         draft += g.since(t);
         t = Clock::now();

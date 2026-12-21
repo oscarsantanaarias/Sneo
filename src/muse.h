@@ -441,6 +441,15 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
             auto t =
                 name.compare(0, 6, "draft.") == 0 ? findTensor(museAssistant, name.substr(6) + ".weight") : findTensor(file, name + ".weight");
             int cols = t->dims[0], out = t->dims[1], type = t->type;
+            struct RestorePhase {
+                std::string& tag;
+                bool active;
+                ~RestorePhase(){ if(active) tag="other"; }
+            } restore{phase,profile};
+            if(profile){
+                auto at=name.rfind('.');
+                phase=name.substr(at==std::string::npos?0:at+1)+" "+typeInfo(type).name;
+            }
             uint64_t weights = matrix(name), stride = t->bytes / out;
             if(smallProjection({weights, t->type, out, cols, stride}, {musePacked, museScalePtr, museSumPtr, cols * count}, dst, count)) return;
             if(count > 1 && cudaLink().major >= 8 && (type == 12 || type == 13 || type == 18 || type == 21)) {

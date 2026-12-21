@@ -354,6 +354,47 @@ export const toolReadRange = async ({project, file, start, end}) => {
   };
 };
 
+const applyEdit = async (filePath, before, after, backupPath) => {
+  const oldBytes = Buffer.from(before);
+  const bytes = Buffer.from(after);
+  const handle = await fs.open(filePath, 'r+');
+  try {
+    const current = await handle.readFile();
+    if(!current.equals(oldBytes)) throw new Error('File changed since review or is not UTF-8. Read it again before editing.');
+    let start = 0;
+    while(start < bytes.length && bytes[start] === current[start]) start++;
+    let end = bytes.length;
+    if(end === current.length){
+      while(end > start && bytes[end - 1] === current[end - 1]) end--;
+    }
+    await fs.copyFile(filePath, backupPath);
+    try {
+      for(let pos = start; pos < end;){
+        const {bytesWritten} = await handle.write(bytes, pos, end - pos, pos);
+        if(!bytesWritten) throw new Error('Incomplete file edit');
+        pos += bytesWritten;
+      }
+      if(bytes.length < current.length) await handle.truncate(bytes.length);
+    } catch(error) {
+      await handle.close();
+      await fs.copyFile(backupPath, filePath);
+      throw error;
+    }
+    return end - start;
+  } finally {
+    await handle.close();
+  }
+};
+
+const requirePatch = (before, after) => {
+  if(!before || before === after) return;
+  const lines = before.split('\n').length;
+  const changes = diffRows(before, after, 0, Infinity).filter(row => row.kind === 'add' || row.kind === 'del').length;
+  if(lines > 2 && changes <= Math.max(2, lines / 10)){
+    throw new Error('Small edit blocked before writing. Use replace_in_file with the exact changed lines. For several edits use propose_patch with search and replace.');
+  }
+};
+
 export const toolWriteFile = async ({project, file, content}) => {
   const projectPath = await getProjectPath(project);
   const filePath = safeJoin(projectPath, cleanText(file));
@@ -371,6 +412,7 @@ export const toolWriteFile = async ({project, file, content}) => {
     };
   }
 
+  requirePatch(oldContent, newContent);
   if(await waitForWrite(project, [patchFile(cleanText(file), oldContent, newContent, existed)], `Write ${cleanText(file)}`) !== 'approved'){
     return deniedWrite(cleanText(file));
   }
@@ -392,17 +434,11 @@ export const toolWriteFile = async ({project, file, content}) => {
   });
 
   const rows = diffRows(oldContent, newContent);
-  const total = oldContent.split('\n').length;
-  const touched = rows.filter(row => row.kind === 'add' || row.kind === 'del').length;
-  // reescribir un archivo entero para cambiar pocas lineas son minutos escribiendo lo mismo asi que se le avisa al modelo para la proxima
-  const wasteful = existed && total >= 60 && touched * 10 <= total;
-
   return {
     file: relativePath(projectPath, filePath),
     action: existed ? 'updated' : 'created',
     lines: getLineStats(oldContent, newContent),
-    change: {file: relativePath(projectPath, filePath), created: !existed, rows},
-    ...(wasteful ? {note: `You rewrote all ${total} lines of this file to change ${touched}. Next time send only the lines that change with replace_in_file {file, search, replace}: writing the whole file again takes minutes.`} : {})
+    change: {file: relativePath(projectPath, filePath), created: !existed, rows}
   };
 };
 
@@ -592,6 +628,7 @@ export const swapText = (content, search, replace, all = false) => {
   for(const [a, b] of tries){
     if(!content.includes(a)) continue;
     const many = content.split(a).length - 1;
+    if(!all && many > 1) return null;
     return {
       content: all ? content.split(a).join(b) : content.replace(a, () => b),
       count: all ? many : 1,
@@ -707,7 +744,7 @@ export const diffRows = (before, after, context = 3, most = 300) => {
   return shown;
 };
 
-const missingText = (file) => `The search text was not found in ${file}. Read the file again (read_file or read_range) and copy only the few exact lines that change, indentation included, then retry: a short search matches, a big block copied from memory does not. To rewrite the whole file use write_file.`;
+const missingText = (file) => `The search text was missing or ambiguous in ${file}. Read the file again (read_file or read_range) and copy only the few exact lines that change, indentation included, then retry: a short search matches, a big block copied from memory does not. Include enough context to match exactly once.`;
 
 export const toolReplaceInFile = async ({project, file, search, replace, all}) => {
   const projectPath = await getProjectPath(project);
@@ -727,6 +764,7 @@ export const toolReplaceInFile = async ({project, file, search, replace, all}) =
   }
 
   const nextContent = swapped.content;
+  if(cleanSearch === content) requirePatch(content, nextContent);
 
   if(nextContent === content){
     return {
@@ -740,8 +778,7 @@ export const toolReplaceInFile = async ({project, file, search, replace, all}) =
     return deniedWrite(cleanText(file));
   }
 
-  await fs.cp(filePath, backupPath, {recursive: true});
-  await fs.writeFile(filePath, nextContent);
+  const bytesWritten = await applyEdit(filePath, content, nextContent, backupPath);
 
   await pushUndo({
     action: 'restore',
@@ -753,6 +790,7 @@ export const toolReplaceInFile = async ({project, file, search, replace, all}) =
   return {
     file: cleanText(file),
     action: 'patched',
+    bytesWritten,
     lines: getLineStats(content, nextContent),
     change: {file: cleanText(file), rows: diffRows(content, nextContent)}
   };
@@ -813,6 +851,7 @@ export const toolProposePatch = async ({project, changes, title}) => {
 
     if(change.content !== undefined){
       item.newContent = String(change.content ?? '');
+      requirePatch(item.oldContent, item.newContent);
       continue;
     }
 
@@ -820,10 +859,11 @@ export const toolProposePatch = async ({project, changes, title}) => {
 
     if(!swapped){
       item.conflict = true;
-      item.reason = `search text not found: ${String(change.search ?? '').slice(0, 120)}`;
+      item.reason = `search text missing or ambiguous: ${String(change.search ?? '').slice(0, 120)}`;
       continue;
     }
 
+    if(change.search === item.newContent) requirePatch(item.newContent, swapped.content);
     item.newContent = swapped.content;
   }
 
@@ -851,12 +891,13 @@ export const toolProposePatch = async ({project, changes, title}) => {
     const existed = await pathExists(filePath);
     const backupPath = path.join(paths.backupsDir, makeId());
 
+    if(existed !== item.exists) throw new Error("File changed since review. Read it again.");
     if(existed){
-      await fs.cp(filePath, backupPath, {recursive: true});
+      await applyEdit(filePath, item.oldContent, item.newContent, backupPath);
+    } else {
+      await fs.mkdir(path.dirname(filePath), {recursive: true});
+      await fs.writeFile(filePath, item.newContent, {flag: "wx"});
     }
-
-    await fs.mkdir(path.dirname(filePath), {recursive: true});
-    await fs.writeFile(filePath, item.newContent);
 
     await pushUndo({
       action: existed ? 'restore' : 'delete-created',

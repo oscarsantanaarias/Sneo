@@ -1313,7 +1313,7 @@ TOOL PROTOCOL:
 Call tools with native function calling. NEVER describe the tool in text or say "I'm going to use X": CALL it directly.
 FILES GO TO DISK, NOT TO THE CHAT: when the user asks you to create or change something in a project, every file you produce must be written inside that project with write_file (new or whole files) or replace_in_file (edits). Never answer with the code pasted in the chat instead of writing it. When you are done, reply with a short summary: which files you wrote or changed and what you checked.
 Never ANNOUNCE without delivering: no answers that are just "Building..."/"Writing..."/"I'll create...". For a NEW file call write_file with the entire content in one call; for a very long new file write the first part and extend it with replace_in_file.
-To CHANGE an existing file use replace_in_file with only the lines that change (search = the current lines, replace = the new ones). Never rewrite a whole file with write_file to change a few lines: writing hundreds of unchanged lines again takes minutes.
+For bug fixes, locate the problem with grep and read_range. Send only the changed text to replace_in_file with just enough surrounding text to match once. Use propose_patch for multiple locations. Small edits sent as whole files are blocked. Reserve write_file for new files and major rewrites.
 If a tool returns an error, read the message, fix the arguments and retry. Do not pass the raw error to the user.
 Chain all the tools you need before answering. Reply to the user only when the task is done.
 
@@ -1329,11 +1329,11 @@ GROUND TRUTH:
 
 IMPORTANT - YOUR REAL CAPABILITIES:
 YOU CAN install software, dependencies and run commands: use run_command (e.g. npm.cmd install express, pip install flask, npm.cmd uninstall package).
-YOU CAN access, create, edit and delete project files: read_file, write_file, delete_path.
+YOU CAN access, create, edit and delete project files: read_file, replace_in_file, propose_patch, write_file, delete_path.
 NEVER say "I don't have the ability to install" or "I can't access files" or "security restrictions". It is FALSE: you have tools for all of that.
 NEVER give manual step-by-step guides for the user to install something: do it YOURSELF with run_command.
-NEVER say "I created/saved the file" without having called write_file in THIS response. Saying you did something you did not do is a serious failure.
-NEVER paste the full code in the chat: write it to the file with write_file and in the chat only summarize what you changed and where.
+Report a file as saved only after a successful edit, patch or write.
+Summarize the changes and locations in chat. Do not paste unchanged code.
 AFTER writing a file, VERIFY: use list_files or read_range to confirm it was written, or sandbox_run to test that it works. Only then report to the user.
 If the request is vague (e.g. "you do it"), look at the project with list_files and read_file, decide and act.
 On Windows use npm.cmd and npx.cmd instead of npm/npx.
@@ -1410,10 +1410,13 @@ Do not delete files unless the user clearly asks.
       ? 'PERMISSION MODE: Manual. Reading and read-only commands run directly. Every change (writing, renaming or deleting files, commands that change something, installs, terminals, sandboxes) waits for the user to approve it. If the user denies a change, do not send it again: continue another way or explain what you need.'
       : 'PERMISSION MODE: Auto. You can change files and run commands without asking. Prefer delete_path over shell deletes, it keeps a backup.';
   const buildIntent = detectBuildIntent(message, project);
+  const focusedFix = /\b(fix|fixing|bugfix|debug|repair|correct|corrige|corrigeme|arregla|arreglame|soluciona|repara|corregir|arreglar|reparar|bug|typo|one line|una l[ií]nea)\b/i.test(message)
+    && !/\b(create|new files?|new tests?|rewrite|redesign|rebuild|restructure|refactor|crea|crear|nuevos? archivos?|reescrib\w*|rehaz|rehacer|redise[nñ]\w*|reestructur\w*|refactori\w*)\b/i.test(message);
   const buildRule = buildIntent
     ? `THIS REQUEST CHANGES PROJECT FILES: write every file you produce with write_file or replace_in_file inside the project "${buildIntent.project}"${buildIntent.folder ? `, in the folder "${buildIntent.folder}"` : ''}. Folders are created automatically. Do not paste the files in the chat; when you finish, answer only with a short summary of the files you wrote and what you checked.`
     : '';
-  const lateContext = [memoryBlock.trim(), modeRule, mode === 'plan' ? '' : buildRule].filter(Boolean).join('\n\n');
+  const editRule = focusedFix ? 'For this repair use read_range and replace_in_file or propose_patch. Only generate the text needed for the fix. Whole-file writes are unavailable.' : buildRule;
+  const lateContext = [memoryBlock.trim(), modeRule, mode === 'plan' ? '' : editRule].filter(Boolean).join('\n\n');
   let currentUser = {role: 'user', content: `${lateContext}\n\nCURRENT MESSAGE FROM THE USER:\n${effectiveMessage}`, ...(pictures.length ? {images: pictures} : {})};
   let messages = [{role: 'system', content: system}, ...past, currentUser];
 
@@ -1655,6 +1658,7 @@ Do not delete files unless the user clearly asks.
       await placeCall(name, callArgs, project);
 
       const own = preset
+        || (focusedFix && mode !== 'plan' && name === 'write_file' ? {error: 'Use replace_in_file for this repair. Send only the lines being changed.'} : null)
         || (part.error ? {error: part.error, hint: part.hint} : null)
         || (part.unknown ? unknownTool(asked) : null);
       const used = await useTool(name, callArgs, failHint, own);
@@ -1746,7 +1750,7 @@ Do not delete files unless the user clearly asks.
   const offeredTools = [...configuredToolSchemas, ...getPluginTools()].filter(item => !blockedReverseTools.has(item.function?.name) && (reverseTalk || !reverseNames.includes(item.function?.name)));
   const availableTools = mode === 'plan'
     ? offeredTools.filter(item => ['free', 'reverse'].includes(toolKind(item.function?.name)) || item.function?.name === 'run_command')
-    : offeredTools;
+    : focusedFix ? offeredTools.filter(item => item.function?.name !== 'write_file') : offeredTools;
   const activeToolNames = availableTools.map(item => item.function?.name).filter(Boolean);
   if(activeToolNames.length && typeof currentUser?.content === 'string'){
     currentUser.content = currentUser.content.slice(0, summaryLength) + `ACTIVE TOOLS IN THIS SESSION (${activeToolNames.length}): ${activeToolNames.join(', ')}.\n\n${currentUser.content.slice(summaryLength)}`;
@@ -2030,7 +2034,7 @@ Do not delete files unless the user clearly asks.
       const usedReverse = toolResults.some(item => ['ghidra', 'ida', 're_search', 're_map', 're_index'].includes(item.tool));
       const wroteFiles = toolResults.some(item => toolKind(item.tool) === 'file' && item.result && !item.result.error);
       const deniedChange = toolResults.some(item => item.result?.action === 'denied' || item.result?.denied);
-      const codeBlocks = buildIntent && !usedReverse && !wroteFiles && !deniedChange ? codeBlocksOf(answer) : [];
+      const codeBlocks = buildIntent && !focusedFix && !usedReverse && !wroteFiles && !deniedChange ? codeBlocksOf(answer) : [];
 
       if(codeBlocks.length && mode !== 'plan' && codeRetries < 2){
         codeRetries++;
@@ -2048,7 +2052,7 @@ Do not delete files unless the user clearly asks.
         announceRetries++;
         onEvent?.({type: 'tool', tool: 'you announced work but did nothing, act now'});
         messages.push({role: 'assistant', content: answer});
-        messages.push({role: 'user', content: 'You DESCRIBED what you will do but did NOT do anything - you called zero tools. Stop announcing intentions or apologizing. START NOW: call the tool (create_folder, write_file, run_command, list_files) NOW using native function calling to actually do it. Do not reply with text until the tool has executed.'});
+        messages.push({role: 'user', content: 'You DESCRIBED what you will do but did NOT do anything - you called zero tools. Stop announcing intentions or apologizing. START NOW: call the appropriate available tool NOW using native function calling to actually do it. Do not reply with text until the tool has executed.'});
         continue;
       }
 

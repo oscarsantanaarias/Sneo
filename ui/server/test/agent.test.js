@@ -265,3 +265,19 @@ test('a long history is summarized once and the summary is reused next turn', as
   assert.ok(model.state.requests[0].messages[1].content.startsWith(summaryHeader));
   writeSettings({providerBaseUrl: model.url});
 });
+
+test('a targeted repair offers patches and blocks an attempted overwrite', async () => {
+  makeProject('focused', {'a.js': 'let a = 1;\nlet b = 2;\nlet c = 3;'});
+  model.reset([
+    {calls: [{id: 'bad', name: 'write_file', args: {file: 'a.js', content: 'unrelated replacement'}}]},
+    {calls: [{id: 'ok', name: 'replace_in_file', args: {file: 'a.js', search: 'b = 2', replace: 'b = 4'}}]},
+    {content: 'Updated the value.'}
+  ]);
+  await ask('Corrige el bug en a.js', 'auto', {project: 'focused'});
+  const names = model.state.requests[0].tools.map(t => t.function.name);
+  assert.ok(names.includes('replace_in_file') && !names.includes('write_file'));
+  assert.equal(fs.readFileSync(path.join(projectsDir, 'focused', 'a.js'), 'utf8'), 'let a = 1;\nlet b = 4;\nlet c = 3;');
+  model.reset([{content: 'Ready.'}]);
+  await ask('Fix the design and rewrite the entire file', 'auto', {project: 'focused'});
+  assert.ok(model.state.requests[0].tools.some(t => t.function.name === 'write_file'));
+});

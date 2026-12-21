@@ -842,19 +842,59 @@ inline bool renderChat(const Json& messages, const Json& tools, const ChatOption
         return true;
     }
     if(options.muse){
-        if(messages.kind != JSON_LIST || messages.items.empty() || !tools.items.empty()){
-            error = "Muse requires text messages without tools";
+        if(messages.kind != JSON_LIST || messages.items.empty()){
+            error = "Muse requires a non-empty messages list";
             return false;
         }
         prompt.clear();
         for(const auto& item : messages.items){
             std::string role = item["role"].str(), content;
-            if(role != "system" && role != "user" && role != "assistant"){
+            if(role != "system" && role != "user" && role != "assistant" && role != "tool"){
                 error = "Unsupported Muse role " + role;
                 return false;
             }
             if(!renderContent(item["content"],role == "system",content,error)) return false;
-            if(role=="assistant") role+=" to=user";
+            if(role == "system" && tools.kind == JSON_LIST && !tools.items.empty()){
+                content += "\n\nYou can call one tool by replying with to=TOOL_NAME followed by:\n<atem:function_calls>\n<atem:invoke name=\"TOOL_NAME\">\n<atem:parameter name=\"PARAMETER\">VALUE</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\nAvailable tools:\n" + writeJson(tools);
+            }
+            if(role == "tool"){
+                std::string name = item["name"].str();
+                if(name.empty()){
+                    std::string id = item["tool_call_id"].str();
+                    for(const auto& prior : messages.items){
+                        if(prior["role"].str() != "assistant") continue;
+                        for(const auto& call : prior["tool_calls"].items){
+                            if(call["id"].str() == id){
+                                const Json& fn = call.has("function") ? call["function"] : call;
+                                name = fn["name"].str();
+                            }
+                        }
+                    }
+                }
+                prompt += "<|start|>tool " + (name.empty() ? std::string("unknown") : name) + "<|message|>";
+                prompt += "<tool_output name=\"" + (name.empty() ? std::string("unknown") : name) + "\">\n" + content + "\n</tool_output><|eot|>";
+                continue;
+            }
+            if(role=="assistant"){
+                const Json& calls = item["tool_calls"];
+                if(!calls.items.empty()){
+                    std::string reasoning = item["reasoning_content"].str();
+                    prompt += "<|start|>assistant to=self<|message|>" + reasoning + "<|eom|>";
+                    for(const auto& call : calls.items){
+                        const Json& fn = call.has("function") ? call["function"] : call;
+                        std::string name = fn["name"].str();
+                        Json args = fn["arguments"];
+                        if(args.kind == JSON_TEXT) args = parseJson(args.text);
+                        prompt += "<|start|>assistant to=" + name + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + name + "\">\n";
+                        if(args.kind == JSON_OBJECT) for(const auto& field : args.fields){
+                            prompt += "<atem:parameter name=\"" + field.first + "\">" + (field.second.kind == JSON_TEXT ? field.second.text : writeJson(field.second)) + "</atem:parameter>\n";
+                        }
+                        prompt += "</atem:invoke>\n</atem:function_calls><|eot|>";
+                    }
+                    continue;
+                }
+                role += " to=user";
+            }
             prompt += "<|start|>"+role+"<|message|>"+content+"<|eot|>";
         }
         prompt += "<|start|>assistant to=user<|message|>";

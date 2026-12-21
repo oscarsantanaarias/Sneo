@@ -2113,6 +2113,11 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
         hooks.toolClose = hyMark("tool_calls", true);
         hooks.closeThinking = hyMark("think", true);
     }
+    if(options.muse){
+        hooks.toolOpen = "<atem:function_calls>";
+        hooks.toolClose = "</atem:function_calls>";
+        hooks.closeThinking = "<|eom|>";
+    }
     if(glmModel){
         hooks.closeThinking = "</think>";
         hooks.plainKeys = true;

@@ -636,6 +636,27 @@ inline Json parseToolText(const std::string& text, int index, const Json& tools)
             at = vEnd == std::string::npos ? std::string::npos : vEnd + valueClose.size();
         }
         args = writeJson(params);
+    } else if(text.find("<atem:invoke") != std::string::npos){
+        size_t invoke = text.find("<atem:invoke");
+        size_t nameAt = text.find("name=\"", invoke);
+        if(nameAt != std::string::npos){
+            nameAt += 6;
+            size_t nameEnd = text.find('"', nameAt);
+            name = text.substr(nameAt, nameEnd == std::string::npos ? std::string::npos : nameEnd - nameAt);
+        }
+        Json params;
+        params.kind = JSON_OBJECT;
+        size_t at = invoke;
+        while((at = text.find("<atem:parameter", at)) != std::string::npos){
+            size_t key = text.find("name=\"", at), keyEnd = key == std::string::npos ? std::string::npos : text.find('"', key + 6);
+            size_t open = text.find('>', at), close = text.find("</atem:parameter>", open);
+            if(key == std::string::npos || open == std::string::npos) break;
+            std::string field = text.substr(key + 6, keyEnd - key - 6);
+            std::string value = text.substr(open + 1, close == std::string::npos ? std::string::npos : close - open - 1);
+            params.fields.push_back({field, toolValue(value, name, field, tools)});
+            at = close == std::string::npos ? text.size() : close + 18;
+        }
+        args = writeJson(params);
     } else if(lead != std::string::npos && text.compare(lead, 5, "call:") == 0){
         size_t open = text.find('{', lead);
         name = text.substr(lead + 5, open == std::string::npos ? std::string::npos : open - lead - 5);

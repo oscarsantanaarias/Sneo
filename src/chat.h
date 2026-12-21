@@ -847,6 +847,7 @@ inline bool renderChat(const Json& messages, const Json& tools, const ChatOption
             return false;
         }
         prompt.clear();
+        bool toolGuideAdded = false;
         for(const auto& item : messages.items){
             std::string role = item["role"].str(), content;
             if(role != "system" && role != "user" && role != "assistant" && role != "tool"){
@@ -854,8 +855,9 @@ inline bool renderChat(const Json& messages, const Json& tools, const ChatOption
                 return false;
             }
             if(!renderContent(item["content"],role == "system",content,error)) return false;
-            if(role == "system" && tools.kind == JSON_LIST && !tools.items.empty()){
-                content += "\n\nYou can call one tool by replying with to=TOOL_NAME followed by:\n<atem:function_calls>\n<atem:invoke name=\"TOOL_NAME\">\n<atem:parameter name=\"PARAMETER\">VALUE</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\nAvailable tools:\n" + writeJson(tools);
+            if((role == "system" || role == "user") && !toolGuideAdded && tools.kind == JSON_LIST && !tools.items.empty()){
+                content += "\n\nIMPORTANT: when the user asks you to create, edit, read, delete, search, or run anything, you MUST call the matching tool. Do not say that you will call it and do not answer with a plan. Emit exactly this structure:\n<|start|>assistant to=TOOL_NAME<|message|><atem:function_calls>\n<atem:invoke name=\"TOOL_NAME\">\n<atem:parameter name=\"PARAMETER\">VALUE</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>\nAvailable tools:\n" + writeJson(tools);
+                toolGuideAdded = true;
             }
             if(role == "tool"){
                 std::string name = item["name"].str();

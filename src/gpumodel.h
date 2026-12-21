@@ -375,6 +375,8 @@ struct GpuModel {
     double headMs = 0;
     double pleMs = 0;
     double expertMs = 0;
+    double priorExpertMs = 0;
+    double totalExpertMs() const { return priorExpertMs + expertMs; }
     double helperLaunchMs = 0, helperCpuMs = 0, helperWaitMs = 0;
     bool timeHelper = false;
     uint64_t helperCalls = 0;
@@ -559,7 +561,7 @@ struct GpuModel {
     uint64_t liftCount = 0;
     uint64_t liftRoom = 0;
     std::vector<int> recentHolds;
-    std::vector<uint32_t> recentUsed;
+    std::vector<uint32_t> recentUsed, lastMiss;
     std::vector<char> recentBusy;
     std::vector<std::pair<int, int>> wanted;
     std::vector<Lift> lifting, lifted;
@@ -2384,6 +2386,7 @@ struct GpuModel {
         recentUsed.assign(layers.size() * recentPerLayer, 0);
         recentBusy.assign(layers.size() * recentPerLayer, 0);
         arriving.assign(layers.size() * expertCount, 0);
+        if(recentPerLayer) lastMiss.assign(arriving.size(), 0);
         uint64_t warmTable = grab((uint64_t)layers.size() * expertCount * 4);
         if(!warmTable) return false;
         // la tarjeta ayudante calcula gate por up en un solo kernel sin la escala de cada experto de nvfp4
@@ -3540,7 +3543,7 @@ struct GpuModel {
         go("gdnConv", 2 * keyHeads + valueHeads, (unsigned int)n, ssmSize, 1, qkv, L.convHistory, L.convWeight, u);
         if(!leaveState) go("gdnHistory", convWidth / 256, 1, 256, 1, qkv, L.convHistory, n);
         if(groupScan && n > 16 && valueHeads == 3 * keyHeads && ssmSize == 128) go("gdnScanGroup", ssmSize / 16, keyHeads, 64, 1, u, alphaOut, betaOut, L.dtBias, L.decay, L.state, o, n, leaveState ? 0 : 1);
-        else go("gdnScan", ssmSize / 32, valueHeads, 128, 1, u, alphaOut, betaOut, L.dtBias, L.decay, L.state, o, n, leaveState ? 0 : 1);
+        else go(n <= 4 ? "gdnScanShort" : "gdnScan", ssmSize / 32, valueHeads, 128, 1, u, alphaOut, betaOut, L.dtBias, L.decay, L.state, o, n, leaveState ? 0 : 1);
         if(recording && replayStore){
             CudaQueue& queue = cudaQueue();
             uint64_t at = replayStore + 4ULL * replayStride() * (uint64_t)(&L - layers.data());
@@ -4136,7 +4139,11 @@ struct GpuModel {
         go("copyWords", (unsigned int)((n * hidden + 255) / 256), 1, 256, 1, mappedEmbed, embedRows, n * hidden);
         go("copyWords", (unsigned int)((n + 255) / 256), 1, 256, 1, mappedPositions, positionsOnGpu, n);
         fixed = false;
-        draftLayer(rows, embedRows, n, top, guess != nullptr);
+        // Positions are read from the device. Only reuse a graph for the same attention shape and input buffer.
+        auto propose = [&]{ draftLayer(rows, embedRows, n, top, guess != nullptr); };
+        bool cached = useGraphs && !profile && !dense && !tiedDraft && n == 1 && guess &&
+                      graphBudget == budget && top < budget && (rows == draftPending || rows == draftOwn);
+        if(!cached || !replay(tokenGraphs[-8 - 2 * reachStep(top) - (rows == draftOwn)], propose)) propose();
         if(waitStream() != 0 || failed){
             failed = false;
             return false;
@@ -4260,17 +4267,20 @@ struct GpuModel {
             draftConsumed = true;
         } else if(!moveState(1, false, false)) return false;
         if(remote && !remote->state(STATE_COMMIT, count)) return false;
-        for(int l = firstLayer; l < endLayer; l++){
-            GpuLayer& L = layers[l];
-            if(L.attention) continue;
-            uint64_t at = replayStore + 4ULL * replayStride() * l;
-            uint64_t inputs = at + 4ULL * relayLimit * convWidth;
-            uint64_t alphas = at + 8ULL * relayLimit * convWidth;
-            uint64_t betas = alphas + 4ULL * relayLimit * valueHeads;
-            go("gdnHistory", convWidth / 256, 1, 256, 1, at, L.convHistory, count);
-            go("gdnScan", ssmSize / 32, valueHeads, 128, 1, inputs, alphas, betas, L.dtBias, L.decay, L.state, o, count, 1);
-        }
-        if(usePle && firstLayer <= 1) go("pleHistory", hcWidth / 256, 1, 256, 1, replayStore + 4ULL * replayStride() * layers.size(), pleHistory, count);
+        auto commit = [&]{
+            for(int l = firstLayer; l < endLayer; l++){
+                GpuLayer& L = layers[l];
+                if(L.attention) continue;
+                uint64_t at = replayStore + 4ULL * replayStride() * l;
+                uint64_t inputs = at + 4ULL * relayLimit * convWidth;
+                uint64_t alphas = at + 8ULL * relayLimit * convWidth;
+                uint64_t betas = alphas + 4ULL * relayLimit * valueHeads;
+                go("gdnHistory", convWidth / 256, 1, 256, 1, at, L.convHistory, count);
+                go(count <= 4 ? "gdnScanShort" : "gdnScan", ssmSize / 32, valueHeads, 128, 1, inputs, alphas, betas, L.dtBias, L.decay, L.state, o, count, 1);
+            }
+            if(usePle && firstLayer <= 1) go("pleHistory", hcWidth / 256, 1, 256, 1, replayStore + 4ULL * replayStride() * layers.size(), pleHistory, count);
+        };
+        if(!useGraphs || profile || count > 4 || !replay(tokenGraphs[-count], commit)) commit();
         tokens.insert(tokens.end(), accepted.begin(), accepted.end());
         if(drafting){
             cudaQueue().copyAcross(draftPending, stack + 4ULL * (count - 1) * hcWidth, (size_t)hcWidth * 4, stream);
@@ -4933,6 +4943,7 @@ struct GpuModel {
             }
         }
         givenBack += give;
+        graphBudget = -1; // Rebuild graphs that omitted host copies for an all-resident model.
         return release(true);
     }
 
@@ -5046,7 +5057,7 @@ struct GpuModel {
             ? mappedX + 4ULL * stageOf(l) * hidden * n
             : mappedX;
         bool copied = fine && fusedMix && hidden % 32 == 0;
-        if(copied){
+        if(copied && !(relay && fixedExperts == expertCount)){
             PackedInput& a = packs[0];
             PackedInput& b = fines[0];
             go("quantizeCopy", (unsigned int)((n * hidden / 32 + 7) / 8), 1, 32, 8, x, xOut, n * hidden, a.values, a.scales, a.sums, b.values, b.scales, b.sums);
@@ -5231,7 +5242,13 @@ struct GpuModel {
     }
 
     void wish(int layer, int e) {
-        if(recentPerLayer > 0 && !arriving[(size_t)layer * expertCount + e]) wanted.push_back({layer, e});
+        if(!recentPerLayer) return;
+        size_t at = (size_t)layer * expertCount + e;
+        if(arriving[at]) return;
+        // Admit repeated misses within eight decode steps, avoiding one-off PCIe round trips.
+        uint32_t previous = lastMiss[at];
+        lastMiss[at] = recentTick;
+        if(previous && recentTick - previous <= 8) wanted.push_back({layer, e});
     }
 
     void refresh() {
@@ -5405,6 +5422,7 @@ struct GpuModel {
                         continue;
                     }
                     wish(layer, e);
+                    if(sides[e] < 0) missedUnique++;
                     bool fresh = sides[e] < 0 && warmReady(L) && L.warm[e] >= 0;
                     bool warm = sides[e] == 1 || (fresh && rank < room);
                     rank += fresh ? 1 : 0;
@@ -5424,17 +5442,7 @@ struct GpuModel {
             relayKept += kept;
             relayCpu += cpuRows;
             relayWarm += sent;
-            std::set<int> distinct;
-            for(int t = 0; t < n; t++){
-                for(int k = 0; k < expertsUsed; k++){
-                    int e = chosen[(size_t)t * expertsUsed + k];
-                    if(e < 0 || e >= expertCount || L.slot[e] >= 0) continue;
-                    if(tailActive() && k >= tailSkip) continue;
-                    missedRoutes++;
-                    distinct.insert(e);
-                }
-            }
-            missedUnique += distinct.size();
+            missedRoutes += misses;
             L.lastRouting.assign(chosen + (size_t)(n - 1) * expertsUsed, chosen + (size_t)n * expertsUsed);
             routedCount += routes;
             residentCount += kept;
@@ -6008,7 +6016,7 @@ struct GpuModel {
             : mappedExpertOut;
         if(!perLayer && cpuRows > 0) go("copyWords", (unsigned int)((cpuRows * hidden + 255) / 256), 1, 256, 1, mappedExpertOut, expertOut + 4ULL * cpuBase * hidden, cpuRows * hidden);
         if(relay && timing) go("stampTime", 1, 1, 1, 1, mappedTimeline + 32ULL * l + 8);
-        if(relay) go("awaitHost", 1, 1, 1, 1, mappedFlags + 128, mappedFlags, l, spillCounts + 4ULL * l, mappedFlags + 192, mappedFlags + 160);
+        if(relay && fixedExperts != expertCount) go("awaitHost", 1, 1, 1, 1, mappedFlags + 128, mappedFlags, l, spillCounts + 4ULL * l, mappedFlags + 192, mappedFlags + 160);
         if(relay && timing) go("stampTime", 1, 1, 1, 1, mappedTimeline + 32ULL * l + 16);
         go("writeExperts", (unsigned int)((n * hidden + 255) / 256), 1, 256, 1, stack, shared, scalar, expertOut, spillFrom, spillBase, routeWeights, lists, inj, n);
         if(steerDirs && l >= 0 && l < (int)steerLayer.size() && steerLayer[l]) go("steerProject", (unsigned int)(n * hcCount), 1, 256, 1, stack, steerDirs + 4ULL * l * hidden, steerFlag);
@@ -6419,9 +6427,11 @@ struct GpuModel {
         };
         size_t layerStart = streamDone;
         while(streamDone < streamPieces.size() && streamPieces[streamDone].layer == layer){
-            if(!keptDone && streamDone - layerStart == (size_t)stageSides) runKept();
             const Piece& piece = streamPieces[streamDone];
             int side = (int)(streamDone % stageSides);
+            // Fill a pending DMA gap with resident experts before blocking the compute stream.
+            if(!keptDone && (streamDone - layerStart == (size_t)stageSides ||
+                (queue.eventQuery && queue.eventQuery(moved[side]) != 0))) runKept();
             queue.streamWait(stream, moved[side], 0);
             Batch b;
             bool open = false;
@@ -6964,16 +6974,18 @@ struct GpuModel {
             GpuLayer& L = layers[l];
             uint32_t want = ticket * 64u + (uint32_t)l + 1u;
             auto clock = std::chrono::steady_clock::now();
+            unsigned spins = 0;
             while(hostFlags[16] < want){
                 _mm_pause();
-                if(since(clock) > 20000.0){
+                if((++spins & 255u) == 0 && since(clock) > 20000.0){
                     if(!failed) launchProblem = "the gpu never reached layer " + std::to_string(l);
                     failed = true;
                     break;
                 }
             }
-            waitMs += since(clock);
-            serveWait += since(clock);
+            double waited = since(clock);
+            waitMs += waited;
+            serveWait += waited;
             if(timing) cpuSaw[l] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
             if(failed){
                 _mm_sfence();
@@ -7272,6 +7284,7 @@ struct GpuModel {
         embedMs = 0;
         headMs = 0;
         pleMs = 0;
+        priorExpertMs += expertMs;
         expertMs = 0;
         waitMs = 0;
         spilledRows = 0;

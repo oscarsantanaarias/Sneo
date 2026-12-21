@@ -2322,7 +2322,8 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     uint64_t sentBefore = frontLink.sentBytes, gotBefore = frontLink.gotBytes;
     double waitedBefore = brain.gpu ? brain.gpu->frontMs : 0;
     bool narrow = brain.gpu && request.logprobs < 0 && request.repeatPenalty == 1.0f && (request.temperature <= 0.0f || (request.topK > 0 && request.topK <= 64));
-    request.shortlist = narrow ? 64 : 0;
+    bool greedy = narrow && request.temperature <= 0.0f && brain.gpu->file.arch == "qwen4exp";
+    request.shortlist = greedy ? 1 : narrow ? 64 : 0;
     if(brain.gpu && !side && brain.gpu->setSteer(request.uncensored)){
         boundary.clear();
         turnBoundary.clear();

@@ -929,7 +929,7 @@ inline GenerateResult runGenerate(SOCKET client, const GenerateRequest& req, Gen
             std::vector<int> copy = longest > 0 ? index.propose(reach, matched) : std::vector<int>();
             if(hooks.copyLeast > 0 && matched < hooks.copyLeast) copy.clear();
             std::vector<int> guess = hooks.propose && matched < 12 ? hooks.propose(token, depth) : std::vector<int>();
-            copied = !copy.empty() && (matched >= 12 || guess.empty() || (copy.size() > guess.size() && copy[0] == guess[0]));
+            copied = !copy.empty() && (matched >= 12 || guess.empty() || (copy.size() > guess.size() && std::equal(guess.begin(), guess.end(), copy.begin())));
             draft = copied ? copy : guess;
         }
         if(quiet > 0) quiet--;

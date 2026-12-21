@@ -1047,6 +1047,8 @@ __device__ __forceinline__ void deepRows(DeepSpace<STAGE, TOK>& s, DeepFine<STAG
             float lowB = rowB.x, highB = rowB.y, offB = rowB.z;
             #pragma unroll
             for(int nt = 0; nt < 8; nt++){
+                // Skip whole eight-token MMA groups together across the warp.
+                if(first + band + nt * 8 >= total) break;
                 int tok = band + nt * 8 + gid;
                 int t0 = band + nt * 8 + quad * 2;
                 float4 pair = *(const float4*)&s.marks[h][t0];
@@ -4047,8 +4049,8 @@ extern "C" __global__ void gdnHistory(const float* qkv, float* history, int n) {
 #define SCAN_TOKENS 16
 
 extern "C" __global__ void gdnScan(const float* u, const float* alpha, const float* beta, const float* dtBias, const float* decay, float* state, float* out, int n, int keep) {
-    __shared__ float qs[SCAN_TOKENS][4][33];
-    __shared__ float ks[SCAN_TOKENS][4][33];
+    __shared__ __align__(16) float qs[SCAN_TOKENS][4][36];
+    __shared__ __align__(16) float ks[SCAN_TOKENS][4][36];
     __shared__ float vs[SCAN_TOKENS][32];
     __shared__ float gs[SCAN_TOKENS];
     __shared__ float bs[SCAN_TOKENS];
@@ -4094,9 +4096,16 @@ extern "C" __global__ void gdnScan(const float* u, const float* alpha, const flo
 
         for(int t = 0; t < count; t++){
             float g = gs[t], b = bs[t];
+            // Each lane reads eight aligned vectors. The padded stride separates the four parts across banks.
+            __align__(16) float keys[32], queries[32];
+            #pragma unroll
+            for(int i = 0; i < 8; i++){
+                ((float4*)keys)[i] = ((const float4*)ks[t][part])[i];
+                ((float4*)queries)[i] = ((const float4*)qs[t][part])[i];
+            }
             float kv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             #pragma unroll
-            for(int i = 0; i < 32; i++) kv[i & 3] += s[i] * ks[t][part][i];
+            for(int i = 0; i < 32; i++) kv[i & 3] += s[i] * keys[i];
             float dot = kv[0] + kv[1] + kv[2] + kv[3];
             dot += __shfl_xor_sync(0xffffffff, dot, 1);
             dot += __shfl_xor_sync(0xffffffff, dot, 2);
@@ -4105,8 +4114,8 @@ extern "C" __global__ void gdnScan(const float* u, const float* alpha, const flo
             float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             #pragma unroll
             for(int i = 0; i < 32; i++){
-                s[i] = g * s[i] + ks[t][part][i] * delta;
-                o[i & 3] += s[i] * qs[t][part][i];
+                s[i] = g * s[i] + keys[i] * delta;
+                o[i & 3] += s[i] * queries[i];
             }
             float sum = o[0] + o[1] + o[2] + o[3];
             sum += __shfl_xor_sync(0xffffffff, sum, 1);

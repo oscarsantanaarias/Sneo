@@ -1,12 +1,48 @@
 # Sneo
 
-Sneo runs Qwen3.8-Flash-Next, Qwen3.6, Qwen3.5 and Gemma 4 models on one NVIDIA or AMD GPU and uses the CPU, RAM and SSD for whatever does not fit in video memory, so a 70 GB model runs on a 24 GB card. It reads the model's GGUF files directly: there is no conversion step and no second copy of the model.
+Sneo runs Qwen4 35B-A3B, Qwen3.8-Flash-Next, Qwen3.6, Qwen3.5 and Gemma 4 models on one NVIDIA or AMD GPU and uses the CPU, RAM and SSD for whatever does not fit in video memory, so a 70 GB model runs on a 24 GB card. It reads the model's GGUF files directly: there is no conversion step and no second copy of the model.
 
 Made by Oscar Santana, a developer from the Dominican Republic: [LinkedIn](https://www.linkedin.com/in/oscar-santana-b1503436b/) · [sneo.dev](https://sneo.dev)
 
 <a href="https://buymeacoffee.com/oscaratr20d" target="_blank">
   <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" width="180" />
 </a>
+
+## December 21, 2026 • Inference update
+
+### Qwen3.8 Flash-Next IQ3_S — choosing a draft
+
+The main model writes the answer. A smaller multi-token prediction (MTP) layer guesses a few tokens ahead. Sneo checks those guesses in a batch against the main model, accepts the matching prefix and continues from the first correction. **Q2 and Q8 describe the draft. The main model stays IQ3_S in both tests.**
+
+- **Sneo Q2** uses the Flash-Next MTP weights. `fetchdraft` retrieves the layer from [Qwen's checkpoint](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) and writes an intermediate GGUF. `draftbuild` separates the expert projections and packs their weights at two bits. The final `modelos/Qwen3.8-Flash-Next.draft-q2.gguf` is 889,036,800 bytes. This conversion requires no training. Allow 8 GiB of free disk space during preparation.
+- **Model Q8** uses the supplied `mtp-Qwen3.8-Flash-Next-Q8_0.gguf`. Sneo looks beside the model, in its parent directory and in their `MTP` subfolders. Keep unrelated drafts out of these directories. **Auto** prefers a local model draft. **Model** restricts selection to that source. **Sneo** selects the shared Q2 for Flash-Next. With speculation enabled, Sneo can prepare a missing Flash-Next Q2 in the background unless Model is selected.
+- In the engine settings, select the acceleration source, set the number of guesses and **Minimum draft confidence**, then save to reload. Lowering confidence lets more guesses reach verification. The best setting depends on the workload. Qwen4 has its own MTP file available from the model catalog.
+
+| Flash-Next GSQ-RCO IQ3_S | Experts in VRAM per layer | HTML decode | HTML prefill | 16K decode | 16K prefill |
+|---|---:|---:|---:|---:|---:|
+| Sneo Q2 | 157 | 123.95 | 145.39 | 80.40 | 2,883.75 |
+| Model MTP Q8_0 | 137 | 127.24 | 134.43 | 70.23 | 2,914.17 |
+
+All speeds are tokens per second. Windows, one RTX 3090 24 GB, vision off, fast routing on, temperature zero, four guesses, 45% minimum confidence and at least 30 seconds of warmup. HTML is the median of three coffee shop prompts with 41 input and 384 output tokens. The long test used one 16,025-token prompt with no reused prefix and 256 output tokens. Q8 led on short HTML. Q2 left room for 20 more experts per layer and decoded faster in the long test. Outputs varied, so these runs establish neither quality equivalence nor a universal speed advantage. Linux throughput remains unmeasured for this comparison.
+
+On the same tests **Qwen4 35B-A3B UD-IQ3_S** with its Q8 MTP, two guesses and 60% confidence reached **195.62 decode / 891.30 prefill** on HTML and **161.92 decode / 6,040.33 prefill** on the long prompt.
+
+### Engine and memory changes
+
+- Qwen now selects the highest logit directly for eligible greedy requests, combines recurrent normalization and quantization, and skips unused output calculations when committing accepted tokens. GPU graphs distinguish sampling paths. Fully resident experts can finish routing before the CPU collects statistics.
+- Draft selection checks agreement with copied prompt text. Repeated misses within one round count once for expert caching. The chat UI keeps the previous summary at the beginning of the reused context.
+- With dynamic KV allocation, Sneo counts reusable GPU pages before evicting experts and reduces speculative memory reservations under pressure. A fresh short request after a full reset can release pages beyond the initial 16,384-token allocation. Active KV stays on the GPU. In a pinned-memory copy test, returning 64 MiB from RAM took 2.75 ms and 512 MiB took 21.70 ms on the test PC.
+- Developer checks include `tools/test_readers.py`, `tools/gdncheck.cpp`, `tools/kvcheck.cpp`, `tools/muse_profile.cpp` and `tools/nemo_cuda.cpp`.
+
+### Experimental model support
+
+| Model | Current status |
+|---|---|
+| Muse Glimmer 1.5 | CUDA text generation, graph replay, batched prefill and optional DFlash 2. Performance work continues on verification, draft projections and acceptance. Direct decoding was faster in our initial comparison. |
+| Mistral 5 Nano / NemoChonk Nano 95B-A7B Preview | Experimental text generation with the tested UD-IQ3_XXS layout, including Q2_K expert projections. Limited to 2,048 tokens total, without tools or MTP. Performance work continues on batching and expert transfers. |
+| DeepSeek V4.1 Flash | GGUF inspection and shard validation. Native inference and performance work are still in progress. No generation benchmark yet. |
+| ERNIE 5.5 Flash | GGUF inspection and shard validation only. Generation is pending. |
+
 
 ## What the app does
 
@@ -115,7 +151,7 @@ Two extra files make Sneo faster. Nobody has to make them by hand: after a model
 
 | File | What it does | When Sneo makes it |
 | --- | --- | --- |
-| `Qwen3.8-Flash-Next.draft-q2.gguf` (0.9 GB) | The draft layer for speculative decoding: it guesses the next tokens and the model checks several at once, about 25 to 30 % faster writing on code | For the 512 expert models, when it is missing. It downloads the layer from [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (about 5 GB), converts it and deletes the download |
+| `Qwen3.8-Flash-Next.draft-q2.gguf` (0.9 GB) | The draft layer for speculative decoding: it guesses the next tokens and the model checks several at once, with results depending on the workload | For the 512 expert models, when it is missing. It downloads the layer from [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (about 5 GB), converts it and deletes the download |
 | `<model>.mxpack` (as big as the model's experts) | The experts rewritten so each one is a single aligned block, read from the SSD in one go instead of page by page | When the model's experts do not fit in your RAM (for example IQ3_XXS with 32 GB). A cold 1808 token prompt went from 24 to 19 s on a GTX 1070 |
 
 The release zip already brings the draft layer in `modelos`, so Sneo does not download it. That file is part of Qwen3.8-Flash-Next, so it keeps the model's license, the Qwen Community License 1.0, in `modelos\QWEN_LICENSE.txt`.

@@ -3611,8 +3611,13 @@ struct GpuModel {
             queue.copyAcross(at + 8ULL * relayLimit * convWidth, alphaOut, (size_t)n * valueHeads * 4, stream);
             queue.copyAcross(at + 8ULL * relayLimit * convWidth + 4ULL * relayLimit * valueHeads, betaOut, (size_t)n * valueHeads * 4, stream);
         }
-        go("gdnNorm", valueHeads, (unsigned int)n, ssmSize, 1, o, z, L.ssmNorm);
-        if(!halvedAll({&L.ssmOut})) pack(o, n * innerWidth, 0);
+        bool needsPack = !halvedAll({&L.ssmOut});
+        bool fuse = needsPack && fine && fusedMix && ssmSize == 128;
+        auto& a = packs[0];
+        auto& b = fines[0];
+        go("gdnNorm", valueHeads, (unsigned int)n, ssmSize, 1, o, z, L.ssmNorm, fuse ? a.values : 0ULL, a.scales, a.sums, b.values, b.scales, b.sums);
+        if(fuse) xPacked = false;
+        if(needsPack && !fuse) pack(o, n * innerWidth, 0);
         project(L.ssmOut, o, 0, y, n);
     }
 
@@ -4341,7 +4346,7 @@ struct GpuModel {
                 uint64_t alphas = at + 8ULL * relayLimit * convWidth;
                 uint64_t betas = alphas + 4ULL * relayLimit * valueHeads;
                 go("gdnHistory", convWidth / 256, 1, 256, 1, at, L.convHistory, count);
-                go(count <= 4 ? "gdnScanShort" : "gdnScan", ssmSize / 32, valueHeads, 128, 1, inputs, alphas, betas, L.dtBias, L.decay, L.state, o, count, 1);
+                go("gdnCommit", ssmSize / 32, valueHeads, 128, 1, inputs, alphas, betas, L.dtBias, L.decay, L.state, count);
             }
             if(usePle && firstLayer <= 1) go("pleHistory", hcWidth / 256, 1, 256, 1, replayStore + 4ULL * replayStride() * layers.size(), pleHistory, count);
         };
@@ -5323,6 +5328,7 @@ struct GpuModel {
         if(arriving[at]) return;
         // Admit repeated misses within eight decode steps, avoiding one-off PCIe round trips.
         uint32_t previous = lastMiss[at];
+        if(previous == recentTick) return;
         lastMiss[at] = recentTick;
         if(previous && recentTick - previous <= 8) wanted.push_back({layer, e});
     }
@@ -6889,7 +6895,8 @@ struct GpuModel {
         mix(outNorm, outDown, outUp, nullptr, from, rows, into, 0);
         pack(into, rows * hidden, 0);
         project(head, into, 0, vocabOut, rows);
-        if(shortlist > 0) go("shortRows", (unsigned int)rows, 1, 512, 1, vocabOut, head.rows, shortlist, mappedLogits);
+        if(shortlist == 1) go("greedyRows", (unsigned int)rows, 1, 1024, 1, vocabOut, head.rows, mappedLogits);
+        else if(shortlist > 0) go("shortRows", (unsigned int)rows, 1, 512, 1, vocabOut, head.rows, shortlist, mappedLogits);
         else go("copyWords", (unsigned int)((rows * head.rows + 255) / 256), 1, 256, 1, vocabOut, mappedLogits, rows * head.rows);
     }
 
@@ -6952,7 +6959,7 @@ struct GpuModel {
         relayRows = n;
         relay = true;
         fixed = true;
-        int key = (((span * 32 + n * 2 + (everyRow ? 1 : 0)) * 4 + reachStep(top)) * 2 + (shortlist > 0 ? 1 : 0)) * 2 + (leaveState ? 1 : 0);
+        int key = (((span * 32 + n * 2 + (everyRow ? 1 : 0)) * 4 + reachStep(top)) * 3 + (shortlist == 1 ? 2 : shortlist > 0 ? 1 : 0)) * 2 + (leaveState ? 1 : 0);
         auto work = [&]{
             for(int l = firstLayer; l < endLayer; l++){
                 front(layers[l], l, n, top);
@@ -7077,7 +7084,7 @@ struct GpuModel {
             auto started = std::chrono::steady_clock::now();
             double launchBefore = helperLaunchMs, waitBefore = helperWaitMs;
             PROCESS_MEMORY_COUNTERS memoryBefore = {};
-            GetProcessMemoryInfo(GetCurrentProcess(), &memoryBefore, sizeof(memoryBefore));
+            if(timing) GetProcessMemoryInfo(GetCurrentProcess(), &memoryBefore, sizeof(memoryBefore));
             gather(L, l, n);
             double gathered = since(started);
             if(foresee && l + 1 < endLayer) foreseeLayer(l + 1, hostNext + (size_t)l * expertsUsed * n, n);
@@ -7095,9 +7102,9 @@ struct GpuModel {
             if(spent > 1000.0 && launchProblem.empty()){
                 bool fast = hostInt8 && hostDotType(L.expertGate.type) && hostDotType(L.expertUp.type) && hostDotType(L.expertDown.type);
                 PROCESS_MEMORY_COUNTERS memoryAfter = {};
-                GetProcessMemoryInfo(GetCurrentProcess(), &memoryAfter, sizeof(memoryAfter));
+                if(timing) GetProcessMemoryInfo(GetCurrentProcess(), &memoryAfter, sizeof(memoryAfter));
                 double helperPart = (helperLaunchMs - launchBefore) + (helperWaitMs - waitBefore);
-                launchProblem = "layer " + std::to_string(l) + " took " + std::to_string((int)spent) + " ms on the cpu (gather " + std::to_string((int)gathered) + " ms, cpu experts " + std::to_string((int)(spent - gathered - helperPart)) + " ms, second gpu " + std::to_string((int)helperPart) + " ms, " + std::to_string(memoryAfter.PageFaultCount - memoryBefore.PageFaultCount) + " page faults, " + std::to_string(cpuRows) + " rows, " + (fast ? "int8" : "float") + " path, types " + std::to_string(L.expertGate.type) + "/" + std::to_string(L.expertUp.type) + "/" + std::to_string(L.expertDown.type) + ")";
+                launchProblem = "layer " + std::to_string(l) + " took " + std::to_string((int)spent) + " ms on the cpu (gather " + std::to_string((int)gathered) + " ms, cpu experts " + std::to_string((int)(spent - gathered - helperPart)) + " ms, second gpu " + std::to_string((int)helperPart) + " ms, " + (timing ? std::to_string(memoryAfter.PageFaultCount - memoryBefore.PageFaultCount) + " page faults, " : "") + std::to_string(cpuRows) + " rows, " + (fast ? "int8" : "float") + " path, types " + std::to_string(L.expertGate.type) + "/" + std::to_string(L.expertUp.type) + "/" + std::to_string(L.expertDown.type) + ")";
             }
         }
         return true;

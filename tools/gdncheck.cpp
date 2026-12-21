@@ -7,12 +7,22 @@ int main() {
     if(!cu.ready) return 1;
     std::string src = modelKernelSource;
     auto gate = src.find("__device__ __forceinline__ float gateOf");
-    auto scan = src.find("template<int Tile>\n__device__ __forceinline__ void scanRows");
+    auto scan = src.find("template<int Tile, bool Emit = true>\n__device__ __forceinline__ void scanRows");
     auto end = src.find("extern \"C\" __global__ void gdnNorm", scan);
     if(gate == src.npos || scan == src.npos || end == src.npos) return 2;
     std::string code = "typedef unsigned long long u64;\n#define VHEADS 48\n#define KHEADS 16\n"
                        "#define CONVW 10240\n#define INNER 6144\n";
     code += src.substr(gate, src.find("\n}", gate) + 3 - gate) + src.substr(scan, end - scan);
+    code += "typedef signed char i8;\n#define SILU_NORM 0\n";
+    for(auto at : {src.find("__device__ float blockSum("), src.rfind("__device__ __forceinline__ void fineGroup("),
+                   src.find("extern \"C\" __global__ void quantizeFine("), end}){
+        if(at == src.npos) return 2;
+        code += src.substr(at, src.find("\n}", at) + 3 - at);
+    }
+    auto pick = src.find("template<bool Greedy>");
+    auto route = src.find("extern \"C\" __global__ void routeTop(", pick);
+    if(pick == src.npos || route == src.npos) return 2;
+    code += src.substr(pick, route - pick);
     KernelModule module;
     if(!buildModule(code, module)){
         puts(module.log.c_str());
@@ -37,7 +47,14 @@ int main() {
         for(int keep : {0, 1}){
             void* args[] = {&u, &alpha, &beta, &bias, &decay, &state, &out, &n, &keep};
             std::vector<float> ref(6144 * n + stateSize), got(ref.size());
-            for(int pass : {0, 1}){
+            for(int pass = 0; pass < 2 + keep; pass++){
+                if(pass == 2){
+                    void* commit[] = {&u, &alpha, &beta, &bias, &decay, &state, &n};
+                    if(cu.copyUp(state, start.data(), stateSize * 4) ||
+                       !launchKernel(kernelFunction(module, "gdnCommit"), 4, 48, 128, 1, 0, commit) ||
+                       cu.sync() || cu.copyDown(got.data() + 6144 * n, state, stateSize * 4) || got != ref) return 8;
+                    continue;
+                }
                 bool group = pass && n > 4;
                 auto fn = kernelFunction(module, !pass ? "gdnScan" : group ? "gdnScanGroup" : "gdnScanShort");
                 if(cu.copyUp(state, start.data(), stateSize * 4) ||
@@ -53,5 +70,30 @@ int main() {
             }
         }
     }
-    puts("GDN output and state match");
+    int count = 3 * 6144;
+    auto input = make(count), weight = make(128);
+    int bytes = 2 * count + 4 * (count / 32) * 4;
+    std::vector<unsigned char> ref(bytes), got(bytes);
+    for(bool fuse : {false, true}){
+        auto buffer = make(bytes / 4), scales = buffer + count, sums = scales + count / 8;
+        auto fine = sums + count / 8, extra = fine + count, totals = extra + count / 8;
+        uint64_t packed = fuse ? buffer : 0;
+        void* norm[] = {&out, &u, &weight, &packed, &scales, &sums, &fine, &extra, &totals};
+        void* pack[] = {&out, &count, &buffer, &scales, &sums, &fine, &extra, &totals};
+        if(cu.copyDown(blank.data(), input, count * 4) || cu.copyUp(out, blank.data(), count * 4) ||
+           !launchKernel(kernelFunction(module, "gdnNorm"), 48, 3, 128, 1, 0, norm) ||
+           (!fuse && !launchKernel(kernelFunction(module, "quantizeFine"), count / 256, 1, 32, 8, 0, pack)) ||
+           cu.sync() || cu.copyDown((fuse ? got : ref).data(), buffer, bytes)) return 9;
+    }
+    if(got != ref) return 10;
+    int width = 4097;
+    std::vector<float> logits(3 * width, -1.0f);
+    logits[0] = logits[width - 1] = logits[width + 71] = logits[3 * width - 1] = 4.0f;
+    unsigned int result[6] = {};
+    void* args[] = {&input, &width, &out};
+    if(cu.copyUp(input, logits.data(), logits.size() * 4) ||
+       !launchKernel(kernelFunction(module, "greedyRows"), 3, 1, 1024, 1, 0, args) ||
+       cu.sync() || cu.copyDown(result, out, sizeof(result)) ||
+       result[1] != 0 || result[3] != 71 || result[5] != width - 1) return 11;
+    puts("GDN output, state, quantized buffers and greedy selection match");
 }

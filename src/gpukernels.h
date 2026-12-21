@@ -2483,14 +2483,14 @@ __device__ __forceinline__ void fineGroup(float v, int group, i8* packed, float*
     for(int step = 16; step > 0; step >>= 1) restPeak = fmaxf(restPeak, __shfl_xor_sync(0xffffffff, restPeak, step));
     float e = restPeak / 127.0f;
     int r = e > 0.0f ? __float2int_rn(rest / e) : 0;
-    packed[group * 32 + threadIdx.x] = (i8)q;
-    fine[group * 32 + threadIdx.x] = (i8)r;
+    packed[group * 32 + (threadIdx.x & 31)] = (i8)q;
+    fine[group * 32 + (threadIdx.x & 31)] = (i8)r;
     int total = q, totalFine = r;
     for(int step = 16; step > 0; step >>= 1){
         total += __shfl_xor_sync(0xffffffff, total, step);
         totalFine += __shfl_xor_sync(0xffffffff, totalFine, step);
     }
-    if(threadIdx.x == 0){
+    if((threadIdx.x & 31) == 0){
         scales[group] = d;
         sums[group] = total;
         fineScales[group] = e;
@@ -3860,7 +3860,8 @@ extern "C" __global__ void swiglu(const float* gate, const float* up, float* out
     out[i] = g * gateOf(g) * up[i];
 }
 
-extern "C" __global__ void pickTop(const float* logits, int count, unsigned int* out) {
+template<bool Greedy>
+__device__ __forceinline__ void pickRow(const float* logits, int count, unsigned int* out) {
     __shared__ float values[32];
     __shared__ int places[32];
     __shared__ float scratch[32];
@@ -3906,6 +3907,13 @@ extern "C" __global__ void pickTop(const float* logits, int count, unsigned int*
     __syncthreads();
     float top = values[0];
     int chosen = places[0];
+    if(Greedy){
+        if(threadIdx.x == 0){
+            out[0] = __float_as_uint(top);
+            out[1] = (unsigned int)chosen;
+        }
+        return;
+    }
     float sum = 0.0f;
     for(int i = threadIdx.x; i < count; i += blockDim.x) sum += __expf(logits[i] - top);
     sum = blockSum(sum, scratch);
@@ -3913,6 +3921,14 @@ extern "C" __global__ void pickTop(const float* logits, int count, unsigned int*
         out[0] = (unsigned int)chosen;
         out[1] = __float_as_uint(1.0f / sum);
     }
+}
+
+extern "C" __global__ void pickTop(const float* logits, int count, unsigned int* out) {
+    pickRow<false>(logits, count, out);
+}
+
+extern "C" __global__ void greedyRows(const float* logits, int count, unsigned int* out) {
+    pickRow<true>(logits + (u64)blockIdx.x * count, count, out + 2 * blockIdx.x);
 }
 
 extern "C" __global__ void routeTop(const float* logits, int* ids, float* weights) {
@@ -4049,7 +4065,7 @@ extern "C" __global__ void gdnHistory(const float* qkv, float* history, int n) {
     }
 }
 
-template<int Tile>
+template<int Tile, bool Emit = true>
 __device__ __forceinline__ void scanRows(const float* u, const float* alpha, const float* beta, const float* dtBias, const float* decay, float* state, float* out, int n, int keep) {
     __shared__ __align__(16) float qs[Tile][4][36];
     __shared__ __align__(16) float ks[Tile][4][36];
@@ -4073,7 +4089,7 @@ __device__ __forceinline__ void scanRows(const float* u, const float* alpha, con
         #pragma unroll
         for(int t = 0; t < Tile; t++){
             const float* row = u + (u64)(first + t) * CONVW;
-            q[t] = t < count ? row[kh * 128 + tid] : 0.0f;
+            if(Emit) q[t] = t < count ? row[kh * 128 + tid] : 0.0f;
             key[t] = t < count ? row[KHEADS * 128 + kh * 128 + tid] : 0.0f;
         }
         #pragma unroll
@@ -4089,7 +4105,7 @@ __device__ __forceinline__ void scanRows(const float* u, const float* alpha, con
         }
         #pragma unroll
         for(int t = 0; t < Tile; t++){
-            qs[t][tid >> 5][tid & 31] = q[t];
+            if(Emit) qs[t][tid >> 5][tid & 31] = q[t];
             ks[t][tid >> 5][tid & 31] = key[t];
         }
         #pragma unroll
@@ -4103,7 +4119,7 @@ __device__ __forceinline__ void scanRows(const float* u, const float* alpha, con
             #pragma unroll
             for(int i = 0; i < 8; i++){
                 ((float4*)keys)[i] = ((const float4*)ks[t][part])[i];
-                ((float4*)queries)[i] = ((const float4*)qs[t][part])[i];
+                if(Emit) ((float4*)queries)[i] = ((const float4*)qs[t][part])[i];
             }
             float kv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             #pragma unroll
@@ -4117,8 +4133,9 @@ __device__ __forceinline__ void scanRows(const float* u, const float* alpha, con
             #pragma unroll
             for(int i = 0; i < 32; i++){
                 s[i] = g * s[i] + keys[i] * delta;
-                o[i & 3] += s[i] * queries[i];
+                if(Emit) o[i & 3] += s[i] * queries[i];
             }
+            if(!Emit) continue;
             float sum = o[0] + o[1] + o[2] + o[3];
             sum += __shfl_xor_sync(0xffffffff, sum, 1);
             sum += __shfl_xor_sync(0xffffffff, sum, 2);
@@ -4129,6 +4146,10 @@ __device__ __forceinline__ void scanRows(const float* u, const float* alpha, con
     if(!keep) return;
     #pragma unroll
     for(int i = 0; i < 32; i++) S[(part * 32 + i) * 128 + j] = s[i];
+}
+
+extern "C" __global__ void gdnCommit(const float* u, const float* alpha, const float* beta, const float* dtBias, const float* decay, float* state, int n) {
+    scanRows<4, false>(u, alpha, beta, dtBias, decay, state, nullptr, n, 1);
 }
 
 extern "C" __global__ void gdnScanShort(const float* u, const float* alpha, const float* beta, const float* dtBias, const float* decay, float* state, float* out, int n, int keep) {
@@ -4258,7 +4279,7 @@ extern "C" __global__ void __launch_bounds__(64) gdnScanGroup(const float* u, co
 }
 #endif
 
-extern "C" __global__ void gdnNorm(float* o, const float* z, const float* weight) {
+extern "C" __global__ void gdnNorm(float* o, const float* z, const float* weight, i8* packed, float* scales, int* sums, i8* fine, float* fineScales, int* fineSums) {
     __shared__ float scratch[32];
     int h = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
     u64 at = (u64)t * INNER + h * 128 + j;
@@ -4270,6 +4291,7 @@ extern "C" __global__ void gdnNorm(float* o, const float* z, const float* weight
 #else
     o[at] = v * inv * weight[j] * gateOf(g);
 #endif
+    if(packed) fineGroup(o[at], (int)(at / 32), packed, scales, sums, fine, fineScales, fineSums);
 }
 
 extern "C" __global__ void attnPrepare(float* q, const float* k, const float* v, float* iq, const float* ik, const float* queryNorm, const float* keyNorm, const float* indexNorm, i8* keys, float* keyScales, i8* values, float* valueScales, i8* indexRaw, float* indexScales, const float* ropeCos, const float* ropeSin, const int* positions) {

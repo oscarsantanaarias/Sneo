@@ -1184,6 +1184,10 @@ struct GpuModel {
     bool loadFile(const ModelFile& opened, const std::string& path, int threads) {
         keepFullSpeed();
         file = opened;
+        if(!file.reader.empty()){
+            problem = file.reader + " supports GGUF inspection only";
+            return false;
+        }
         if(file.arch == "gemma4") return loadGemma(path, threads);
         if(file.arch == "hy_v4_flash") return loadHy4(path, threads);
         if(file.arch == "glm5-next") return loadGlm(path, threads);

@@ -562,7 +562,14 @@ void loadBrain(std::string path, uint64_t ticket) {
     ModelFile file;
     std::string error;
     auto nextWords = std::make_unique<Tokenizer>();
-    if(!openModel(path, file, error) || !nextWords->load(file, error)){
+    bool opened = openModel(path, file, error);
+    if(opened && !file.reader.empty()){
+        brainProblem = file.reader + " GGUF indexed. Text generation is unavailable for " + file.arch;
+        brainState = -1;
+        std::cout << brainProblem << std::endl;
+        return;
+    }
+    if(!opened || !nextWords->load(file, error)){
         brainProblem = error;
         brainState = -1;
         std::cout << "tokenizer failed: " << error << std::endl;
@@ -2830,6 +2837,7 @@ void handleClient(SOCKET client) {
         }
         {
             std::lock_guard<std::mutex> held(preparing.lock);
+            out << ",\"readerArchitectures\":[\"deepseek41\",\"nemochonk\",\"muse-glimmer\",\"ernie5_5\",\"ernie55\"]";
             out << ",\"architectures\":[\"qwen4exp\",\"qwen35moe\",\"qwen35\",\"gemma4\",\"hy_v4_flash\",\"glm5-next\",\"inkling2_loop\",\"lfm3\"]";
             out << ",\"sneoDraft\":" << (fs::exists(fs::path(modelsHome()) / "Qwen3.8-Flash-Next.draft-q2.gguf") ? "true" : "false");
             out << ",\"prepare\":{\"task\":" << quoteJson(preparing.task) << ",\"done\":" << preparing.done << ",\"total\":" << preparing.total
@@ -2929,6 +2937,8 @@ void handleClient(SOCKET client) {
         std::lock_guard<std::mutex> guard(engine.lock);
         std::ostringstream out;
         out << "{\"success\":" << (ok ? "true" : "false") << ",\"cargado\":" << (engine.loaded ? "true" : "false") << ",\"ruta\":" << quoteJson(engine.modelPath)
+            << ",\"reader\":" << quoteJson(engine.model.reader) << ",\"arch\":" << quoteJson(engine.model.arch)
+            << ",\"tensors\":" << engine.model.tensors.size() << ",\"readOnly\":" << (engine.model.reader.empty() ? "false" : "true")
             << ",\"capas\":" << engine.model.layers << ",\"expertos\":" << engine.model.experts << ",\"error\":" << quoteJson(engine.loadError) << "}";
         replyHttp(client, 200, out.str());
         closesocket(client);
@@ -3204,6 +3214,38 @@ void doorLoop() {
 }
 
 int main(int argc, char* argv[]) {
+    if(argc > 1 && std::string(argv[1]) == "--inspect"){
+        if(argc != 3){
+            std::cerr << "Usage: master --inspect <GGUF path>" << std::endl;
+            return 2;
+        }
+        ModelFile model;
+        std::string error;
+        if(!openModel(argv[2],model,error)){
+            std::cerr << error << std::endl;
+            return 1;
+        }
+        std::map<std::string,int> types, attention;
+        for(auto& t : model.tensors) ++types[typeInfo(t.type).name];
+        for(auto& kind : model.attention) ++attention[kind];
+        std::cout << "{\"name\":" << quoteJson(model.name) << ",\"arch\":" << quoteJson(model.arch)
+                  << ",\"reader\":" << quoteJson(model.reader) << ",\"files\":" << model.paths.size()
+                  << ",\"layers\":" << model.layers << ",\"hidden\":" << model.hidden
+                  << ",\"context\":" << model.contextLength << ",\"experts\":" << model.experts
+                  << ",\"expertsUsed\":" << model.expertsUsed << ",\"embeddingRows\":" << model.vocabRows
+                  << ",\"tensors\":" << model.tensors.size() << ",\"bytes\":" << model.totalBytes;
+        for(auto group : {&types,&attention}){
+            std::cout << (group == &types ? ",\"types\":{" : ",\"attention\":{");
+            bool first = true;
+            for(auto& entry : *group){
+                std::cout << (first ? "" : ",") << quoteJson(entry.first) << ":" << entry.second;
+                first = false;
+            }
+            std::cout << "}";
+        }
+        std::cout << "}" << std::endl;
+        return 0;
+    }
     keepFullSpeed();
     std::string missing = missingCpuFeatures();
     if(!missing.empty()){

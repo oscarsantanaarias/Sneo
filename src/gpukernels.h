@@ -4046,14 +4046,13 @@ extern "C" __global__ void gdnHistory(const float* qkv, float* history, int n) {
     }
 }
 
-#define SCAN_TOKENS 16
-
-extern "C" __global__ void gdnScan(const float* u, const float* alpha, const float* beta, const float* dtBias, const float* decay, float* state, float* out, int n, int keep) {
-    __shared__ __align__(16) float qs[SCAN_TOKENS][4][36];
-    __shared__ __align__(16) float ks[SCAN_TOKENS][4][36];
-    __shared__ float vs[SCAN_TOKENS][32];
-    __shared__ float gs[SCAN_TOKENS];
-    __shared__ float bs[SCAN_TOKENS];
+template<int Tile>
+__device__ __forceinline__ void scanRows(const float* u, const float* alpha, const float* beta, const float* dtBias, const float* decay, float* state, float* out, int n, int keep) {
+    __shared__ __align__(16) float qs[Tile][4][36];
+    __shared__ __align__(16) float ks[Tile][4][36];
+    __shared__ float vs[Tile][32];
+    __shared__ float gs[Tile];
+    __shared__ float bs[Tile];
     int h = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int part = lane & 3, col = warp * 8 + (lane >> 2), j = blockIdx.x * 32 + col;
     int kh = h % KHEADS;
@@ -4064,18 +4063,18 @@ extern "C" __global__ void gdnScan(const float* u, const float* alpha, const flo
     float bias = dtBias[h];
     float rate = decay[h];
 
-    for(int first = 0; first < n; first += SCAN_TOKENS){
-        int count = min(SCAN_TOKENS, n - first);
+    for(int first = 0; first < n; first += Tile){
+        int count = min(Tile, n - first);
         __syncthreads();
-        float q[SCAN_TOKENS], key[SCAN_TOKENS], v[SCAN_TOKENS / 4];
+        float q[Tile], key[Tile], v[Tile / 4];
         #pragma unroll
-        for(int t = 0; t < SCAN_TOKENS; t++){
+        for(int t = 0; t < Tile; t++){
             const float* row = u + (u64)(first + t) * CONVW;
             q[t] = t < count ? row[kh * 128 + tid] : 0.0f;
             key[t] = t < count ? row[KHEADS * 128 + kh * 128 + tid] : 0.0f;
         }
         #pragma unroll
-        for(int r = 0; r < SCAN_TOKENS / 4; r++){
+        for(int r = 0; r < Tile / 4; r++){
             int t = r * 4 + (tid >> 5);
             v[r] = t < count ? u[(u64)(first + t) * CONVW + 2 * KHEADS * 128 + h * 128 + blockIdx.x * 32 + lane] : 0.0f;
         }
@@ -4086,12 +4085,12 @@ extern "C" __global__ void gdnScan(const float* u, const float* alpha, const flo
             bs[tid] = gateOf(beta[(first + tid) * VHEADS + h]);
         }
         #pragma unroll
-        for(int t = 0; t < SCAN_TOKENS; t++){
+        for(int t = 0; t < Tile; t++){
             qs[t][tid >> 5][tid & 31] = q[t];
             ks[t][tid >> 5][tid & 31] = key[t];
         }
         #pragma unroll
-        for(int r = 0; r < SCAN_TOKENS / 4; r++) vs[r * 4 + (tid >> 5)][lane] = v[r];
+        for(int r = 0; r < Tile / 4; r++) vs[r * 4 + (tid >> 5)][lane] = v[r];
         __syncthreads();
 
         for(int t = 0; t < count; t++){
@@ -4129,10 +4128,19 @@ extern "C" __global__ void gdnScan(const float* u, const float* alpha, const flo
     for(int i = 0; i < 32; i++) S[(part * 32 + i) * 128 + j] = s[i];
 }
 
+extern "C" __global__ void gdnScanShort(const float* u, const float* alpha, const float* beta, const float* dtBias, const float* decay, float* state, float* out, int n, int keep) {
+    scanRows<4>(u, alpha, beta, dtBias, decay, state, out, n, keep);
+}
+
+extern "C" __global__ void gdnScan(const float* u, const float* alpha, const float* beta, const float* dtBias, const float* decay, float* state, float* out, int n, int keep) {
+    scanRows<16>(u, alpha, beta, dtBias, decay, state, out, n, keep);
+}
+
+#define SCAN_TOKENS 16
 #if VHEADS == 3 * KHEADS
 extern "C" __global__ void __launch_bounds__(64) gdnScanGroup(const float* u, const float* alpha, const float* beta, const float* dtBias, const float* decay, float* state, float* out, int n, int keep) {
-    __shared__ float qs[SCAN_TOKENS][4][33];
-    __shared__ float ks[SCAN_TOKENS][4][33];
+    __shared__ __align__(16) float qs[SCAN_TOKENS][4][36];
+    __shared__ __align__(16) float ks[SCAN_TOKENS][4][36];
     __shared__ float vs[3][SCAN_TOKENS][16];
     __shared__ float gs[3][SCAN_TOKENS];
     __shared__ float bs[3][SCAN_TOKENS];
@@ -4186,11 +4194,11 @@ extern "C" __global__ void __launch_bounds__(64) gdnScanGroup(const float* u, co
         __syncthreads();
 
         for(int t = 0; t < count; t++){
-            float kk[32], qq[32];
+            __align__(16) float kk[32], qq[32];
             #pragma unroll
-            for(int i = 0; i < 32; i++){
-                kk[i] = ks[t][part][i];
-                qq[i] = qs[t][part][i];
+            for(int i = 0; i < 8; i++){
+                ((float4*)kk)[i] = ((const float4*)ks[t][part])[i];
+                ((float4*)qq)[i] = ((const float4*)qs[t][part])[i];
             }
             float kv[3][4];
             #pragma unroll

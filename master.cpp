@@ -2289,7 +2289,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     uint64_t routedBefore = brain.gpu ? brain.gpu->decodeRouted : 0;
     uint64_t residentBefore = brain.gpu ? brain.gpu->decodeResident : 0;
     uint64_t helpedBefore = brain.gpu ? brain.gpu->helper.rows : 0;
-    double expertBefore = brain.gpu ? brain.gpu->expertMs : 0;
+    double expertBefore = brain.gpu ? brain.gpu->totalExpertMs() : 0;
     uint64_t coldBefore = brain.gpu ? brain.gpu->coldExperts : 0;
     uint64_t foreseenBefore = brain.gpu ? brain.gpu->foreseen : 0;
     uint64_t liftedBefore = brain.gpu ? brain.gpu->liftCount : 0;
@@ -2346,7 +2346,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     if(!result.thinkingCut.empty()) std::cout << ", thinking closed at " << result.thinkingTokens << " tokens (" << result.thinkingCut << ")";
     // ms de las vueltas al nodo y ms que esta pc de verdad espero por el (en un prompt largo parte de la vuelta pasa mientras hace sus capas)
     if(split) std::cout << ", " << frontLink.node << " " << frontLink.roundMs - frontBefore << " ms in " << frontLink.rounds - roundsBefore << " rounds (this pc waited " << brain.gpu->frontMs - waitedBefore << " ms), " << (frontLink.sentBytes - sentBefore) / 1048576.0 << " MB sent and " << (frontLink.gotBytes - gotBefore) / 1048576.0 << " MB back";
-    if(brain.gpu) std::cout << ", cpu experts " << brain.gpu->expertMs - expertBefore << " ms, " << brain.gpu->coldExperts - coldBefore << " outside the warm cache, " << brain.gpu->foreseen - foreseenBefore << " read ahead (" << brain.gpu->foreseenUsed - usedBefore << " used)";
+    if(brain.gpu) std::cout << ", cpu experts " << brain.gpu->totalExpertMs() - expertBefore << " ms, " << brain.gpu->coldExperts - coldBefore << " outside the warm cache, " << brain.gpu->foreseen - foreseenBefore << " read ahead (" << brain.gpu->foreseenUsed - usedBefore << " used)";
     if(brain.gpu && brain.gpu->liftCount > liftedBefore) std::cout << ", " << brain.gpu->liftCount - liftedBefore << " recent experts brought to video memory";
     if(brain.gpu && brain.gpu->denseHostBytes) std::cout << ", layers in ram: cpu worked " << brain.gpu->denseWork - denseWorkBefore << " ms and waited " << brain.gpu->denseWait - denseWaitBefore << " ms for the gpu";
     if(brain.gpu && brain.gpu->relayRoutes > relayRoutesBefore) std::cout << ", verify passes: " << 100.0 * (double)(brain.gpu->relayKept - relayKeptBefore) / (double)(brain.gpu->relayRoutes - relayRoutesBefore) << "% of routes in vram, " << brain.gpu->relayWarm - relayWarmBefore << " rows from pinned ram, " << brain.gpu->relayCpu - relayCpuBefore << " on the cpu, host waited " << brain.gpu->serveWait - serveWaitBefore << " ms for the gpu and worked " << brain.gpu->serveWork - serveWorkBefore << " ms";

@@ -180,7 +180,7 @@ extern "C" __global__ void __launch_bounds__(256) museP4Quant(const float* x,int
     }
 }
 template<int NCG,int NW,int NV>
-__device__ __forceinline__ void museP4MulCore(const u8* qs,const float2* dm,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
+__device__ __forceinline__ void museP4MulCore(const u8* qs,const u32* dm,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
     __shared__ float shared[NV][NW][NCG][128];
     int lane=threadIdx.x,g=lane>>2,t=lane&3,iw=threadIdx.y%NW,iv=threadIdx.y/NW;
     int tile=blockIdx.y*NV+iv;
@@ -189,7 +189,7 @@ __device__ __forceinline__ void museP4MulCore(const u8* qs,const float2* dm,cons
     int cgBase=blockIdx.x*NCG;
     const MuseP4Act* actSet=act+(u64)blockIdx.x*nu*NCG;
     const int4* xq=(const int4*)qs+(u64)tile*nu*128+lane;
-    const float2* xd=dm+(u64)tile*nu*16+g;
+    const u32* xd=dm+(u64)tile*nu*16+g;
     float sum[NCG][4];
     #pragma unroll
     for(int c=0;c<NCG;c++){sum[c][0]=0.f;sum[c][1]=0.f;sum[c][2]=0.f;sum[c][3]=0.f;}
@@ -198,8 +198,10 @@ __device__ __forceinline__ void museP4MulCore(const u8* qs,const float2* dm,cons
         int4 a1=museLoadCg(xq+(u64)u*128+32);
         int4 a2=museLoadCg(xq+(u64)u*128+64);
         int4 a3=museLoadCg(xq+(u64)u*128+96);
-        float2 dm0=__ldg(xd+(u64)u*16);
-        float2 dm1=__ldg(xd+(u64)u*16+8);
+        u32 p0=__ldg(xd+(u64)u*16);
+        u32 p1=__ldg(xd+(u64)u*16+8);
+        float2 dm0=make_float2(half((u16)(p0&0xFFFFu)),half((u16)(p0>>16)));
+        float2 dm1=make_float2(half((u16)(p1&0xFFFFu)),half((u16)(p1>>16)));
         #pragma unroll
         for(int c=0;c<NCG;c++){
             const MuseP4Act& y=actSet[(u64)u*NCG+c];
@@ -256,28 +258,28 @@ __device__ __forceinline__ void museP4MulCore(const u8* qs,const float2* dm,cons
         if(h1&&col1<ncol) out[(u64)col1*rows+r1]=tot[3];
     }
 }
-extern "C" __global__ void __launch_bounds__(256) museP4Mul1(const u8* qs,const float2* dm,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
+extern "C" __global__ void __launch_bounds__(256) museP4Mul1(const u8* qs,const u32* dm,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
     museP4MulCore<1,4,2>(qs,dm,act,out,rows,nu,ncol);
 }
-extern "C" __global__ void __launch_bounds__(256) museP4Mul2(const u8* qs,const float2* dm,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
+extern "C" __global__ void __launch_bounds__(256) museP4Mul2(const u8* qs,const u32* dm,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
     museP4MulCore<2,4,2>(qs,dm,act,out,rows,nu,ncol);
 }
-extern "C" __global__ void __launch_bounds__(256) museP4Mul2s(const u8* qs,const float2* dm,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
+extern "C" __global__ void __launch_bounds__(256) museP4Mul2s(const u8* qs,const u32* dm,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
     museP4MulCore<2,8,1>(qs,dm,act,out,rows,nu,ncol);
 }
 template<int NCG,int NW,int NV>
 __device__ __forceinline__ void museP4QkvgCore(
-    const u8* qQ,const float2* dQ,float* oQ,int rQ,
-    const u8* qK,const float2* dK,float* oK,int rK,
-    const u8* qV,const float2* dV,float* oV,int rV,
-    const u8* qG,const float2* dG,float* oG,int rG,
+    const u8* qQ,const u32* dQ,float* oQ,int rQ,
+    const u8* qK,const u32* dK,float* oK,int rK,
+    const u8* qV,const u32* dV,float* oV,int rV,
+    const u8* qG,const u32* dG,float* oG,int rG,
     const MuseP4Act* act,int nu,int ncol){
     int bQ=((rQ+15)>>4)/NV;
     int bK=((rK+15)>>4)/NV;
     int bV=((rV+15)>>4)/NV;
     int by=blockIdx.y;
     const u8* qs;
-    const float2* dm;
+    const u32* dm;
     float* out;
     int rows,localBy;
     if(by<bQ){qs=qQ;dm=dQ;out=oQ;rows=rQ;localBy=by;}
@@ -292,7 +294,7 @@ __device__ __forceinline__ void museP4QkvgCore(
     int cgBase=blockIdx.x*NCG;
     const MuseP4Act* actSet=act+(u64)blockIdx.x*nu*NCG;
     const int4* xq=(const int4*)qs+(u64)tile*nu*128+lane;
-    const float2* xd=dm+(u64)tile*nu*16+g;
+    const u32* xd=dm+(u64)tile*nu*16+g;
     float sum[NCG][4];
     #pragma unroll
     for(int c=0;c<NCG;c++){sum[c][0]=0.f;sum[c][1]=0.f;sum[c][2]=0.f;sum[c][3]=0.f;}
@@ -301,8 +303,10 @@ __device__ __forceinline__ void museP4QkvgCore(
         int4 a1=museLoadCg(xq+(u64)u*128+32);
         int4 a2=museLoadCg(xq+(u64)u*128+64);
         int4 a3=museLoadCg(xq+(u64)u*128+96);
-        float2 dm0=__ldg(xd+(u64)u*16);
-        float2 dm1=__ldg(xd+(u64)u*16+8);
+        u32 p0=__ldg(xd+(u64)u*16);
+        u32 p1=__ldg(xd+(u64)u*16+8);
+        float2 dm0=make_float2(half((u16)(p0&0xFFFFu)),half((u16)(p0>>16)));
+        float2 dm1=make_float2(half((u16)(p1&0xFFFFu)),half((u16)(p1>>16)));
         #pragma unroll
         for(int c=0;c<NCG;c++){
             const MuseP4Act& y=actSet[(u64)u*NCG+c];
@@ -360,25 +364,25 @@ __device__ __forceinline__ void museP4QkvgCore(
     }
 }
 extern "C" __global__ void __launch_bounds__(256) museP4Qkvg1(
-    const u8* qQ,const float2* dQ,float* oQ,int rQ,
-    const u8* qK,const float2* dK,float* oK,int rK,
-    const u8* qV,const float2* dV,float* oV,int rV,
-    const u8* qG,const float2* dG,float* oG,int rG,
+    const u8* qQ,const u32* dQ,float* oQ,int rQ,
+    const u8* qK,const u32* dK,float* oK,int rK,
+    const u8* qV,const u32* dV,float* oV,int rV,
+    const u8* qG,const u32* dG,float* oG,int rG,
     const MuseP4Act* act,int nu,int ncol){
     museP4QkvgCore<1,4,2>(qQ,dQ,oQ,rQ,qK,dK,oK,rK,qV,dV,oV,rV,qG,dG,oG,rG,act,nu,ncol);
 }
 extern "C" __global__ void __launch_bounds__(256) museP4Qkvg2(
-    const u8* qQ,const float2* dQ,float* oQ,int rQ,
-    const u8* qK,const float2* dK,float* oK,int rK,
-    const u8* qV,const float2* dV,float* oV,int rV,
-    const u8* qG,const float2* dG,float* oG,int rG,
+    const u8* qQ,const u32* dQ,float* oQ,int rQ,
+    const u8* qK,const u32* dK,float* oK,int rK,
+    const u8* qV,const u32* dV,float* oV,int rV,
+    const u8* qG,const u32* dG,float* oG,int rG,
     const MuseP4Act* act,int nu,int ncol){
     museP4QkvgCore<2,4,2>(qQ,dQ,oQ,rQ,qK,dK,oK,rK,qV,dV,oV,rV,qG,dG,oG,rG,act,nu,ncol);
 }
 template<int NCG,int NW>
 __device__ __forceinline__ void museP4UpGateCore(
-    const u8* qU,const float2* dU,
-    const u8* qG,const float2* dG,
+    const u8* qU,const u32* dU,
+    const u8* qG,const u32* dG,
     const MuseP4Act* act,float* out,int rows,int nu,int ncol){
     __shared__ float shared[2][NW][NCG][128];
     int lane=threadIdx.x,g=lane>>2,t=lane&3,iw=threadIdx.y%NW,iv=threadIdx.y/NW;
@@ -388,9 +392,9 @@ __device__ __forceinline__ void museP4UpGateCore(
     int cgBase=blockIdx.x*NCG;
     const MuseP4Act* actSet=act+(u64)blockIdx.x*nu*NCG;
     const u8* qs=iv?qG:qU;
-    const float2* dm=iv?dG:dU;
+    const u32* dm=iv?dG:dU;
     const int4* xq=(const int4*)qs+(u64)tile*nu*128+lane;
-    const float2* xd=dm+(u64)tile*nu*16+g;
+    const u32* xd=dm+(u64)tile*nu*16+g;
     float sum[NCG][4];
     #pragma unroll
     for(int c=0;c<NCG;c++){sum[c][0]=0.f;sum[c][1]=0.f;sum[c][2]=0.f;sum[c][3]=0.f;}
@@ -399,8 +403,10 @@ __device__ __forceinline__ void museP4UpGateCore(
         int4 a1=museLoadCg(xq+(u64)u*128+32);
         int4 a2=museLoadCg(xq+(u64)u*128+64);
         int4 a3=museLoadCg(xq+(u64)u*128+96);
-        float2 dm0=__ldg(xd+(u64)u*16);
-        float2 dm1=__ldg(xd+(u64)u*16+8);
+        u32 p0=__ldg(xd+(u64)u*16);
+        u32 p1=__ldg(xd+(u64)u*16+8);
+        float2 dm0=make_float2(half((u16)(p0&0xFFFFu)),half((u16)(p0>>16)));
+        float2 dm1=make_float2(half((u16)(p1&0xFFFFu)),half((u16)(p1>>16)));
         #pragma unroll
         for(int c=0;c<NCG;c++){
             const MuseP4Act& y=actSet[(u64)u*NCG+c];
@@ -462,11 +468,107 @@ __device__ __forceinline__ void museP4UpGateCore(
         if(h1&&col1<ncol) out[(u64)col1*rows+r1]=u3*(g3/(1.f+expf(-g3)));
     }
 }
-extern "C" __global__ void __launch_bounds__(256) museP4UpGate1(const u8* qU,const float2* dU,const u8* qG,const float2* dG,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
+extern "C" __global__ void __launch_bounds__(256) museP4UpGate1(const u8* qU,const u32* dU,const u8* qG,const u32* dG,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
     museP4UpGateCore<1,4>(qU,dU,qG,dG,act,out,rows,nu,ncol);
 }
-extern "C" __global__ void __launch_bounds__(256) museP4UpGate2(const u8* qU,const float2* dU,const u8* qG,const float2* dG,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
+extern "C" __global__ void __launch_bounds__(256) museP4UpGate2(const u8* qU,const u32* dU,const u8* qG,const u32* dG,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
     museP4UpGateCore<2,4>(qU,dU,qG,dG,act,out,rows,nu,ncol);
+}
+extern "C" __global__ void __launch_bounds__(256) museArgmax(const float* logits,int vocab,int* winners){
+    int row=blockIdx.x,t=threadIdx.x;
+    const float* p=logits+(u64)row*vocab;
+    float best=-1.e30f;
+    int idx=0;
+    int v4=vocab>>2;
+    const float4* p4=(const float4*)p;
+    for(int j=t;j<v4;j+=256){
+        float4 q=__ldg(p4+j);
+        int base=j<<2;
+        if(q.x>best){best=q.x;idx=base;}
+        if(q.y>best){best=q.y;idx=base+1;}
+        if(q.z>best){best=q.z;idx=base+2;}
+        if(q.w>best){best=q.w;idx=base+3;}
+    }
+    for(int j=(v4<<2)+t;j<vocab;j+=256){
+        float v=__ldg(p+j);
+        if(v>best){best=v;idx=j;}
+    }
+    __shared__ float vals[256];
+    __shared__ int inds[256];
+    vals[t]=best;
+    inds[t]=idx;
+    __syncthreads();
+    for(int s=128;s;s>>=1){
+        if(t<s&&(vals[t+s]>vals[t]||(vals[t+s]==vals[t]&&inds[t+s]<inds[t]))){
+            vals[t]=vals[t+s];
+            inds[t]=inds[t+s];
+        }
+        __syncthreads();
+    }
+    if(!t) winners[row]=inds[0];
+}
+extern "C" __global__ void __launch_bounds__(256) museBf16Mma16(const u16* weights,const float* input,float* output,int rows,int cols){
+    __shared__ float shared[8][128];
+    int warp=threadIdx.x>>5,lane=threadIdx.x&31,g=lane>>2,t=lane&3;
+    int rowBase=blockIdx.x*16;
+    const u16* w0=weights+(u64)(rowBase+g)*cols;
+    const u16* w1=weights+(u64)(rowBase+g+8)*cols;
+    float c0=0.f,c1=0.f,c2=0.f,c3=0.f;
+    float d0=0.f,d1=0.f,d2=0.f,d3=0.f;
+    auto f2bf=[](float x)->u32{
+        u32 u=__float_as_uint(x);
+        return (u+0x7fffu+((u>>16)&1u))>>16;
+    };
+    auto p2bf=[&](float a,float b)->u32{
+        return f2bf(a)|(f2bf(b)<<16);
+    };
+    for(int k=warp*16;k<cols;k+=128){
+        u32 a0=*(const u32*)(w0+k+2*t);
+        u32 a1=*(const u32*)(w1+k+2*t);
+        u32 a2=*(const u32*)(w0+k+8+2*t);
+        u32 a3=*(const u32*)(w1+k+8+2*t);
+        const float* x0=input+(u64)g*cols+k+2*t;
+        const float* x1=input+(u64)(g+8)*cols+k+2*t;
+        u32 b0=p2bf(x0[0],x0[1]),b1=p2bf(x0[8],x0[9]);
+        u32 e0=p2bf(x1[0],x1[1]),e1=p2bf(x1[8],x1[9]);
+#if __CUDA_ARCH__ >= 800
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+            :"+f"(c0),"+f"(c1),"+f"(c2),"+f"(c3):"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+            :"+f"(d0),"+f"(d1),"+f"(d2),"+f"(d3):"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(e0),"r"(e1));
+#endif
+    }
+    shared[warp][lane*4]=c0;
+    shared[warp][lane*4+1]=c1;
+    shared[warp][lane*4+2]=c2;
+    shared[warp][lane*4+3]=c3;
+    __syncthreads();
+    if(!warp){
+        float s0=0.f,s1=0.f,s2=0.f,s3=0.f;
+        #pragma unroll
+        for(int w=0;w<8;w++){s0+=shared[w][lane*4];s1+=shared[w][lane*4+1];s2+=shared[w][lane*4+2];s3+=shared[w][lane*4+3];}
+        int r0=rowBase+g,r1=r0+8,col0=t*2,col1=col0+1;
+        output[(u64)col0*rows+r0]=s0;
+        output[(u64)col1*rows+r0]=s1;
+        output[(u64)col0*rows+r1]=s2;
+        output[(u64)col1*rows+r1]=s3;
+    }
+    __syncthreads();
+    shared[warp][lane*4]=d0;
+    shared[warp][lane*4+1]=d1;
+    shared[warp][lane*4+2]=d2;
+    shared[warp][lane*4+3]=d3;
+    __syncthreads();
+    if(!warp){
+        float s0=0.f,s1=0.f,s2=0.f,s3=0.f;
+        #pragma unroll
+        for(int w=0;w<8;w++){s0+=shared[w][lane*4];s1+=shared[w][lane*4+1];s2+=shared[w][lane*4+2];s3+=shared[w][lane*4+3];}
+        int r0=rowBase+g,r1=r0+8,col0=8+t*2,col1=col0+1;
+        output[(u64)col0*rows+r0]=s0;
+        output[(u64)col1*rows+r0]=s1;
+        output[(u64)col0*rows+r1]=s2;
+        output[(u64)col1*rows+r1]=s3;
+    }
 }
 __device__ __forceinline__ void museMma32(int* c,int a0,int a1,int a2,int a3,int b0,int b1){
 #if __CUDA_ARCH__ >= 800
@@ -1337,6 +1439,24 @@ inline bool GpuModel::loadMuse(int threads) {
         memcpy(&out, &f, 4);
         return out;
     };
+    auto floatFp16 = [](float x) -> uint16_t {
+        uint32_t u;
+        memcpy(&u, &x, 4);
+        uint32_t s = (u >> 16) & 0x8000u;
+        int32_t e = (int32_t)((u >> 23) & 0xffu) - 112;
+        uint32_t m = u & 0x7fffffu;
+        if(e <= 0) {
+            if(e < -10) return (uint16_t)s;
+            m |= 0x800000u;
+            int sh = 14 - e;
+            uint32_t r = (m >> (sh - 1)) & 1u;
+            return (uint16_t)(s | ((m >> sh) + r));
+        }
+        if(e >= 31) return (uint16_t)(s | 0x7c00u);
+        uint32_t r = (m >> 12) & 1u;
+        uint32_t out = s | ((uint32_t)e << 10) | (m >> 13);
+        return (uint16_t)(out + r);
+    };
     auto uploadU4 = [&](const std::string& name, const uint8_t* data, uint64_t bytes, int cols, int out) -> bool {
         if(cols <= 0 || out <= 0 || (cols & 255) || (out & 15)) return false;
         int nu = cols >> 8, tiles = out >> 4;
@@ -1352,11 +1472,11 @@ inline bool GpuModel::loadMuse(int threads) {
             }
         }
         std::vector<uint8_t> qs(uint64_t(tiles) * nu * 2048);
-        std::vector<float> dm(uint64_t(tiles) * nu * 32);
+        std::vector<uint32_t> dm(uint64_t(tiles) * nu * 16);
         for(int tile = 0; tile < tiles; tile++) {
             for(int u = 0; u < nu; u++) {
                 uint8_t* tileOut = qs.data() + (uint64_t(tile) * nu + u) * 2048;
-                float* dmOut = dm.data() + (uint64_t(tile) * nu + u) * 32;
+                uint32_t* dmOut = dm.data() + (uint64_t(tile) * nu + u) * 16;
                 uint8_t qRow[16][256];
                 for(int r = 0; r < 16; r++) {
                     const uint8_t* b = data + (uint64_t(tile * 16 + r) * nu + u) * 144;
@@ -1366,8 +1486,9 @@ inline bool GpuModel::loadMuse(int threads) {
                     int sc0 = b[4] & 63, m0 = b[8] & 63;
                     float scale = fp16Float(dh) * (float)sc0;
                     float bias = fp16Float(dmh) * (float)m0;
-                    dmOut[r * 2] = scale;
-                    dmOut[r * 2 + 1] = 8.f * scale - bias;
+                    uint16_t s16 = floatFp16(scale);
+                    uint16_t m16 = floatFp16(8.f * scale - bias);
+                    dmOut[r] = (uint32_t)s16 | ((uint32_t)m16 << 16);
                     const uint8_t* bp = b + 16;
                     for(int p = 0; p < 4; p++) {
                         for(int i = 0; i < 32; i++) {
@@ -1627,6 +1748,10 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
                 int tiles = (count + 127) / 128;
                 go("mmaWide", (out + 63) / 64, tiles, 256, 1, type, weights, stride, none, none, none, none, none, musePacked, museScalePtr,
                    museSumPtr, none, none, none, dst, out, cols, count, tiles, none, none, none, tables);
+                return;
+            }
+            if(count == 16 && type == 30 && !(out & 15) && !(cols & 15) && cudaLink().major >= 8) {
+                go("museBf16Mma16", out / 16, 1, 256, 1, weights, src, dst, out, cols);
                 return;
             }
             if(count > 1 && type == 30 && !(cols & 7) && !(stride & 15)) {

@@ -1408,6 +1408,7 @@ Do not delete files unless the user clearly asks.
   let currentUser = {role: 'user', content: `${lateContext}\n\nCURRENT MESSAGE FROM THE USER:\n${effectiveMessage}`, ...(pictures.length ? {images: pictures} : {})};
   let messages = [{role: 'system', content: system}, ...past, currentUser];
 
+  let summaryLength = 0;
   if(memoUsable){
     const placed = placeSummary(messages, memo.text);
 
@@ -1416,6 +1417,7 @@ Do not delete files unless the user clearly asks.
     }
 
     if(placed.mergedWith === currentUser){
+      summaryLength = placed.carrier.content.length - currentUser.content.length;
       currentUser = placed.carrier;
     }
 
@@ -1738,7 +1740,7 @@ Do not delete files unless the user clearly asks.
     : offeredTools;
   const activeToolNames = availableTools.map(item => item.function?.name).filter(Boolean);
   if(activeToolNames.length && typeof currentUser?.content === 'string'){
-    currentUser.content = `ACTIVE TOOLS IN THIS SESSION (${activeToolNames.length}): ${activeToolNames.join(', ')}.\n\n${currentUser.content}`;
+    currentUser.content = currentUser.content.slice(0, summaryLength) + `ACTIVE TOOLS IN THIS SESSION (${activeToolNames.length}): ${activeToolNames.join(', ')}.\n\n${currentUser.content.slice(summaryLength)}`;
   }
   const asksForTool = /\b(ghidra|ida|decompil|disassembl|xref|read_file|list_files|search_files|grep|sandbox|terminal|run_command|web_search|web_fetch|plugin|memory|re_search|re_map)\b/i.test(String(message || ''));
   const maxToolLoops = Math.max(1, Number(settings.maxToolLoops) || 50);

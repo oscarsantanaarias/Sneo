@@ -739,7 +739,7 @@ function App(){
   const [pickedFile, setPickedFile] = useState('');
   const [fileBusy, setFileBusy] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
-  const [memoryPlan, setMemoryPlan] = useState({self: '', screen: -1, slots: [], vramTotal: 0, ramTotal: 0, vram: 0, ram: 0, savedVram: 0, savedRam: 0, gpus: [], mainGpu: -1, savedMainGpu: -1, secondGpu: true, savedSecondGpu: true, helperGpu: -1, savedHelperGpu: -1, helperGb: 0, savedHelperGb: 0, helperFirst: false, savedHelperFirst: false, drafts: 3, savedDrafts: 3, draftSource: 'auto', savedDraftSource: 'auto', copyReach: 8, savedCopyReach: 8, holdRam: true, savedHoldRam: true, pinShare: 50, savedPinShare: 50, pinGb: 0, savedPinGb: 0, vision: false, savedVision: false, visionGpu: -1, savedVisionGpu: -1, visionReady: false, visionProblem: ''});
+  const [memoryPlan, setMemoryPlan] = useState({self: '', screen: -1, slots: [], vramTotal: 0, ramTotal: 0, vram: 0, ram: 0, savedVram: 0, savedRam: 0, gpus: [], mainGpu: -1, savedMainGpu: -1, secondGpu: true, savedSecondGpu: true, helperGpu: -1, savedHelperGpu: -1, helperGb: 0, savedHelperGb: 0, helperFirst: false, savedHelperFirst: false, drafts: 3, savedDrafts: 3, draftSure: 0.6, savedDraftSure: 0.6, draftSource: 'auto', savedDraftSource: 'auto', copyReach: 8, savedCopyReach: 8, holdRam: true, savedHoldRam: true, pinShare: 50, savedPinShare: 50, pinGb: 0, savedPinGb: 0, vision: false, savedVision: false, visionGpu: -1, savedVisionGpu: -1, visionReady: false, visionProblem: ''});
   const [recipeBusy, setRecipeBusy] = useState('');
   const [recipePlan, setRecipePlan] = useState(null);
   const [modelDrive, setModelDrive] = useState('');
@@ -1187,6 +1187,7 @@ function App(){
       const helperGpu = Number(res.helperGpu ?? -1);
       const helperGb = Number(res.helperGb || 0);
       const helperFirst = res.helperFirst === true;
+      const draftSure = Number(res.draftSure ?? 0.6);
       const drafts = res.speculate === false ? 0 : Number(res.draftLength || 3);
       const draftSource = res.draftSource === 'sneo' || res.draftSource === 'model' ? res.draftSource : 'auto';
       const copyReach = Number(res.copyReach ?? 8);
@@ -1198,7 +1199,7 @@ function App(){
       const visionGpu = Number(res.visionGpu ?? -1);
       const maxContext = Number(res.model?.contextLength || 0);
       setModelDrive(String(stats.drive || ''));
-      setMemoryPlan({self: res.self || '', screen: Number(res.selfScreen ?? -1), slots, vramTotal, ramTotal, vram, ram, savedVram: vram, savedRam: ram, gpus, mainGpu, savedMainGpu: mainGpu, secondGpu, savedSecondGpu: secondGpu, helperGpu, savedHelperGpu: helperGpu, helperGb, savedHelperGb: helperGb, helperFirst, savedHelperFirst: helperFirst, drafts, savedDrafts: drafts, draftSource, savedDraftSource: draftSource, copyReach, savedCopyReach: copyReach, holdRam, savedHoldRam: holdRam, ramWhole, savedRamWhole: ramWhole, pinShare, savedPinShare: pinShare, pinGb, savedPinGb: pinGb, vision, savedVision: vision, visionGpu, savedVisionGpu: visionGpu, visionReady: res.visionReady === true, visionProblem: String(res.visionProblem || ''), maxContext});
+      setMemoryPlan({self: res.self || '', screen: Number(res.selfScreen ?? -1), slots, vramTotal, ramTotal, vram, ram, savedVram: vram, savedRam: ram, gpus, mainGpu, savedMainGpu: mainGpu, secondGpu, savedSecondGpu: secondGpu, helperGpu, savedHelperGpu: helperGpu, helperGb, savedHelperGb: helperGb, helperFirst, savedHelperFirst: helperFirst, drafts, savedDrafts: drafts, draftSure, savedDraftSure: draftSure, draftSource, savedDraftSource: draftSource, copyReach, savedCopyReach: copyReach, holdRam, savedHoldRam: holdRam, ramWhole, savedRamWhole: ramWhole, pinShare, savedPinShare: pinShare, pinGb, savedPinGb: pinGb, vision, savedVision: vision, visionGpu, savedVisionGpu: visionGpu, visionReady: res.visionReady === true, visionProblem: String(res.visionProblem || ''), maxContext});
     } catch(e) {
       setSavedContext(0);
     }
@@ -1226,6 +1227,8 @@ function App(){
       body.speculate = memoryPlan.drafts > 0;
       if(memoryPlan.drafts > 0) body.draftLength = memoryPlan.drafts;
     }
+    const sureMoved = memoryPlan.draftSure !== memoryPlan.savedDraftSure;
+    if(sureMoved) body.draftSure = memoryPlan.draftSure;
     const draftSourceMoved = memoryPlan.draftSource !== memoryPlan.savedDraftSource;
     if(draftSourceMoved){
       body.draftSource = memoryPlan.draftSource;
@@ -1270,6 +1273,7 @@ function App(){
       if(memoryMoved) setMemoryPlan(prev => ({...prev, savedVram: prev.vram, savedRam: prev.ram}));
       if(gpusMoved) setMemoryPlan(prev => ({...prev, savedMainGpu: prev.mainGpu, savedSecondGpu: prev.secondGpu, savedHelperGpu: prev.helperGpu, savedHelperGb: prev.helperGb, savedHelperFirst: prev.helperFirst}));
       if(draftsMoved) setMemoryPlan(prev => ({...prev, savedDrafts: prev.drafts}));
+      if(sureMoved) setMemoryPlan(prev => ({...prev, savedDraftSure: prev.draftSure}));
       if(draftSourceMoved) setMemoryPlan(prev => ({...prev, savedDraftSource: prev.draftSource}));
       if(copyMoved) setMemoryPlan(prev => ({...prev, savedCopyReach: prev.copyReach}));
       if(holdMoved) setMemoryPlan(prev => ({...prev, savedHoldRam: prev.holdRam}));
@@ -4067,6 +4071,21 @@ function App(){
                     </em>
                   </div>
 
+                  <div className="field">
+                    <label className="field-label" htmlFor="draft-confidence">{tr('Minimum draft confidence')}</label>
+                    <div className="field-inline">
+                      <input id="draft-confidence" type="range" min="0" max="99" step="1"
+                        value={Math.round(memoryPlan.draftSure * 100)}
+                        disabled={!memoryPlan.self || !memoryPlan.drafts}
+                        onChange={e => {
+                          const draftSure = Number(e.target.value) / 100;
+                          setMemoryPlan(prev => ({...prev, draftSure}));
+                        }}
+                      />
+                      <span className="memory-unit">{Math.round(memoryPlan.draftSure * 100)}%</span>
+                    </div>
+                    <em className="field-help">{tr('Lower values let the draft propose more tokens. The main model still checks each one. Saving reloads the model.')}</em>
+                  </div>
                   <div className="field">
                     <span className="field-label">{tr('Acceleration source')}</span>
                     <div className="segmented">

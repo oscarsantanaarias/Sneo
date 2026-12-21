@@ -68,7 +68,7 @@ router.get('/pool', async (req, res) => {
 });
 
 router.post('/pool', async (req, res) => {
-  const {slots, context, mainGpu, secondGpu, helperGpu, helperGb, helperFirst, frontLayers, draftLength, draftSource, speculate, copyReach, cpuPlan, warmShare, holdRam, ramWhole, pinShare, pinGb, vision, visionGpu} = req.body ?? {};
+  const {slots, context, mainGpu, secondGpu, helperGpu, helperGb, helperFirst, frontLayers, draftLength, draftSure, draftSource, speculate, copyReach, cpuPlan, warmShare, holdRam, ramWhole, pinShare, pinGb, vision, visionGpu} = req.body ?? {};
 
   if(slots !== undefined && !Array.isArray(slots)){
     return res.status(400).json({message: 'slots must be a list'});
@@ -111,6 +111,10 @@ router.post('/pool', async (req, res) => {
 
   if(draftLength !== undefined && Number.isInteger(Number(draftLength)) && Number(draftLength) >= 1 && Number(draftLength) <= 16){
     body.draftLength = Number(draftLength);
+  }
+
+  if(Number.isFinite(draftSure) && draftSure >= 0 && draftSure <= 0.99){
+    body.draftSure = draftSure;
   }
 
   if(speculate !== undefined){

@@ -1,4 +1,6 @@
 {
+  "Minimum draft confidence": "Confianza mínima del borrador",
+  "Lower values let the draft propose more tokens. The main model still checks each one. Saving reloads the model.": "Los valores bajos permiten proponer más tokens. El modelo principal sigue comprobando cada uno. Al guardar se recarga el modelo.",
   "Remove this agent": "Quitar este agente",
   "No model loaded": "Ningún modelo cargado",
   "Second model off": "Segundo modelo apagado",

@@ -1935,6 +1935,11 @@ struct GpuModel {
         }
 
         uint64_t C = (uint64_t)chunk;
+        // Larger prefill tiles need about 500 MiB more scratch space on Qwen4 IQ3_S.
+        if(file.arch == "qwen4exp" && file.layers == 40 && expertCount == 256 && firstLayer == 0 && endLayer == 40 &&
+           stageStride <= (1664ULL << 10) &&
+           std::min(freeAtStart, vramCap) >= (22528ULL << 20) && !extraKeep && crestRows == 1024)
+            crestRows = 2048;
         crestRows = streamPrefill && !legacy
             ? std::min(std::max(chunk, crestRows), superLimit)
             : chunk;

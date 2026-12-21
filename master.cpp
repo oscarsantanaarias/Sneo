@@ -2238,6 +2238,11 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
                 at = boundary.size();
             } else {
                 brain.reset();
+                if(brain.gpu && ids.size() <= (size_t)brain.gpu->kvStart && brain.gpu->kvRoom > brain.gpu->kvStart){
+                    boundary.clear();
+                    turnBoundary.clear();
+                    brain.gpu->trimContext();
+                }
                 fresh = true;
             }
             bool systemPiece = fresh && brain.gpu && !brain.gpu->muse && !brain.gpu->nemo && !side && firstCut >= 256 && firstCut < ids.size();

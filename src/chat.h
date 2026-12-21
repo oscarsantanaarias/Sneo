@@ -15,6 +15,7 @@ struct ChatOptions {
     bool hy = false;
     bool glm = false;
     bool ink = false;
+    bool muse = false;
     bool lfm = false;
 };
 
@@ -821,6 +822,25 @@ inline bool renderLfm(const Json& messages, const Json& tools, const ChatOptions
 }
 
 inline bool renderChat(const Json& messages, const Json& tools, const ChatOptions& options, std::string& prompt, std::string& error) {
+    if(options.muse){
+        if(messages.kind != JSON_LIST || messages.items.empty() || !tools.items.empty()){
+            error = "Muse requires text messages without tools";
+            return false;
+        }
+        prompt.clear();
+        for(const auto& item : messages.items){
+            std::string role = item["role"].str(), content;
+            if(role != "system" && role != "user" && role != "assistant"){
+                error = "Unsupported Muse role " + role;
+                return false;
+            }
+            if(!renderContent(item["content"],role == "system",content,error)) return false;
+            if(role=="assistant") role+=" to=user";
+            prompt += "<|start|>"+role+"<|message|>"+content+"<|eot|>";
+        }
+        prompt += "<|start|>assistant to=user<|message|>";
+        return true;
+    }
     if(options.lfm) return renderLfm(messages, tools, options, prompt, error);
     if(options.ink) return renderInk(messages, tools, options, prompt, error);
     if(options.glm) return renderGlm(messages, tools, options, prompt, error);

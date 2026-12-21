@@ -1,3 +1,4 @@
+import {guarded as isProtected, excluded, checkScope, checkPath} from './fileGuard.js';
 import fs from 'fs/promises';
 import path from 'path';
 import net from 'net';
@@ -106,7 +107,7 @@ const walkFiles = async (dirPath, base, found = []) => {
   const entries = await fs.readdir(dirPath, {withFileTypes: true});
 
   for(const item of entries){
-    if(skipNames.includes(item.name)){
+    if(skipNames.includes(item.name) || (isProtected(runStore.getStore()) && (excluded(item.name) || item.isSymbolicLink()))){
       continue;
     }
 
@@ -182,7 +183,7 @@ const patchFile = (file, oldContent, newContent, exists) => ({
 });
 
 const waitForWrite = async (project, files, title) => {
-  if(runStore.getStore()?.mode !== 'manual'){
+  if(!isProtected(runStore.getStore()) && runStore.getStore()?.mode !== 'manual'){
     return 'approved';
   }
 
@@ -226,6 +227,8 @@ export const checkTool = async (name, args = {}) => {
     }
   }
 
+  await checkScope(run, name, args, cwd, safeJoin);
+
   if(toolKind(name) === 'command' && !cleanText(args.command)){
     args.command = name === 'terminal_start'
       ? 'cmd.exe'
@@ -240,7 +243,8 @@ export const checkTool = async (name, args = {}) => {
     return;
   }
 
-  const decision = decideTool(run.mode, name, args, cwd);
+  if(isProtected(run) && run.mode === 'plan' && name === 'run_command') throw new Error('Command disabled in plan mode.');
+  const decision = isProtected(run) && name === 'run_command' ? 'ask' : decideTool(run.mode, name, args, cwd);
 
   if(decision === 'run' || (decision === 'ask' && toolKind(name) === 'file')){
     return;
@@ -267,6 +271,7 @@ export const checkTool = async (name, args = {}) => {
 };
 
 export const toolQueueWrite = async ({project, file, content}) => {
+  await checkTool('write_file', {project, file});
   const projectPath = await getProjectPath(project);
   const filePath = safeJoin(projectPath, cleanText(file));
   const existed = await pathExists(filePath);
@@ -312,7 +317,7 @@ export const toolAddProject = async ({projectPath, name}) => {
 
 export const toolListFiles = async ({project, folder, path: subPath, maxItems = 400}) => {
   const projectPath = await getProjectPath(project);
-  await fs.mkdir(projectPath, {recursive: true});
+  if(!isProtected(runStore.getStore())) await fs.mkdir(projectPath, {recursive: true});
   const target = cleanText(folder || subPath);
   const startDir = target ? safeJoin(projectPath, target) : projectPath;
   const budget = {left: maxItems, omitted: 0};
@@ -336,7 +341,9 @@ export const toolReadFile = async ({project, file}) => {
     throw new Error('Archivo muy grande para leer aqui');
   }
 
-  return await fs.readFile(filePath, 'utf8');
+  const text = await fs.readFile(filePath, 'utf8');
+  if(isProtected(runStore.getStore()) && /[\x00\ufffd]/.test(text)) throw new Error('Only UTF-8 text allowed.');
+  return text;
 };
 
 export const toolReadRange = async ({project, file, start, end}) => {
@@ -516,6 +523,7 @@ export const toolSearchFiles = async ({project, query}) => {
     const entries = await fs.readdir(dirPath, {withFileTypes: true});
 
     for(const item of entries){
+      if(isProtected(runStore.getStore()) && (excluded(item.name) || item.isSymbolicLink())) continue;
       if(['node_modules', '.git', 'dist', 'data'].includes(item.name)){
         continue;
       }
@@ -534,6 +542,7 @@ export const toolSearchFiles = async ({project, query}) => {
         continue;
       }
 
+      if(isProtected(runStore.getStore())) await checkPath(projectPath, itemPath);
       const stat = await fs.stat(itemPath);
 
       if(stat.size > 300000){
@@ -542,6 +551,7 @@ export const toolSearchFiles = async ({project, query}) => {
 
       const content = await fs.readFile(itemPath, 'utf8');
 
+      if(isProtected(runStore.getStore()) && /[\x00\ufffd]/.test(content)) continue;
       content.split('\n').forEach((line, index) => {
         if(line.toLowerCase().includes(cleanQuery) && found.length < 60){
           found.push({
@@ -580,6 +590,7 @@ export const toolGrepFiles = async ({project, query, pattern}) => {
 
   for(const file of files){
     const filePath = safeJoin(projectPath, file);
+    if(isProtected(runStore.getStore())) await checkPath(projectPath, filePath);
     const stat = await fs.stat(filePath);
 
     if(stat.size > 300000){
@@ -587,6 +598,7 @@ export const toolGrepFiles = async ({project, query, pattern}) => {
     }
 
     const content = await fs.readFile(filePath, 'utf8');
+    if(isProtected(runStore.getStore()) && /[\x00\ufffd]/.test(content)) continue;
     const lines = content.split('\n');
 
     lines.forEach((line, index) => {

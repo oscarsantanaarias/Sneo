@@ -242,7 +242,7 @@ router.post('/style/remove', async (req, res) => {
 });
 
 router.put('/settings', async (req, res) => {
-  const {model, accessMode, allowNetwork, language, contextMessages, maxToolLoops, reverseTool, agentEdits, globalMemory, uncensored, ghidraPort, idaPort, providerBaseUrl, providerApiKey, numCtx, temperature, thinkDepth, thinkCap, imageBaseUrl, imageModel, imageApiKey} = req.body ?? {};
+  const {model, fileProtection, accessMode, allowNetwork, language, contextMessages, maxToolLoops, reverseTool, agentEdits, globalMemory, uncensored, ghidraPort, idaPort, providerBaseUrl, providerApiKey, numCtx, temperature, thinkDepth, thinkCap, imageBaseUrl, imageModel, imageApiKey} = req.body ?? {};
 
   if(accessMode !== undefined && ![...accessModes, 'ask', 'full'].includes(accessMode)){
     return res.status(400).json({message: 'accessMode must be manual, plan or auto.'});
@@ -269,6 +269,7 @@ router.put('/settings', async (req, res) => {
     const next = {
       ...current,
       model: cleanText(model) || current.model,
+      fileProtection: ['normal','protected','isolated'].includes(fileProtection) ? fileProtection : current.fileProtection,
       accessMode: normalizeMode(accessMode, current.accessMode),
       allowNetwork: typeof allowNetwork === 'boolean' ? allowNetwork : current.allowNetwork === true,
       language: ['es', 'en'].includes(language) ? language : current.language,
@@ -1038,7 +1039,7 @@ router.post('/chat/mode', async (req, res) => {
 
   const mode = normalizeMode(req.body?.mode, control.run.mode);
   control.run.mode = mode;
-  const released = mode === 'auto' ? await approveRun(control.run.id) : 0;
+  const released = mode === 'auto' && control.run.protection === 'normal' ? await approveRun(control.run.id) : 0;
 
   return res.status(200).json({active: true, mode, released});
 });

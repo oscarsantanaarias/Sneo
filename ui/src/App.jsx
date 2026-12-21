@@ -2,7 +2,7 @@ import React from 'react';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { marked } from 'marked';
-import DOMPurify from 'dompurify';
+import {replyHtml} from './replyHtml.js';
 import PoolView from './PoolView.jsx';
 import EngineView from './EngineView.jsx';
 import TrainView from './TrainView.jsx';
@@ -123,7 +123,7 @@ const savedLanguage = () => {
 };
 
 const renderMarkdown = (text) => {
-  return {__html: DOMPurify.sanitize(marked.parse(String(text || '')))};
+  return {__html: replyHtml(marked.parse(String(text || '')))};
 };
 
 function renderFileBadge(file) {
@@ -3576,6 +3576,21 @@ function App(){
                       ))}
                     </div>
                     <em className="field-help">{tr('When enabled, parallel_agents and orchestrate can edit files and run commands with your workspace permissions.')}</em>
+                  </div>
+
+                  <div className="field field-wide">
+                    <span className="field-label">{settings.language === 'es' ? 'Protección de archivos' : 'File protection'}</span>
+                    <div className="segmented">
+                      {['normal', 'protected', 'isolated'].map((value, index) => (
+                        <button key={value} type="button" className={(settings.fileProtection ?? 'protected') === value ? 'active' : ''}
+                          onClick={() => changeSetting('fileProtection', value)}>
+                          {(settings.language === 'es' ? ['Normal', 'Protegido', 'Aislado'] : ['Normal', 'Protected', 'Isolated'])[index]}
+                        </button>
+                      ))}
+                    </div>
+                    <em className="field-help">{settings.language === 'es'
+                      ? 'Normal avisa. Protegido limita el acceso a texto del proyecto y pide permiso para cambios y comandos. Aislado solo permite lectura local. Se aplica al próximo turno.'
+                      : 'Normal warns. Protected limits tools to project text and asks before edits and commands. Isolated allows local reads only. Applies next turn.'}</em>
                   </div>
 
                   <div className="field field-wide">

@@ -1,7 +1,7 @@
 import React from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { marked } from 'marked';
-import DOMPurify from 'dompurify';
+import {replyHtml} from './replyHtml.js';
 import { tr } from './i18n.js';
 import useChatScroll from './useChatScroll.js';
 import { colorOf, readEvents, short, useLoaded } from './agentsShared.js';
@@ -44,7 +44,7 @@ const reportOf = (text, name) => {
   return clean.length <= mostReport ? clean : `${clean.slice(0, mostReport).trim()}\n\n(cut here, the full answer is in the panel of ${name})`;
 };
 
-const html = (text) => ({__html: DOMPurify.sanitize(marked.parse(String(text || '')))});
+const html = (text) => ({__html: replyHtml(marked.parse(String(text || '')))});
 
 const number = (i) => String(i + 1).padStart(2, '0');
 

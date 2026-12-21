@@ -29,6 +29,7 @@ export const writeSettings = (extra = {}) => {
     model: 'mock-model',
     language: 'en',
     accessMode: 'manual',
+    fileProtection: 'normal', // Legacy access-mode tests exercise unrestricted tools.
     maxToolLoops: 8,
     reverseTool: 'auto',
     ghidraPort: 1,

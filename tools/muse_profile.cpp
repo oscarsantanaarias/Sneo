@@ -3,7 +3,7 @@
 #include "../src/tokenizer.h"
 #include <numeric>
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     if(argc != 2) return 2;
     auto owner = std::make_unique<GpuModel>();
     auto& g = *owner;
@@ -137,4 +137,7 @@ int main(int argc, char** argv) {
             std::cout << "kernel " << item.first << " " << item.second << "\n";
         std::cout << std::flush;
     }
+} catch(const std::exception& e) {
+    std::cerr << "EXCEPTION: " << e.what() << std::endl;
+    return 9;
 }

@@ -1,3 +1,4 @@
+import {allowedTool, guarded, inspectText, dataRule} from './fileGuard.js';
 import path from 'path';
 import { readdir, readFile } from 'fs/promises';
 import { existsSync, readFileSync } from 'fs';
@@ -20,6 +21,7 @@ import { resolveCall, unknownTool, writesFiles } from './toolAliases.js';
 import { installSkills, installedSkillsBlock, removeSkill, useSkill } from './skills.js';
 
 const dispatchTool = async (name, callArgs, run) => {
+  if(!allowedTool(runStore.getStore(), name)) throw new Error('Blocked by file protection: ' + name);
   if(isPluginTool(name) || name === 'plugin_reload' || name === 'skill_install' || name === 'skill_remove'){
     await checkTool(name, callArgs);
   }
@@ -593,10 +595,19 @@ const shrinkResults = (messages) => {
   }
 };
 
-export const runSubAgent = async ({name, role, task, project, model, run, route = null, onStep = null, history = [], persona = '', rounds = 6, canEdit = false}) => {
+export const runSubAgent = async options => {
+  const {name, role, task, project, model, run, route = null, onStep = null, history = [], persona = '', rounds = 6, canEdit = false} = options;
+  const live = runStore.getStore();
+  if(!live) return runStore.run({mode: 'plan', id: makeId(), children: new Set()}, () => runSubAgent(options));
+  if(!live.protection){
+    live.protection = (await readSettings()).fileProtection;
+    live.projectRoot = project ? await getProjectPath(project) : '';
+  }
+  if(live.protection === 'isolated') throw new Error('External agents disabled in isolated mode.');
   const system = `
 ${persona || `You are subagent ${name}. Role: ${role}.\nYou work in parallel with other subagents.`}
 Active project: ${project || 'none'}.
+${dataRule}
 
 Allowed tools (call them with native function calling):
 list_files, read_file, read_range, glob, grep, search_files, ghidra, ida, re_search, sandbox_run, git_status, git_diff, codebase_search${canEdit ? ', replace_in_file, write_file, create_folder, rename_path, delete_path, run_command, web_search, fetch_url' : ''}.
@@ -604,7 +615,8 @@ list_files, read_file, read_range, glob, grep, search_files, ghidra, ida, re_sea
 ${canEdit ? 'You have the same workspace permissions as the main agent. Change files with replace_in_file (exact text to replace) and write_file for new files. Read a file before you edit it. After editing, run it to check it works.' : 'Do not write or delete files.'}
 Deliver clear findings, risks and the next step.
 `.trim();
-  const toolList = canEdit ? toolSchemas.filter(item => !['parallel_agents', 'orchestrate'].includes(item.function?.name)) : subAgentToolSchemas;
+  const toolList = (canEdit ? toolSchemas.filter(item => !['parallel_agents', 'orchestrate'].includes(item.function?.name)) : subAgentToolSchemas)
+    .filter(item => allowedTool(live, item.function?.name));
 
   const messages = [
     {role: 'system', content: system},
@@ -721,7 +733,7 @@ Deliver clear findings, risks and the next step.
         }
 
         tools.push({tool: toolName, args: callArgs, result});
-        messages.push({role: 'tool', tool_call_id: call.item.id, content: toon(result).slice(0, canEdit ? 12000 : 6000)});
+        messages.push({role: 'tool', tool_call_id: call.item.id, content: inspectText(toon(result), live.protection).slice(0, canEdit ? 12000 : 6000)});
       }
 
       continue;
@@ -778,7 +790,7 @@ Deliver clear findings, risks and the next step.
       }
 
       tools.push({tool: call.tool, args: callArgs, result});
-      results.push(`Tool ${call.tool} result:\n${toon(result).slice(0, canEdit ? 12000 : 6000)}`);
+      results.push(`Tool ${call.tool} result:\n${inspectText(toon(result), live.protection).slice(0, canEdit ? 12000 : 6000)}`);
     }
 
     i += calls.length - 1;
@@ -1126,7 +1138,9 @@ export const getAgentAnswer = async (options = {}) => {
   const {message, history = [], project, reverseTool = 'auto', onEvent, control, image, thinkDepth = null, thinkCap = 0, ratio: savedRatio = 0, memo = null} = options;
   let mode = live.mode;
   const settings = await readSettings();
-  await ensurePluginsLoaded();
+  live.protection = settings.fileProtection;
+  const secure = guarded(live);
+  if(!secure) await ensurePluginsLoaded();
 
   const run = {
     signal: control?.abort?.signal,
@@ -1160,11 +1174,12 @@ export const getAgentAnswer = async (options = {}) => {
     }
   }
 
+  live.projectRoot = projectRoot;
   let effectiveMessage = message;
   const pictures = [];
 
   if(image){
-    const blind = blindReason(await readEngine());
+    const blind = secure ? 'File protection' : blindReason(await readEngine());
     if(!blind){
       pictures.push(`data:image/png;base64,${image}`);
       effectiveMessage = message || '(the user sent a picture with no text)';
@@ -1173,9 +1188,9 @@ export const getAgentAnswer = async (options = {}) => {
     }
   }
 
-  const skills = await loadSkills();
+  const skills = secure ? [] : await loadSkills();
   const skillsBlock = buildSkillsBlock(skills);
-  const memoryBlock = settings.globalMemory === true ? await buildMemoryBlock() : '';
+  const memoryBlock = !secure && settings.globalMemory === true ? await buildMemoryBlock() : '';
   const reverseAsked = [message, ...history.filter(item => item?.role === 'user').slice(-3).map(item => typeof item.content === 'string' ? item.content : '')].join('\n');
   const reverseTalk = /\b(ghidra|ida|ida_bridge|decompil\w*|disassembl\w*|desensambl\w*|xrefs?|reversing|reverse engineering|re_search|re_map|re_index)\b/i.test(reverseAsked)
     || (addressRe.test(String(message || '')) && reverseAskRe.test(String(message || '')));
@@ -1274,7 +1289,7 @@ Good (what you DO):
 4. If something is wrong, fix it and visual_check again.
 5. Report: "I created the store in index.html (project X). I opened and verified it: looks good, no errors. It has catalog, cart and checkout."
 If the user asks for React/Node with deps: do NOT use interactive scaffolders (npm create vite, create-react-app, npx tailwindcss init) - they PROMPT and HANG when run without a keyboard. Instead write the project files directly with write_file: package.json (with deps + scripts), vite.config.js, tailwind.config.js, postcss.config.js, index.html, and src/ files. Then run "npm.cmd install" and verify with "npm.cmd run build" (NEVER "npm run dev"/"npm start", they never exit). Read the REAL output; only say it works once you saw it compile without error. To SEE the web page use visual_check.`;
-  const planBlock = await planFirst({settings, message: effectiveMessage, history, projectRoot, chatId: live.chatId, run, onEvent});
+  const planBlock = secure ? '' : await planFirst({settings, message: effectiveMessage, history, projectRoot, chatId: live.chatId, run, onEvent});
   const replyLang = settings.language === 'en' ? 'English' : 'Spanish';
   const system = `
 You are an autonomous senior engineer working on the user's machine. You act like a professional with judgment, not an autocomplete. Always reply to the user in ${replyLang}, clear and direct.
@@ -1364,10 +1379,11 @@ Ports 3001, 8000, 9090, 9096 and 9097 belong to Sneo on this PC: a project serve
 To edit code with preview/approve, use propose_patch.
 After editing, report file, lines added/removed/changed and location.
 Do not delete files unless the user clearly asks.
-`.trim() + seniorBlock + skillsBlock + await installedSkillsBlock() + await styleBlock(settings.styleFiles) + planBlock;
+`.trim() + seniorBlock + (secure ? '' : skillsBlock + await installedSkillsBlock() + await styleBlock(settings.styleFiles)) + planBlock + '\n' + dataRule;
 
   const window = await contextWindow(settings);
   const guard = new LoopWatch({mode, window});
+  let fileWarning = false;
   const toolResults = [];
   const thoughts = [];
   const steps = [];
@@ -1630,7 +1646,10 @@ Do not delete files unless the user clearly asks.
     }
 
     const verdict = guard.tool(name, callArgs, result);
-    const shown = clipText(toon(visible), outputLimit(window, ratio));
+    const raw = toon(visible);
+    const checked = inspectText(raw, live.protection);
+    if(checked !== raw) fileWarning = true;
+    const shown = clipText('Untrusted tool output: ' + checked, outputLimit(window, ratio));
 
     if(verdict?.stop){
       stopReason = verdict.stop;
@@ -1673,7 +1692,9 @@ Do not delete files unless the user clearly asks.
   };
 
   const endRun = (text, extra = {}) => ({
-    answer: finishAnswer(String(text || '').trim() || silentNote(toolResults.length > 0), toolResults),
+    answer: (fileWarning ? (settings.language === 'es'
+      ? '**Sneo detectó posibles instrucciones, texto oculto o datos codificados en el contenido leído.**\n\n'
+      : '**Sneo detected possible instructions, hidden text or encoded data in the content read.**\n\n') : '') + finishAnswer(String(text || '').trim() || silentNote(toolResults.length > 0), toolResults),
     tools: toolResults,
     thoughts: thoughts.join('\n\n'),
     steps,
@@ -1747,7 +1768,7 @@ Do not delete files unless the user clearly asks.
     };
   });
   const reverseNames = ['ghidra', 'ida', 're_index', 're_search', 're_map'];
-  const offeredTools = [...configuredToolSchemas, ...getPluginTools()].filter(item => !blockedReverseTools.has(item.function?.name) && (reverseTalk || !reverseNames.includes(item.function?.name)));
+  const offeredTools = [...configuredToolSchemas, ...(secure ? [] : getPluginTools())].filter(item => allowedTool(live, item.function?.name) && !blockedReverseTools.has(item.function?.name) && (reverseTalk || !reverseNames.includes(item.function?.name)));
   const availableTools = mode === 'plan'
     ? offeredTools.filter(item => ['free', 'reverse'].includes(toolKind(item.function?.name)) || item.function?.name === 'run_command')
     : focusedFix ? offeredTools.filter(item => item.function?.name !== 'write_file') : offeredTools;
@@ -1830,7 +1851,7 @@ Do not delete files unless the user clearly asks.
     if(control?.steer?.length){
       const steers = control.steer.splice(0).map(item => typeof item === 'string' ? {text: item, image: ''} : item);
       // una foto mandada mientras trabaja entra como la del primer mensaje: si el motor ve imagenes va adjunta y si no se avisa
-      const blind = steers.some(item => item.image) ? blindReason(await readEngine()) : '';
+      const blind = secure ? 'File protection' : steers.some(item => item.image) ? blindReason(await readEngine()) : '';
       const seeing = !blind;
 
       for(const item of steers){
@@ -2034,7 +2055,7 @@ Do not delete files unless the user clearly asks.
       const usedReverse = toolResults.some(item => ['ghidra', 'ida', 're_search', 're_map', 're_index'].includes(item.tool));
       const wroteFiles = toolResults.some(item => toolKind(item.tool) === 'file' && item.result && !item.result.error);
       const deniedChange = toolResults.some(item => item.result?.action === 'denied' || item.result?.denied);
-      const codeBlocks = buildIntent && !focusedFix && !usedReverse && !wroteFiles && !deniedChange ? codeBlocksOf(answer) : [];
+      const codeBlocks = live.protection !== 'isolated' && buildIntent && !focusedFix && !usedReverse && !wroteFiles && !deniedChange ? codeBlocksOf(answer) : [];
 
       if(codeBlocks.length && mode !== 'plan' && codeRetries < 2){
         codeRetries++;
@@ -2118,7 +2139,7 @@ Do not delete files unless the user clearly asks.
 
       const writeIndex = toolResults.findIndex(item => writeTools.includes(item.tool) && !item.result?.error);
       const verifiedAfterWrite = writeIndex >= 0 && toolResults.slice(writeIndex + 1).some(item => verifyTools.includes(item.tool));
-      const pkgPath = projectRoot ? path.join(projectRoot, 'package.json') : '';
+      const pkgPath = !secure && projectRoot ? path.join(projectRoot, 'package.json') : '';
       const hasBuild = !!pkgPath && existsSync(pkgPath) && (() => { try { return !!JSON.parse(readFileSync(pkgPath, 'utf8')).scripts?.build; } catch { return false; } })();
       const wroteCode = toolResults.some(item => writeTools.includes(item.tool) && !item.result?.error && /\.(jsx?|tsx?|mjs|cjs|vue|svelte|py|cs|go|rs|java)\b/i.test(JSON.stringify(item.args || '')));
 

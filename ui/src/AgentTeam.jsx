@@ -1,7 +1,7 @@
 import React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { marked } from 'marked';
-import DOMPurify from 'dompurify';
+import {replyHtml} from './replyHtml.js';
 import { tr } from './i18n.js';
 import { colorOf, readEvents, short, useLoaded } from './agentsShared.js';
 
@@ -358,7 +358,7 @@ export default function AgentTeam({apiUrl, routes, projects = [], project = '', 
               <h3>{tr('Answer')}</h3>
               <button type="button" className="agents-small" onClick={() => navigator.clipboard?.writeText(answer)}><i className="fa-regular fa-copy"></i> {tr('Copy')}</button>
             </div>
-            <div className="markdown-body" dangerouslySetInnerHTML={{__html: DOMPurify.sanitize(marked.parse(answer))}} />
+            <div className="markdown-body" dangerouslySetInnerHTML={{__html: replyHtml(marked.parse(answer))}} />
           </section>
         )}
       </div>

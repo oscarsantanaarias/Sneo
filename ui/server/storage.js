@@ -154,6 +154,7 @@ export const readSettings = async () => {
 
   return {
     model: data.model || defaultModel,
+    fileProtection: ['normal', 'isolated'].includes(data.fileProtection) ? data.fileProtection : 'protected',
     accessMode: normalizeMode(data.accessMode),
     allowNetwork: data.allowNetwork === true,
     language: ['es', 'en'].includes(data.language) ? data.language : 'en',

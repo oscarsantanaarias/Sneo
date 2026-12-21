@@ -1,5 +1,6 @@
 import { runnerUrl, defaultModel } from './config.js';
 import { cleanText, readManualModels, readSettings } from './storage.js';
+import { runStore } from './runs.js';
 import { loopStart } from './loopcut.js';
 
 const effortLevels = {off: 'none', light: 'low', normal: 'medium', deep: 'high', full: 'max'};
@@ -15,16 +16,24 @@ export const forgetEngine = () => {
   engineSeen = {at: 0, model: '', context: 0};
 };
 
+const checkProvider = baseUrl => {
+  if(runStore.getStore()?.protection === 'isolated' && !['localhost', '127.0.0.1', '[::1]'].includes(new URL(baseUrl).hostname)){
+    throw new Error('Isolated mode requires a local inference server.');
+  }
+};
+
 export const readEngine = async () => {
   if(Date.now() - engineSeen.at < 3000) return engineSeen;
   const settings = await readSettings().catch(() => ({}));
+  checkProvider(settings.providerBaseUrl);
   const base = cleanText(settings.providerBaseUrl).replace(/\/+$/, '').replace(/\/v1$/, '');
   const seen = {at: Date.now(), model: '', context: 0, vision: false, visionProblem: ''};
   if(base){
+    const redirect = runStore.getStore()?.protection === 'isolated' ? 'error' : 'follow';
     try {
       const [models, pool] = await Promise.all([
-        fetch(`${base}/api/models`, {signal: AbortSignal.timeout(2000)}).then(r => r.json()),
-        fetch(`${base}/api/pool`, {signal: AbortSignal.timeout(2000)}).then(r => r.json())
+        fetch(`${base}/api/models`, {redirect, signal: AbortSignal.timeout(2000)}).then(r => r.json()),
+        fetch(`${base}/api/pool`, {redirect, signal: AbortSignal.timeout(2000)}).then(r => r.json())
       ]);
       seen.model = models.loaded ? cleanText(models.currentModel).split(/[\\/]/).pop() : '';
       seen.context = Number(pool.context) || 0;
@@ -53,6 +62,7 @@ export const contextWindow = async (settings) => {
 const getProvider = async () => {
   const settings = await readSettings();
   const baseUrl = cleanText(settings.providerBaseUrl);
+  checkProvider(baseUrl);
 
   if(!baseUrl){
     return null;
@@ -137,6 +147,7 @@ const openaiChatRequest = async (currentModel, messages, tools, provider, run, s
 
   const startedAt = Date.now();
   const send = () => fetch(`${provider.baseUrl}/chat/completions`, {
+    redirect: runStore.getStore()?.protection === 'isolated' ? 'error' : 'follow',
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

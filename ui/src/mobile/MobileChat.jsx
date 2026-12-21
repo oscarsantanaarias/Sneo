@@ -1,7 +1,7 @@
 import React from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { marked } from 'marked';
-import DOMPurify from 'dompurify';
+import {replyHtml} from '../replyHtml.js';
 import { tr } from '../i18n.js';
 import { readEvents } from '../agentsShared.js';
 import useLiveRun from '../useLiveRun.js';
@@ -13,7 +13,7 @@ const modes = [
   {value: 'auto', label: 'Auto'}
 ];
 
-const html = (text) => ({__html: DOMPurify.sanitize(marked.parse(String(text || '')))});
+const html = (text) => ({__html: replyHtml(marked.parse(String(text || '')))});
 const emptyLive = {status: '', thoughts: '', steps: [], speed: 0, queue: 0};
 
 // el texto de un mensaje viejo no se vuelve a procesar con cada trozo que llega

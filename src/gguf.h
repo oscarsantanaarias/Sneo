@@ -49,6 +49,7 @@ inline TypeInfo typeInfo(uint32_t type) {
         case 40: return {64, 36, "NVFP4"};
         case 42: return {64, 18, "Q2_0"};
         case 43: return {1, 1, "F8_E4M3"};
+        case 2003: return {128, 132, "FP8_B128"};
         default: return {0, 0, "UNKNOWN"};
     }
 }
@@ -83,6 +84,9 @@ struct ModelFile {
     std::map<std::string, size_t> lookup;
     uint64_t totalBytes = 0;
     std::string arch;
+    std::string reader;
+    uint64_t vocabRows = 0;
+    std::vector<std::string> attention;
     std::string name;
     uint32_t layers = 0;
     uint32_t experts = 0;
@@ -185,6 +189,12 @@ inline bool readGgufFile(const std::string& path, uint32_t fileIndex, ModelFile&
             error = "broken metadata in " + path;
             return false;
         }
+        if((key == "split.no" && value.whole != fileIndex) ||
+           (key == "split.count" && fileIndex && value.whole != model.meta.at("split.count").whole)){
+            fclose(f);
+            error = "Unexpected GGUF part " + path;
+            return false;
+        }
         if(key == "general.alignment") alignment = (uint64_t)value.whole;
         if(fileIndex == 0) model.meta[key] = std::move(value);
     }
@@ -199,7 +209,11 @@ inline bool readGgufFile(const std::string& path, uint32_t fileIndex, ModelFile&
         }
         t.elements = 1;
         for(uint32_t d = 0; d < t.dimCount; d++){
-            if(!readRaw(f, &t.dims[d], 8)) break;
+            if(!readRaw(f, &t.dims[d], 8) || !t.dims[d] || t.elements > UINT64_MAX / t.dims[d]){
+                fclose(f);
+                error = "Invalid dimensions for " + t.name;
+                return false;
+            }
             t.elements *= t.dims[d];
         }
         uint64_t relative = 0;
@@ -218,6 +232,11 @@ inline bool readGgufFile(const std::string& path, uint32_t fileIndex, ModelFile&
     }
 
     uint64_t headerEnd = (uint64_t)_ftelli64(f);
+    if(!alignment || alignment > UINT32_MAX){
+        fclose(f);
+        error = "Invalid GGUF alignment";
+        return false;
+    }
     uint64_t dataStart = (headerEnd + alignment - 1) / alignment * alignment;
     _fseeki64(f, 0, SEEK_END);
     uint64_t fileEnd = (uint64_t)_ftelli64(f);
@@ -225,6 +244,10 @@ inline bool readGgufFile(const std::string& path, uint32_t fileIndex, ModelFile&
 
     std::vector<size_t> order;
     for(size_t i = firstTensor; i < model.tensors.size(); i++){
+        if(dataStart > fileEnd || model.tensors[i].offset > fileEnd - dataStart){
+            error = "Invalid tensor offset for " + model.tensors[i].name;
+            return false;
+        }
         model.tensors[i].offset += dataStart;
         order.push_back(i);
     }
@@ -234,6 +257,10 @@ inline bool readGgufFile(const std::string& path, uint32_t fileIndex, ModelFile&
         TensorInfo& t = model.tensors[order[k]];
         uint64_t next = k + 1 < order.size() ? model.tensors[order[k + 1]].offset : fileEnd;
         TypeInfo info = typeInfo(t.type);
+        if(info.blockElements && (t.elements % info.blockElements || t.elements / info.blockElements > (next - t.offset) / info.blockBytes)){
+            error = "Truncated or overlapping tensor " + t.name;
+            return false;
+        }
         t.bytes = info.blockElements ? t.elements / info.blockElements * info.blockBytes : next - t.offset;
     }
 
@@ -251,6 +278,10 @@ inline bool openModel(const std::string& firstPath, ModelFile& model, std::strin
     if(!readGgufFile(firstPath, 0, model, error)) return false;
 
     uint32_t splitCount = metaWhole(model, "split.count", 1);
+    if(!splitCount || splitCount > 99999){
+        error = "Invalid GGUF split count";
+        return false;
+    }
     for(uint32_t i = 2; i <= splitCount; i++){
         std::string next = splitPath(firstPath, (int)i, (int)splitCount);
         if(next.empty() || !readGgufFile(next, i - 1, model, error)){
@@ -260,10 +291,17 @@ inline bool openModel(const std::string& firstPath, ModelFile& model, std::strin
     }
 
     for(size_t i = 0; i < model.tensors.size(); i++){
-        model.lookup[model.tensors[i].name] = i;
+        if(!model.lookup.emplace(model.tensors[i].name,i).second){
+            error = "Duplicate tensor " + model.tensors[i].name;
+            return false;
+        }
         model.totalBytes += model.tensors[i].bytes;
     }
 
+    if(metaWhole(model,"split.tensors.count",(uint32_t)model.tensors.size()) != model.tensors.size()){
+        error = "Incomplete GGUF tensor index";
+        return false;
+    }
     auto general = model.meta.find("general.architecture");
     model.arch = general == model.meta.end() ? "" : general->second.text;
     auto named = model.meta.find("general.name");
@@ -273,6 +311,54 @@ inline bool openModel(const std::string& firstPath, ModelFile& model, std::strin
     model.expertsUsed = metaWhole(model, model.arch + ".expert_used_count", 0);
     model.hidden = metaWhole(model, model.arch + ".embedding_length", 0);
     model.contextLength = metaWhole(model, model.arch + ".context_length", 0);
+    if(model.arch == "deepseek41") model.reader = "DeepSeek V4.1";
+    if(model.arch == "ernie5_5" || model.arch == "ernie55") model.reader = "ERNIE 5.5";
+    if(model.arch == "nemochonk") model.reader = "Mistral 5 Nano";
+    if(model.arch == "muse-glimmer") model.reader = "Muse Glimmer";
+    auto input = model.lookup.find("token_embd.weight");
+    if(input != model.lookup.end()) model.vocabRows = model.tensors[input->second].dims[1];
+    if(!model.reader.empty()){
+        if(model.name.empty()) model.name = model.reader;
+        if(!model.layers || model.layers > 4096 || !model.hidden || input == model.lookup.end() ||
+           model.tensors[input->second].dims[0] != model.hidden || model.expertsUsed > model.experts){
+            error = "Invalid " + model.reader + " dimensions or token embeddings";
+            return false;
+        }
+        auto vocab = model.meta.find("tokenizer.ggml.tokens");
+        if(vocab != model.meta.end() && vocab->second.texts.size() > model.vocabRows){
+            error = "Vocabulary exceeds token embedding rows";
+            return false;
+        }
+        auto ratios = model.meta.find(model.arch + ".attention.compress_ratios");
+        auto pattern = model.meta.find(model.arch + ".attention.sliding_window_pattern");
+        if(model.arch == "muse-glimmer" && pattern != model.meta.end() && pattern->second.wholes.size() < model.layers){
+            error = "Incomplete Muse attention window pattern";
+            return false;
+        }
+        for(uint32_t i = 0; i < model.layers; ++i){
+            std::string prefix = "blk." + std::to_string(i) + ".";
+            auto has = [&](std::string key){
+                auto it = model.lookup.lower_bound(prefix + key);
+                return it != model.lookup.end() && (it->first == prefix+key || it->first.find(prefix+key+".") == 0);
+            };
+            std::string kind;
+            if(model.arch == "deepseek41" && has("attn_q_a") && has("attn_q_b")){
+                bool compressed = ratios != model.meta.end() && i < ratios->second.wholes.size() && ratios->second.wholes[i] > 0;
+                kind = has("attn_compressor_kv") ? "compressed" : compressed ? "shared" : "window";
+            }
+            if((model.arch == "ernie5_5" || model.arch == "ernie55") && has("attn_q_a") && has("attn_q_b"))
+                kind = has("attn_kv_a_mqa") ? "mla" : "hca";
+            if(model.arch == "nemochonk")
+                kind = has("ssm_conv1d") ? "recurrent" : has("attn_q") ? "attention" : "";
+            if(model.arch == "muse-glimmer" && (has("attn_qkv") || has("attn_q")))
+                kind = pattern == model.meta.end() ? "attention" : pattern->second.wholes[i] ? "window" : "global";
+            if(kind.empty()){
+                error = "Unrecognized " + model.reader + " attention in " + prefix;
+                return false;
+            }
+            model.attention.push_back(kind);
+        }
+    }
     return true;
 }
 

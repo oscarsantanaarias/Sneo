@@ -16,6 +16,7 @@ struct ChatOptions {
     bool glm = false;
     bool ink = false;
     bool muse = false;
+    bool nemo = false;
     bool lfm = false;
 };
 
@@ -822,6 +823,24 @@ inline bool renderLfm(const Json& messages, const Json& tools, const ChatOptions
 }
 
 inline bool renderChat(const Json& messages, const Json& tools, const ChatOptions& options, std::string& prompt, std::string& error) {
+    if(options.nemo){
+        if(messages.kind!=JSON_LIST || messages.items.empty() || !tools.items.empty()){
+            error="NemoChonk requires text messages without tools";
+            return false;
+        }
+        prompt="<s>";
+        for(auto& item:messages.items){
+            auto role=item["role"].str();
+            std::string text;
+            if(!renderContent(item["content"],role=="system",text,error)) return false;
+            if(role=="user") prompt+="[INST]"+text+"[/INST]";
+            else if(role=="system") prompt+="[SYSTEM_PROMPT]"+text+"[/SYSTEM_PROMPT]";
+            else if(role=="assistant") prompt+=text+"</s>";
+            else{error="Unsupported NemoChonk role "+role;return false;}
+        }
+        if(options.generation && !options.thinking.value_or(false)) prompt+="[THINK][/THINK]";
+        return true;
+    }
     if(options.muse){
         if(messages.kind != JSON_LIST || messages.items.empty() || !tools.items.empty()){
             error = "Muse requires text messages without tools";

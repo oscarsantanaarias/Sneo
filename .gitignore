@@ -43,3 +43,5 @@ train/sources/
 /tools/fetchdraft
 /tools/draftbuild
 /tools/repack
+train/converter/
+/reporte_performance_implementacion.txt

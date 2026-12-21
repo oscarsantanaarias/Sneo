@@ -332,6 +332,14 @@ struct GpuModel {
     std::vector<uint64_t> museDraftCache;
     uint64_t museTaps=0,museDelta=0,museChoices=0;
     std::vector<int> musePropose(int anchor,int count);
+    bool nemo=false;
+    double nemoUploadMs=0,nemoExpertMs=0,nemoDenseMs=0;
+    uint64_t nemoIn=0,nemoOut=0,nemoStage=0;
+    std::map<std::string,uint64_t> nemoGpu;
+    std::map<std::string,std::vector<float>> nemoSmall;
+    std::vector<float> nemoState[40],nemoHistory[40];
+    bool loadNemo();
+    std::vector<float> forwardNemo(const std::vector<int>& ids,const std::vector<int>& positions);
     int museHeads = 0, museGroups = 0, museDim = 0, museWindow = 0;
     float museTheta = 0, museEps = 0, museScale = 0, museCap = 0;
     uint64_t museInput = 0, museOutput = 0;
@@ -687,7 +695,7 @@ struct GpuModel {
         seer.close();
         vramBudget.close();
         processVram.close();
-        if(ready && !hy4 && !glm && !ink && !lfm && !muse) saveHeat();
+        if(ready && !hy4 && !glm && !ink && !lfm && !muse && !nemo) saveHeat();
         if(ready && (hy4 || glm)) hySaveHeat();
         if(hy4 || glm) hyStopUploads();
         if(helper.context) closeHelper();
@@ -1199,6 +1207,7 @@ struct GpuModel {
     bool loadFile(const ModelFile& opened, const std::string& path, int threads) {
         keepFullSpeed();
         file = opened;
+        if(file.arch=="nemochonk") return loadNemo();
         if(file.arch == "dflash"){
             problem = "Select the main model, not its DFlash assistant";
             return false;
@@ -3044,6 +3053,11 @@ struct GpuModel {
             inkReset();
             return;
         }
+        if(nemo){
+            for(auto& x:nemoState) x.clear();
+            for(auto& x:nemoHistory) x.clear();
+            return;
+        }
         if(muse) return;
         if(lfm){
             lfmReset();
@@ -4261,7 +4275,7 @@ struct GpuModel {
     std::vector<int> draftPropose(int token, int most) {
         if(gemma) return gemmaPropose(token, most);
         if(hy4) return hyPropose(token, most);
-        if(glm || ink || lfm || muse) return {};
+        if(glm || ink || lfm || muse || nemo) return {};
         settleTail();
         std::vector<int> drafts;
         if(!drafting || draftPendingAt < 0 || most <= 0) return drafts;
@@ -7147,7 +7161,7 @@ struct GpuModel {
         if(hy4) return moveHy4(slot, keep);
         if(glm) return moveGlm(slot, keep);
         if(ink) return moveInk(slot, keep);
-        if(muse) return false;
+        if(muse || nemo) return false;
         if(lfm) return moveLfm(slot, keep);
         if(!ready || slot < 0 || slot >= 4 || !useCuda()) return false;
         settleTail();
@@ -7304,6 +7318,7 @@ struct GpuModel {
         if(hy4) return forwardHy4(ids, positions);
         if(glm) return forwardGlm(ids, positions);
         if(ink) return forwardInk(ids, positions);
+        if(nemo) return forwardNemo(ids,positions);
         if(muse) return forwardMuse(ids, positions);
         if(lfm) return forwardLfm(ids, positions);
         settleTail();
@@ -7538,3 +7553,4 @@ struct GpuModel {
 #include "inkrun.h"
 #include "lfm3run.h"
 #include "muse.h"
+#include "nemo.h"

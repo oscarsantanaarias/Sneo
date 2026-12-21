@@ -363,6 +363,10 @@ struct Tokenizer {
         addBos = metaWhole(model, "tokenizer.ggml.add_bos_token", 0) != 0;
         auto chat = model.meta.find("tokenizer.chat_template");
         chatTemplate = chat == model.meta.end() ? "" : chat->second.text;
+        if(model.arch=="muse-glimmer"){
+            int end=find("<|eot|>");
+            if(end>=0) stops.push_back(end);
+        }
         if(inkSplit){
             for(const char* name : {"<|message_user|>", "<|message_system|>"}){
                 int id = find(name);

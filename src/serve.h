@@ -59,6 +59,7 @@ struct GenerateHooks {
     // en modelos donde cada fila de mas cuesta caro solo se copian tramos que ya coinciden bastante
     int copyLeast = 0;
     int guessStart = 0;
+    bool measureDraft = false;
     int contextLimit = 0;
     bool plainKeys = false;
     std::string thinkOpen = "<think>";
@@ -810,6 +811,8 @@ inline GenerateResult runGenerate(SOCKET client, const GenerateRequest& req, Gen
     bool looping = false;
     int quiet = 0;
     int misses = 0;
+    int serialSamples=0, measuredRounds=0, measuredTokens=0;
+    uint64_t serialTime=0, draftTime=0;
     bool drafting = hooks.verify && hooks.mark && hooks.rewind && hooks.verifyLimit > 1 && req.logprobs < 0;
     int most = std::max(1, std::min(hooks.draftLimit > 0 ? hooks.draftLimit : 8, hooks.verifyLimit - 1));
     int depth = hooks.guessStart > 0 ? std::min(most, hooks.guessStart) : most;
@@ -921,7 +924,8 @@ inline GenerateResult runGenerate(SOCKET client, const GenerateRequest& req, Gen
         std::vector<int> draft;
         int matched = 0;
         bool copied = false;
-        if(drafting && quiet == 0){
+        uint64_t roundStart=hooks.measureDraft?nowMs():0;
+        if(drafting && quiet == 0 && (!hooks.measureDraft || serialSamples>=4)){
             std::vector<int> copy = longest > 0 ? index.propose(reach, matched) : std::vector<int>();
             if(hooks.copyLeast > 0 && matched < hooks.copyLeast) copy.clear();
             std::vector<int> guess = hooks.propose && matched < 12 ? hooks.propose(token, depth) : std::vector<int>();
@@ -933,6 +937,10 @@ inline GenerateResult runGenerate(SOCKET client, const GenerateRequest& req, Gen
         if(draft.empty() || !hooks.mark((int)draft.size() + 1)){
             uint64_t asked = nowMs();
             bool answered = hooks.forward({token}, 0, logits);
+            if(hooks.measureDraft && serialSamples<4){
+                if(serialSamples) serialTime+=nowMs()-asked;
+                serialSamples++;
+            }
             result.modelMs += (double)(nowMs() - asked);
             if(!answered){
                 result.finish = "error";
@@ -967,6 +975,15 @@ inline GenerateResult runGenerate(SOCKET client, const GenerateRequest& req, Gen
             state = emit(draft[i]);
         }
         result.kept += kept;
+        if(hooks.measureDraft && !copied && serialTime){
+            draftTime+=nowMs()-roundStart;
+            measuredTokens+=(int)kept+1;
+            if(++measuredRounds==6){
+                if(draftTime*3>serialTime*measuredTokens) quiet=48;
+                measuredRounds=measuredTokens=0;
+                draftTime=0;
+            }
+        }
         if(copied){
             reach = kept == draft.size()
                 ? std::min(longest, reach * 2)

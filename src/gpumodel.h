@@ -325,6 +325,22 @@ struct GpuModel {
     std::vector<InkLayer> inkLayers;
     std::vector<InkRun> inkRuns;
     int inkTop = 0;
+    bool muse = false, museFlash = false;
+    ModelFile museAssistant;
+    int museMask=-1;
+    std::map<int,int> museTapIndex;
+    std::vector<uint64_t> museDraftCache;
+    uint64_t museTaps=0,museDelta=0,museChoices=0;
+    std::vector<int> musePropose(int anchor,int count);
+    int museHeads = 0, museGroups = 0, museDim = 0, museWindow = 0;
+    float museTheta = 0, museEps = 0, museScale = 0, museCap = 0;
+    uint64_t museInput = 0, museOutput = 0;
+    std::vector<int64_t> museLocal;
+    std::vector<uint64_t> museCache;
+    uint64_t musePos=0,museWork[5]={},musePacked=0,museScalePtr=0,museSumPtr=0;
+    std::map<std::string,uint64_t> museMatrix;
+    bool loadMuse(int threads);
+    std::vector<float> forwardMuse(const std::vector<int>& ids, const std::vector<int>& positions,std::vector<int>* proposal=nullptr);
     bool lfm = false;
     LfmShape lfmShape;
     LfmBuffers lfmBuffers;
@@ -671,7 +687,7 @@ struct GpuModel {
         seer.close();
         vramBudget.close();
         processVram.close();
-        if(ready && !hy4 && !glm && !ink && !lfm) saveHeat();
+        if(ready && !hy4 && !glm && !ink && !lfm && !muse) saveHeat();
         if(ready && (hy4 || glm)) hySaveHeat();
         if(hy4 || glm) hyStopUploads();
         if(helper.context) closeHelper();
@@ -1183,7 +1199,11 @@ struct GpuModel {
     bool loadFile(const ModelFile& opened, const std::string& path, int threads) {
         keepFullSpeed();
         file = opened;
-        if(!file.reader.empty()){
+        if(file.arch == "dflash"){
+            problem = "Select the main model, not its DFlash assistant";
+            return false;
+        }
+        if(!file.reader.empty() && file.arch != "muse-glimmer"){
             problem = file.reader + " supports GGUF inspection only";
             return false;
         }
@@ -1191,6 +1211,7 @@ struct GpuModel {
         if(file.arch == "hy_v4_flash") return loadHy4(path, threads);
         if(file.arch == "glm5-next") return loadGlm(path, threads);
         if(file.arch == "inkling2_loop") return loadInk(path, threads);
+        if(file.arch == "muse-glimmer") return loadMuse(threads);
         if(file.arch == "lfm3") return loadLfm(path, threads);
         dense = file.arch == "qwen35";
         if(dense) residual = false;
@@ -3023,6 +3044,7 @@ struct GpuModel {
             inkReset();
             return;
         }
+        if(muse) return;
         if(lfm){
             lfmReset();
             return;
@@ -3178,6 +3200,24 @@ struct GpuModel {
         go(name.c_str(), (unsigned int)((m.rows + perBlock - 1) / perBlock), 1, 256, 1, (int)m.type, m.data, m.stride, input, inputStride, output, outputStride, m.rows, m.cols, n, split, mode);
     }
 
+    bool smallProjection(const GpuMatrix& m,const PackedInput& packed,uint64_t dst,int count){
+        if(legacy || amdCards || cudaLink().major<8 || m.cols%32 || count<1 || count>16) return false;
+        switch(m.type){
+            case 7: case 8: case 11: case 12: case 13: case 14: case 18: case 20: case 21: case 23: case 42: break;
+            default: return false;
+        }
+        uint64_t zero=0;
+        if(count<=5 && typedRows){
+            std::string kernel="rowsDirect"+std::to_string(m.type)+"x"+std::to_string(count);
+            go(kernel.c_str(),(m.rows+7)/8,1,256,1,m.data,m.stride,packed.values,packed.scales,packed.sums,zero,zero,zero,dst,m.rows,m.cols,0,tables);
+            return true;
+        }
+        if(!fewMma || count<6) return false;
+        std::string kernel="rowsMma"+std::to_string(m.type)+"t"+std::to_string((count+7)/8);
+        go(kernel.c_str(),(m.rows+15)/16,1,256,1,m.data,m.stride,packed.values,packed.scales,packed.sums,zero,zero,zero,dst,m.rows,m.cols,count,tables);
+        return true;
+    }
+
     void project(const GpuMatrix& m, uint64_t input, int slot, uint64_t output, int n) {
         auto wide = halved.find(&m);
         if((m.type == 30 || m.type == 1) && !(wide != halved.end() && (uint64_t)n * m.cols * 2 <= wideRoom)){
@@ -3195,13 +3235,14 @@ struct GpuModel {
             return;
         }
         if(n == 1 && !fine){
+            if(smallProjection(m,packs[slot],output,n)) return;
             if(!launchRowsQ8(module, (int)m.type, m.data, m.stride, input, packs[slot], output, m.rows, m.cols, tables)) failed = true;
             return;
         }
         uint64_t none = 0;
         PackedInput& a = packs[slot];
         PackedInput b = fine && residual ? fines[slot] : PackedInput();
-        bool known = m.type == 11 || m.type == 12 || m.type == 13 || m.type == 14 || m.type == 20 || m.type == 21 || m.type == 23 || m.type == 42 || m.type == 7 || m.type == 8;
+        bool known = m.type == 18 || m.type == 11 || m.type == 12 || m.type == 13 || m.type == 14 || m.type == 20 || m.type == 21 || m.type == 23 || m.type == 42 || m.type == 7 || m.type == 8;
         // de 2 a 16 tokens con los nucleos tensoriales: cada pedazo de tokens se lee una vez para 16 filas de pesos
         // Q8_0 no entra: en matrices de 6 MB va a 333-367 GB/s contra 461-599 de dos filas por warp
         if(fewMma && known && m.type != 8 && n >= fewMmaFrom && n <= 16 && fine && !exact && !legacy && !amdCards && m.cols % 32 == 0){
@@ -4220,7 +4261,7 @@ struct GpuModel {
     std::vector<int> draftPropose(int token, int most) {
         if(gemma) return gemmaPropose(token, most);
         if(hy4) return hyPropose(token, most);
-        if(glm || ink || lfm) return {};
+        if(glm || ink || lfm || muse) return {};
         settleTail();
         std::vector<int> drafts;
         if(!drafting || draftPendingAt < 0 || most <= 0) return drafts;
@@ -4246,6 +4287,12 @@ struct GpuModel {
     }
 
     bool commitRows(const std::vector<int>& accepted) {
+        if(muse){
+            size_t first=savedTokens[1];
+            if(first+accepted.size()>tokens.size() || !std::equal(accepted.begin(),accepted.end(),tokens.begin()+first)) return false;
+            tokens.resize(first+accepted.size());
+            return true;
+        }
         int count = (int)accepted.size();
         if(gemma){
             if(count < 1 || count > gemmaBuffers.everyCap) return false;
@@ -4302,6 +4349,11 @@ struct GpuModel {
     }
 
     bool markRows(int rows) {
+        if(muse){
+            if(rows<1 || rows>verifyLimit || tokens.size()+rows>contextLimit) return false;
+            savedTokens[1]=tokens.size();
+            return true;
+        }
         settling = settles(rows);
         if(!settling) return saveState(1);
         savedTokens[1] = tokens.size();
@@ -4309,6 +4361,11 @@ struct GpuModel {
     }
 
     bool rewindRows() {
+        if(muse){
+            if(savedTokens[1]>tokens.size()) return false;
+            tokens.resize(savedTokens[1]);
+            return true;
+        }
         if(!settling) return restoreState(1);
         tokens.resize(std::min(tokens.size(), savedTokens[1]));
         draftPendingAt = -1;
@@ -4318,6 +4375,7 @@ struct GpuModel {
     }
 
     bool settleRows(const std::vector<int>& rows) {
+        if(muse) return true;
         if(hy4){
             if(!rows.empty() && (int)rows.size() <= hyBuffers.everyCap){
                 hyDraft.from = hyBuffers.normedRows + 4ULL * (rows.size() - 1) * hyShape.hidden;
@@ -6836,7 +6894,7 @@ struct GpuModel {
                 work();
                 broke = failed;
                 ended = queue.endCapture(stream, &graph);
-                made = ended == 0 && graph ? queue.instantiate(&exec, graph, 0) : -1;
+                made = !broke && ended == 0 && graph ? queue.instantiate(&exec, graph, 0) : -1;
                 if(graph) queue.graphDestroy(graph);
             }
             if(begun != 0 || ended != 0 || made != 0){
@@ -7089,6 +7147,7 @@ struct GpuModel {
         if(hy4) return moveHy4(slot, keep);
         if(glm) return moveGlm(slot, keep);
         if(ink) return moveInk(slot, keep);
+        if(muse) return false;
         if(lfm) return moveLfm(slot, keep);
         if(!ready || slot < 0 || slot >= 4 || !useCuda()) return false;
         settleTail();
@@ -7245,6 +7304,7 @@ struct GpuModel {
         if(hy4) return forwardHy4(ids, positions);
         if(glm) return forwardGlm(ids, positions);
         if(ink) return forwardInk(ids, positions);
+        if(muse) return forwardMuse(ids, positions);
         if(lfm) return forwardLfm(ids, positions);
         settleTail();
         std::vector<float> logits;
@@ -7477,3 +7537,4 @@ struct GpuModel {
 #include "glm5run.h"
 #include "inkrun.h"
 #include "lfm3run.h"
+#include "muse.h"

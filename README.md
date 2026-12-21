@@ -34,6 +34,12 @@ On the same tests **Qwen4 35B-A3B UD-IQ3_S** with its Q8 MTP, two guesses and 60
 - With dynamic KV allocation, Sneo counts reusable GPU pages before evicting experts and reduces speculative memory reservations under pressure. A fresh short request after a full reset can release pages beyond the initial 16,384-token allocation. Active KV stays on the GPU. In a pinned-memory copy test, returning 64 MiB from RAM took 2.75 ms and 512 MiB took 21.70 ms on the test PC.
 - Developer checks include `tools/test_readers.py`, `tools/gdncheck.cpp`, `tools/kvcheck.cpp`, `tools/muse_profile.cpp` and `tools/nemo_cuda.cpp`.
 
+### Targeted file repairs
+
+For focused fixes the agent uses search and replacement or a patch. Sneo hides the whole-file writing tool when it recognizes a repair request. New files and major rewrites still support full content. An ambiguous match requires more context or explicit replacement of all occurrences.
+
+Sneo keeps an undo backup. For same-size edits it writes the byte range between the first and last differences. When the length changes, it rewrites the suffix starting at the first difference.
+
 ### Experimental model support
 
 | Model | Current status |

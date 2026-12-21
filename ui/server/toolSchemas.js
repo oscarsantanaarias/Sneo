@@ -24,7 +24,7 @@ const defs = [
   def('glob', 'Find files by glob pattern, e.g. src/**/*.js', {project: S, pattern: S}, ['pattern']),
   def('grep', 'Search text inside files, with an optional glob pattern', {project: S, query: S, pattern: S}, ['query']),
   def('search_files', 'Find files whose name or content matches the text', {project: S, query: S}, ['query']),
-  def('write_file', 'Create a NEW file, or replace a whole file when most of it changes. To change some lines of an existing file use replace_in_file instead: rewriting a whole file to change a few lines takes minutes', {project: S, file: S, content: S}, ['file', 'content']),
+  def('write_file', 'Only for new files or major rewrites. Small edits are rejected. For fixes call replace_in_file with the changed lines only.', {project: S, file: S, content: S}, ['file', 'content']),
   def('replace_in_file', 'Change part of an existing file: search = the exact current lines to change (with a line around them if needed so it matches once), replace = the new lines. The tool for any edit of a few lines; all: true replaces every match', {project: S, file: S, search: S, replace: S, all: B}, ['file', 'search', 'replace']),
   def('propose_patch', 'Apply several search/replace changes across several files (applies directly in Auto mode)', {project: S, title: S, changes: [{type: 'array', items: {type: 'object', properties: {file: {type: S}, search: {type: S}, replace: {type: S}}, required: ['file', 'search', 'replace']}}]}, ['changes']),
   def('delete_path', 'Delete a project file or folder', {project: S, target: S}, ['target']),

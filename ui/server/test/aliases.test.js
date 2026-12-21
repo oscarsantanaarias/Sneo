@@ -7,7 +7,7 @@ import { startModel } from './mockModel.js';
 import { startData } from '../storage.js';
 import { getAgentAnswer } from '../agents.js';
 import { patchPlan, resolveCall } from '../toolAliases.js';
-import { swapText } from '../tools.js';
+import { runTool, swapText } from '../tools.js';
 
 let model = null;
 
@@ -160,4 +160,26 @@ test('crlf files accept edits written with plain line ends', async () => {
 
   await ask('Change the first two lines');
   assert.equal(fs.readFileSync(path.join(projectsDir, 'game', 'win.txt'), 'utf8'), 'one\r\ntwo\r\ngamma\r\n');
+});
+
+test('targeted fixes preserve surrounding UTF-8 and reject small whole-file rewrites', async () => {
+  const file = 'kernel.cpp';
+  const args = {project: 'game', file};
+  const target = path.join(projectsDir, 'game', file);
+  const before = Array.from({length: 1000}, (_, i) => i === 499 ? 'int size = 7;' : '// café ' + i).join('\r\n');
+  const after = before.replace('size = 7', 'size = 8');
+  await runTool('write_file', {...args, content: before});
+  await assert.rejects(runTool('write_file', {...args, content: after}), /replace_in_file/);
+  assert.equal(fs.readFileSync(target, 'utf8'), before);
+  const result = await runTool('replace_in_file', {...args, search: 'int size = 7;', replace: 'int size = 8;'});
+  assert.equal(result.bytesWritten, 1);
+  assert.equal(fs.readFileSync(target, 'utf8'), after);
+  await assert.rejects(runTool('replace_in_file', {...args, search: 'café', replace: 'tea'}), /ambiguous/);
+  const longer = await runTool('replace_in_file', {...args, search: 'size = 8', replace: 'size = 128'});
+  assert.equal(longer.bytesWritten, Buffer.byteLength(after.slice(after.indexOf('8;'))) + 2);
+  assert.equal(fs.readFileSync(target, 'utf8'), after.replace('size = 8', 'size = 128'));
+  await runTool('replace_in_file', {...args, search: 'size = 128', replace: 'size = 7'});
+  assert.equal(fs.readFileSync(target, 'utf8'), before);
+  await runTool('write_file', {...args, content: 'int main() {}'});
+  assert.equal(fs.readFileSync(target, 'utf8'), 'int main() {}');
 });

@@ -66,13 +66,13 @@ int main(int argc, char** argv) try {
         draft += g.since(t);
         t = Clock::now();
         if(!g.markRows(16)) return 4;
-        auto rows = run(ids, true);
+        auto winners = museVerifyGreedy(g, ids);
+        if(winners.size() != ids.size()) throw std::runtime_error(g.problem);
         verify += g.since(t);
         t = Clock::now();
         int kept = 0;
         do {
-            auto row = rows.begin() + kept * scores.size();
-            anchor = best(row, row + scores.size());
+            anchor = winners[kept];
             kept++;
         } while(kept < 16 && ids[kept] == anchor && !tok.isStop(anchor));
         ids.resize(kept);

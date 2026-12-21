@@ -1653,7 +1653,8 @@ inline bool GpuModel::loadMuse(int threads) {
 }
 
 inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, const std::vector<int>& positions, std::vector<int>* proposal) {
-    bool proposing = proposal != nullptr;
+    bool greedyVerify = proposal != nullptr && everyRow && museFlash;
+    bool proposing = proposal != nullptr && !greedyVerify;
     if(proposing && (!museFlash || ids.size() != 16)) return {};
     if(!ready || ids.empty() || ids.size() != positions.size() || !useCuda()) return {};
     if(ids.size() > (size_t)contextLimit || tokens.size() > contextLimit-ids.size()){
@@ -1670,7 +1671,7 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
     int width = file.hidden, q = museHeads * 128, kv = museGroups * 128;
     int outputs = everyRow ? (int)ids.size() : 1;
     if(outputs > verifyLimit) return {};
-    std::vector<float> logits(proposing ? 0 : embed->dims[1] * outputs);
+    std::vector<float> logits(proposal != nullptr ? 0 : embed->dims[1] * outputs);
     failed = false;
     for(size_t at = 0; at < ids.size(); at += chunk) {
         int n = (int)std::min<size_t>(chunk, ids.size() - at);
@@ -1920,13 +1921,17 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
                 go("museRms", outputs, 1, 256, 1, museInput + 4ULL * width * (n - outputs), matrix("output_norm"), z, width, museEps, none);
                 pack(z, width, outputs);
                 multiply("output", z, museOutput, outputs);
-                int totalLogits = (int)embed->dims[1] * outputs;
-                go("museSoftcap", (totalLogits + 255) / 256, 1, 256, 1, museOutput, totalLogits, museScale, museCap);
+                if(greedyVerify) {
+                    go("museArgmax", outputs, 1, 256, 1, museOutput, (int)embed->dims[1], museChoices + 2048);
+                } else {
+                    int totalLogits = (int)embed->dims[1] * outputs;
+                    go("museSoftcap", (totalLogits + 255) / 256, 1, 256, 1, museOutput, totalLogits, museScale, museCap);
+                }
             }
         };
         if(proposing && cudaLink().copyUp(museChoices, ids.data(), 4)) return {};
-        int graphId = proposing ? 100 : n;
-        bool capture = proposing || n == 1 || (everyRow && n <= verifyLimit);
+        int graphId = greedyVerify ? 200 : proposing ? 100 : n;
+        bool capture = proposing || greedyVerify || n == 1 || (everyRow && n <= verifyLimit);
         if(!capture || !useGraphs || profile || graphless.count(graphId))
             step();
         else if(!replay(tokenGraphs[graphId], step)) {
@@ -1934,7 +1939,7 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
             step();
         }
         int waitErr = waitStream();
-        if(waitErr || failed || (last && !proposing && cudaLink().copyDown(logits.data(), museOutput, 4 * logits.size()))) {
+        if(waitErr || failed || (last && proposal == nullptr && cudaLink().copyDown(logits.data(), museOutput, 4 * logits.size()))) {
             problem = "Muse CUDA forward failed err=" + std::to_string(waitErr) + " " + launchProblem;
             reset();
             return {};
@@ -1945,6 +1950,11 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
             return {};
         }
         tokens.insert(tokens.end(), ids.begin() + at, ids.begin() + at + n);
+        if(greedyVerify && last) {
+            proposal->resize(outputs);
+            if(cudaLink().copyDown(proposal->data(), museChoices + 2048, 4 * outputs)) proposal->clear();
+            return {};
+        }
     }
     return logits;
 }
@@ -1957,5 +1967,15 @@ inline std::vector<int> GpuModel::musePropose(int anchor, int count) {
         pos[i] = (int)tokens.size() + i;
     forwardMuse(input, pos, &out);
     if(out.size() > (size_t)count) out.resize(count);
+    return out;
+}
+
+inline std::vector<int> museVerifyGreedy(GpuModel& g, const std::vector<int>& ids) {
+    std::vector<int> pos(ids.size()), out;
+    std::iota(pos.begin(), pos.end(), (int)g.tokens.size());
+    bool old = g.everyRow;
+    g.everyRow = true;
+    g.forwardMuse(ids, pos, &out);
+    g.everyRow = old;
     return out;
 }

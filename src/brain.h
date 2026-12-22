@@ -168,7 +168,10 @@ struct Brain {
             std::string ownDraft = blob ? "" : findOwnDraft(path);
             // SNEO_NO_DRAFT=1 deja solo la copia del contexto para medir cuanto aporta el borrador
             if(wantDraft && !std::getenv("SNEO_NO_DRAFT")){
-                if(draftSource == "sneo") next->draftPath = sneoDraft;
+                if(draftSource == "sneo"){
+                    next->draftPath = sneoDraft;
+                    next->draftSpare = ownDraft;
+                }
                 else if(draftSource == "model") next->draftPath = ownDraft;
                 else next->draftPath = !ownDraft.empty() ? ownDraft : sneoDraft;
             }

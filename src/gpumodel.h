@@ -368,6 +368,7 @@ struct GpuModel {
     int aheadRows = 0;
     double frontMs = 0;
     std::string draftPath;
+    std::string draftSpare;
     std::string vocabPath;
     GpuMatrix draftHead;
     std::vector<int> draftVocab;
@@ -1357,6 +1358,8 @@ struct GpuModel {
             directRows = false;
         }
         verifyLimit = std::max(verifyLimit, relayLimit);
+        // el borrador de sneo es de flash next (512 expertos), los demas modelos usan el que tienen al lado
+        if(expertCount != 512 && !draftSpare.empty()) draftPath = draftSpare;
         int draftOwn = file.arch == "qwen4exp" && !draftPath.empty() ? expertsInFile(draftPath) : 0;
         draftExperts = draftOwn != expertCount && draftOwn % 32 == 0 && draftOwn <= 1024 ? draftOwn : 0;
         int expertsDefined = expertCount % 32 == 0 ? expertCount : 32;

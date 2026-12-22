@@ -5533,9 +5533,10 @@ struct GpuModel {
             return;
         }
         // la bajada siempre gana con los tensor cores; gate y up solo en los formatos que se abren con pocas cuentas
-        if(halfTiles && same && cols % 256 == 0 && (s.type[0] == 12 || ((s.type[0] == 18 || s.type[0] == 21 || s.type[0] == 23) && !s.input[0]) || (s.type[0] == 23 && s.per >= 4 * expertsUsed))){
+        if(halfTiles && same && cols % 256 == 0 && (s.type[0] == 12 || s.type[0] == 14 || ((s.type[0] == 8 || s.type[0] == 18 || s.type[0] == 21 || s.type[0] == 23) && !s.input[0]) || (s.type[0] == 23 && s.per >= 4 * expertsUsed))){
             int entries = s.type[0] == 21 ? 512 : s.type[0] == 18 ? 256 : 0;
-            goShared(4 * entries + 8 * cols + 8 * 16 * 9 * 16, ("tileTeam" + std::to_string(s.type[0])).c_str(), (unsigned int)((rows + 127) / 128), (unsigned int)(s.count * s.per), 256, 1, s, source, inputStride, rows, cols, tables);
+            int wide = s.type[0] == 8 ? 18 : s.type[0] == 14 ? 14 : 9;
+            goShared(4 * entries + 8 * cols + 8 * 16 * wide * 16, ("tileTeam" + std::to_string(s.type[0])).c_str(), (unsigned int)((rows + 127) / 128), (unsigned int)(s.count * s.per), 256, 1, s, source, inputStride, rows, cols, tables);
             return;
         }
         int four = (int)((4 * widest + 31) / 16 * 16), two = (int)((2 * widest + 31) / 16 * 16);

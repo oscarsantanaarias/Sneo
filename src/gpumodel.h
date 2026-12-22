@@ -381,13 +381,13 @@ struct GpuModel {
     struct FlashDraft {
         bool ready = false;
         int block = 0, window = 0, heads = 0, groups = 0, wide = 0, mask = 0;
-        int span = 2304, piece = 256;
+        int span = 2304, piece = 256, pieces = 0;
         float theta = 0.0f, eps = 0.0f, step = 0.15f, trust = 1.7f;
         std::vector<int> taps;
         std::vector<FlashLayer> layers;
         GpuMatrix join, feature, head;
         uint64_t joinNorm = 0, outNorm = 0, before = 0, after = 0, names = 0;
-        uint64_t tapRows = 0, rows = 0, where = 0, scores = 0, logits = 0, mapped = 0, work[6] = {0, 0, 0, 0, 0, 0};
+        uint64_t tapRows = 0, rows = 0, where = 0, scores = 0, logits = 0, parts = 0, mapped = 0, work[6] = {0, 0, 0, 0, 0, 0};
         int* host = nullptr;
         int pending = 0, pendingAt = 0, skip = 0;
         std::vector<int> pendingPlace, cell, token, place;
@@ -7817,6 +7817,7 @@ struct GpuModel {
         int value = on ? 1 : 0;
         if(waitStream() != 0 || cudaLink().copyUp(steerFlag, &value, 4) != 0) return false;
         steerSent = on;
+        aside.cells = 0;
         reset();
         for(size_t& kept : savedTokens) kept = 0;
         return true;
@@ -7824,6 +7825,73 @@ struct GpuModel {
 
     bool restoreState(int slot = 0) {
         return moveState(slot, false);
+    }
+
+    // una consulta corta aparte (mirar una captura) pisa las primeras celdas del chat: se copian a la ram antes y se
+    // devuelven iguales despues, asi el chat sigue sin leerse otra vez
+    struct Aside {
+        int cells = 0;
+        uint8_t* room = nullptr;
+        size_t size = 0;
+        std::vector<int> cell, token, place;
+    } aside;
+
+    bool moveAside(int cells, bool keep) {
+        size_t at = 0;
+        bool ok = true;
+        auto move = [&](uint64_t device, uint64_t bytes) {
+            if(aside.room) ok = ok && (keep ? cudaQueue().copyDown(aside.room + at, device, (size_t)bytes, stream) : cudaQueue().copyUp(device, aside.room + at, (size_t)bytes, stream)) == 0;
+            at += (size_t)bytes;
+        };
+        auto all = [&]{
+            at = 0;
+            for(const Stretch& s : stretches){
+                for(const auto& part : s.parts) move(s.base + part[0], (uint64_t)cells * part[1]);
+            }
+            for(const FlashLayer& L : flash.layers) move(L.ring, (uint64_t)flash.span * flash.groups * 256 * 2);
+        };
+        if(keep && !aside.room){
+            all();
+            void* room = nullptr;
+            if(cudaLink().hostAlloc(&room, at, 0) != 0) return false;
+            pinned.push_back(room);
+            aside.room = (uint8_t*)room;
+            aside.size = at;
+        }
+        all();
+        return waitStream() == 0 && ok;
+    }
+
+    bool setAside(int cells) {
+        const int most = 4096;
+        if(aside.cells > 0) return cells <= aside.cells;
+        if(!ready || cells > most || (int)tokens.size() <= most || contextLimit <= most || stretches.empty() || remote || firstLayer != 0 || file.arch != "qwen4exp" || !useCuda()) return false;
+        settleTail();
+        flashFlush();
+        if(!moveAside(most, true)) return false;
+        aside.cell = flash.cell;
+        aside.token = flash.token;
+        aside.place = flash.place;
+        aside.cells = most;
+        return true;
+    }
+
+    bool restoreTo(int slot, const std::vector<int>& kept) {
+        if(savedTokens[slot] != kept.size()) return false;
+        tokens = kept;
+        return moveState(slot, false);
+    }
+
+    bool bringBack() {
+        if(aside.cells == 0) return false;
+        int cells = aside.cells;
+        aside.cells = 0;
+        settleTail();
+        flash.pending = 0;
+        flash.cell = aside.cell;
+        flash.token = aside.token;
+        flash.place = aside.place;
+        return useCuda() && moveAside(cells, false);
     }
 
     std::vector<float> forwardAll(const std::vector<int>& ids, const std::vector<int>& positions) {

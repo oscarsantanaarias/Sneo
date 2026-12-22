@@ -2220,7 +2220,16 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
                 return !mark.empty() && mark.size() < ids.size() && std::equal(mark.begin(), mark.end(), ids.begin());
             };
             size_t at = 0, computed = 0;
-            bool fresh = false;
+            bool fresh = false, kept = false;
+            if(brain.gpu && side && !turnBoundary.empty() && !matches(turnBoundary)) kept = brain.gpu->setAside((int)ids.size() + body["max_tokens"].num(1 << 20) + 64);
+            if(brain.gpu && !kept && brain.gpu->aside.cells > 0){
+                if(!brain.gpu->bringBack() || !brain.gpu->restoreTo(2, turnBoundary)){
+                    boundary.clear();
+                    turnBoundary.clear();
+                    brain.reset();
+                }
+                have = brain.tokens().size();
+            }
             if(have > 0 && have < ids.size() && std::equal(held.begin(), held.end(), ids.begin())){
                 at = have;
             } else if(brain.gpu && matches(turnBoundary) && brain.gpu->restoreState(2)){
@@ -2229,7 +2238,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
                 at = boundary.size();
             } else {
                 brain.reset();
-                if(brain.gpu && ids.size() <= (size_t)brain.gpu->kvStart && brain.gpu->kvRoom > brain.gpu->kvStart){
+                if(brain.gpu && !kept && ids.size() <= (size_t)brain.gpu->kvStart && brain.gpu->kvRoom > brain.gpu->kvStart){
                     boundary.clear();
                     turnBoundary.clear();
                     brain.gpu->trimContext();

@@ -70,69 +70,114 @@ extern "C" __global__ void flashQuery(float* q, const float* weight, const int* 
     turned(head, weight, (float)where[1 + blockIdx.y], theta, eps, head);
 }
 
-extern "C" __global__ void flashKey(const float* k, const float* v, const float* weight, float* ring, const int* where, int heads, int span, float theta, float eps) {
+extern "C" __global__ void flashKey(const float* k, const float* v, const float* weight, u32* ring, const int* where, int heads, int span, float theta, float eps) {
     u64 from = ((u64)blockIdx.y * heads + blockIdx.x) * 128;
-    float* cell = ring + ((u64)((where[0] + blockIdx.y) % span) * heads + blockIdx.x) * 256;
-    turned(k + from, weight, (float)where[1 + blockIdx.y], theta, eps, cell);
-    cell[128 + threadIdx.x] = v[from + threadIdx.x];
-    cell[192 + threadIdx.x] = v[from + 64 + threadIdx.x];
+    u32* cell = ring + ((u64)((where[0] + blockIdx.y) % span) * heads + blockIdx.x) * 128;
+    __shared__ float key[128];
+    turned(k + from, weight, (float)where[1 + blockIdx.y], theta, eps, key);
+    __syncthreads();
+    int i = threadIdx.x;
+    cell[i] = clampPair(key[2 * i], key[2 * i + 1]);
+    cell[64 + i] = clampPair(v[from + 2 * i], v[from + 2 * i + 1]);
 }
 
-// dos filas del bloque por cabeza: 8 warps se reparten las celdas y cada hilo lleva 4 de las 128 dimensiones
-extern "C" __global__ void flashAttend(const float* q, const float* ring, const int* where, const int* oldest, float* out, int heads, int groups, int span, int window) {
-    __shared__ float score[2][2176];
-    __shared__ float parts[2][8][128];
-    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, h = blockIdx.x;
-    int base = where[0], group = h / (heads / groups);
-    int last[2] = {base + (int)blockIdx.y * 2, base + (int)blockIdx.y * 2 + 1};
-    int first = max(oldest[0], last[0] + 1 - window);
-    float ask[2][4], acc[2][4] = {};
-    #pragma unroll
-    for(int r = 0; r < 2; r++){
-        #pragma unroll
-        for(int j = 0; j < 4; j++) ask[r][j] = q[((u64)(blockIdx.y * 2 + r) * heads + h) * 128 + lane * 4 + j];
+// las 8 cabezas que comparten claves y las 8 filas del bloque son 64 consultas: cada bloque lee una vez 64 celdas del anillo
+// y saca su parte con los tensor cores; flashGather junta las partes con el maximo de todas
+extern "C" __global__ void __launch_bounds__(256) flashAttend(const float* q, const u32* ring, const int* where, const int* oldest, float* parts, int heads, int groups, int rows, int span, int window) {
+    __shared__ u32 ask[64][64];
+    __shared__ float score[64][64];
+    __shared__ float peaks[64], mass[64];
+    int t = threadIdx.x, warp = t >> 5, lane = t & 31, gid = lane >> 2, tig = lane & 3;
+    int group = blockIdx.y, each = heads / groups;
+    int first = max(oldest[0], where[0] + rows - window) + (int)blockIdx.x * 64, end = where[0] + rows;
+    float* mine = parts + ((u64)group * gridDim.x + blockIdx.x) * 64 * 130;
+    if(first >= end){
+        for(int i = t; i < 64; i += 256){ mine[i * 130 + 128] = -1.e30f; mine[i * 130 + 129] = 0.0f; }
+        return;
     }
-    float peak[2] = {-1.e30f, -1.e30f};
-    for(int i = first + warp; i <= last[1]; i += 8){
-        float4 k = __ldg((const float4*)(ring + ((u64)(i % span) * groups + group) * 256) + lane);
+    for(int i = t; i < 64 * 64; i += 256){
+        int line = i >> 6, at = i & 63;
+        const float2 v = __ldg((const float2*)(q + ((u64)(line / each) * heads + group * each + line % each) * 128) + at);
+        ask[line][at] = clampPair(v.x, v.y);
+    }
+    __syncthreads();
+    // cada warp: 8 celdas contra las 64 consultas
+    int cell = first + warp * 8 + gid;
+    const uint2* key = (const uint2*)(ring + ((u64)(cell % span) * groups + group) * 128);
+    float dots[4][4] = {};
+    #pragma unroll
+    for(int k = 0; k < 8; k++){
+        uint2 b = {0, 0};
+        if(cell < end) b = __ldg(key + 4 * k + tig);
         #pragma unroll
-        for(int r = 0; r < 2; r++){
-            float dot = laneSum(ask[r][0] * k.x + ask[r][1] * k.y + ask[r][2] * k.z + ask[r][3] * k.w) * 0.0883883476f;
-            if(i > last[r]) dot = -1.e30f;
-            peak[r] = fmaxf(peak[r], dot);
-            if(lane == 0) score[r][i - first] = dot;
+        for(int m = 0; m < 4; m++){
+            const u32* one = ask[m * 16 + gid] + 8 * k + 2 * tig;
+            const u32* two = ask[m * 16 + 8 + gid] + 8 * k + 2 * tig;
+            halfMma(dots[m], one[0], two[0], one[1], two[1], b.x, b.y);
         }
     }
     #pragma unroll
-    for(int r = 0; r < 2; r++) if(lane == 0) parts[r][warp][0] = peak[r];
-    __syncthreads();
-    #pragma unroll
-    for(int r = 0; r < 2; r++) for(int w = 0; w < 8; w++) peak[r] = fmaxf(peak[r], parts[r][w][0]);
-    __syncthreads();
-    float mass[2] = {0.0f, 0.0f};
-    for(int i = first + warp; i <= last[1]; i += 8){
-        float4 v = __ldg((const float4*)(ring + ((u64)(i % span) * groups + group) * 256 + 128) + lane);
+    for(int m = 0; m < 4; m++){
         #pragma unroll
-        for(int r = 0; r < 2; r++){
-            float weight = expf(score[r][i - first] - peak[r]);
-            mass[r] += weight;
-            acc[r][0] += weight * v.x; acc[r][1] += weight * v.y; acc[r][2] += weight * v.z; acc[r][3] += weight * v.w;
+        for(int e = 0; e < 4; e++){
+            int line = m * 16 + gid + 8 * (e >> 1), at = warp * 8 + 2 * tig + (e & 1);
+            score[line][at] = first + at <= where[0] + line / each ? dots[m][e] * 0.0883883476f : -1.e30f;
         }
     }
     __syncthreads();
-    #pragma unroll
-    for(int r = 0; r < 2; r++){
+    // cada warp lleva 8 consultas: su maximo y los pesos, que quedan en f16 en el mismo lugar
+    for(int line = warp; line < 64; line += 8){
+        float x = score[line][2 * lane], y = score[line][2 * lane + 1], peak = fmaxf(x, y);
         #pragma unroll
-        for(int j = 0; j < 4; j++) parts[r][warp][lane * 4 + j] = acc[r][j];
-        if(lane == 0) score[r][warp] = mass[r];
+        for(int step = 16; step > 0; step >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, step));
+        x = expf(x - peak); y = expf(y - peak);
+        float sum = laneSum(x + y);
+        ((u32*)score[line])[lane] = h2(x, y);
+        if(lane == 0){ peaks[line] = peak; mass[line] = sum; }
     }
     __syncthreads();
-    int d = threadIdx.x;
-    if(d >= 256) return;
-    int r = d >> 7;
-    float sum = 0.0f, total = 0.0f;
-    for(int w = 0; w < 8; w++){ sum += parts[r][w][d & 127]; total += score[r][w]; }
-    out[((u64)(blockIdx.y * 2 + r) * heads + h) * 128 + (d & 127)] = sum / total;
+    // valores: cada warp saca 16 de las 128 dimensiones para las 64 consultas
+    #pragma unroll 1
+    for(int part = 0; part < 2; part++){
+        int dim = (warp * 2 + part) * 8 + gid;
+        float acc[4][4] = {};
+        #pragma unroll
+        for(int k = 0; k < 4; k++){
+            u32 b[2] = {0, 0};
+            #pragma unroll
+            for(int i = 0; i < 4; i++){
+                int c = first + 16 * k + 4 * tig + i;
+                if(c < end) b[i >> 1] |= (u32)__ldg((const u16*)(ring + ((u64)(c % span) * groups + group) * 128 + 64) + dim) << (16 * (i & 1));
+            }
+            #pragma unroll
+            for(int m = 0; m < 4; m++){
+                const u32* one = (const u32*)score[m * 16 + gid] + 8 * k + 2 * tig;
+                const u32* two = (const u32*)score[m * 16 + 8 + gid] + 8 * k + 2 * tig;
+                halfMma(acc[m], one[0], two[0], one[1], two[1], b[0], b[1]);
+            }
+        }
+        #pragma unroll
+        for(int m = 0; m < 4; m++){
+            #pragma unroll
+            for(int e = 0; e < 4; e++) mine[(m * 16 + gid + 8 * (e >> 1)) * 130 + (warp * 2 + part) * 8 + 2 * tig + (e & 1)] = acc[m][e];
+        }
+    }
+    if(t < 64){ mine[t * 130 + 128] = peaks[t]; mine[t * 130 + 129] = mass[t]; }
+}
+
+extern "C" __global__ void flashGather(const float* parts, float* out, int heads, int groups, int pieces) {
+    int d = threadIdx.x, h = blockIdx.x, each = heads / groups, line = blockIdx.y * each + h % each;
+    const float* mine = parts + ((u64)(h / each) * pieces * 64 + line) * 130;
+    float peak = -1.e30f, sum = 0.0f, total = 0.0f;
+    for(int p = 0; p < pieces; p++) peak = fmaxf(peak, mine[(u64)p * 64 * 130 + 128]);
+    for(int p = 0; p < pieces; p++){
+        const float* one = mine + (u64)p * 64 * 130;
+        if(one[129] == 0.0f) continue;
+        float weight = expf(one[128] - peak);
+        sum += weight * one[d];
+        total += weight * one[129];
+    }
+    out[((u64)blockIdx.y * heads + h) * 128 + d] = sum / total;
 }
 )"
     + R"(
@@ -221,7 +266,7 @@ inline bool GpuModel::loadFlash(const std::string& path) {
     const TensorInfo* gate = findTensor(shape, "blk.0.ffn_gate.weight");
     const TensorInfo* book = findTensor(shape, "selector_predecessor.weight");
     bool fits = shape.arch == "dflash" && shape.hidden == hidden && !f.taps.empty() && f.taps.back() < (int)layers.size() && f.block == 8 && f.window == 2048 &&
-                f.heads > 0 && f.groups > 0 && f.heads % f.groups == 0 && f.mask > 0 && f.mask < embed.rows && gate && whole("attention.key_length", 0) == 128 &&
+                f.heads == 8 * f.groups && f.mask > 0 && f.mask < embed.rows && gate && whole("attention.key_length", 0) == 128 &&
                 whole("selector_rank", 0) == 256 && whole("selector_top_k", 0) == 16 && whole("conv_group_size", 0) == 16 && whole("conv_kernel_size", 0) == 2 &&
                 whole("attention.causal", 0) == 1 && book && book->type == 8 && (int)book->dims[1] == head.rows && !remote && firstLayer == 0;
     if(!fits){
@@ -282,7 +327,7 @@ inline bool GpuModel::loadFlash(const std::string& path) {
         L.gate = load(p + "ffn_gate.weight", hidden, f.wide, 8);
         L.up = load(p + "ffn_up.weight", hidden, f.wide, 8);
         L.down = load(p + "ffn_down.weight", f.wide, hidden, 8);
-        L.ring = room((uint64_t)f.span * f.groups * 256 * 4);
+        L.ring = room((uint64_t)f.span * f.groups * 256 * 2);
         f.layers.push_back(L);
     }
     if(!problem.empty()) return false;
@@ -291,6 +336,8 @@ inline bool GpuModel::loadFlash(const std::string& path) {
     for(uint64_t& w : f.work) w = room(std::max<uint64_t>(most, (uint64_t)f.block * f.wide * 4));
     f.rows = room((uint64_t)f.block * hidden * 4);
     f.where = room(4096 * 4);
+    f.pieces = f.window / 64;
+    f.parts = room((uint64_t)f.pieces * f.groups * 64 * 130 * 4);
     f.scores = room(16 * f.block * 8);
     f.logits = room((uint64_t)f.block * head.rows * 4);
     void* host = nullptr;
@@ -425,7 +472,8 @@ inline std::vector<int> GpuModel::flashPropose(int token, int most) {
             flashProject(L.v, in, v, rows);
             go("flashQuery", (unsigned int)f.heads, (unsigned int)rows, 64, 1, q, L.qNorm, where, f.heads, f.theta, f.eps);
             go("flashKey", (unsigned int)f.groups, (unsigned int)rows, 64, 1, k, v, L.kNorm, L.ring, where, f.groups, f.span, f.theta, f.eps);
-            go("flashAttend", (unsigned int)f.heads, (unsigned int)(rows / 2), 256, 1, q, L.ring, where, where + 64, k, f.heads, f.groups, f.span, f.window);
+            go("flashAttend", (unsigned int)f.pieces, (unsigned int)f.groups, 256, 1, q, L.ring, where, where + 64, f.parts, f.heads, f.groups, rows, f.span, f.window);
+            go("flashGather", (unsigned int)f.heads, (unsigned int)rows, 128, 1, f.parts, k, f.heads, f.groups, f.pieces);
             flashProject(L.o, k, z, rows);
             go("flashFilter", spread, (unsigned int)rows, 256, 1, z, L.base[0], delta, f.rows, 1);
             enter(1);

@@ -59,6 +59,7 @@ struct GenerateHooks {
     // en modelos donde cada fila de mas cuesta caro solo se copian tramos que ya coinciden bastante
     int copyLeast = 0;
     int guessStart = 0;
+    bool steady = false;
     bool measureDraft = false;
     int contextLimit = 0;
     bool plainKeys = false;
@@ -1021,7 +1022,7 @@ inline GenerateResult runGenerate(SOCKET client, const GenerateRequest& req, Gen
                     : depth;
         }
         misses = kept == 0 ? misses + 1 : 0;
-        if(misses >= 3){
+        if(misses >= 3 && !hooks.steady){
             quiet = 16;
             misses = 0;
         }

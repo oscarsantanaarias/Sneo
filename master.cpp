@@ -739,7 +739,7 @@ void loadBrain(std::string path, uint64_t ticket) {
         brain.gpu->foresee = engine.foresee;
         brain.gpu->draftSure = (float)engine.draftSure;
         if(!brain.gpu->dense) std::cout << "routing: " << (!engine.fastRouting ? "exact" : brain.gpu->hy4 ? "fast, missed experts ranked 9 to 16 are skipped" : "fast, missed experts ranked 8 to 10 are skipped") << std::endl;
-        std::cout << "draft layer: " << (brain.gpu->museFlash ? "Muse DFlash 2" : brain.gpu->drafting ? (brain.gpu->tiedDraft ? "built into the model" : "loaded") : brain.gpu->draftProblem.empty() ? "not found" : brain.gpu->draftProblem) << std::endl;
+        std::cout << "draft layer: " << (brain.gpu->museFlash ? "Muse DFlash 2" : brain.gpu->flash.ready ? "block of 8" : brain.gpu->drafting ? (brain.gpu->tiedDraft ? "built into the model" : "loaded") : brain.gpu->draftProblem.empty() ? "not found" : brain.gpu->draftProblem) << std::endl;
         if(brain.gpu->legacy) std::cout << "gpu: no Ampere tensor cores, prompts run on the dp4a tile kernels" << std::endl;
     }
     if(brain.gpu && brain.gpu->dense) std::cout << (brain.gpu->denseHostBytes
@@ -2312,7 +2312,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     if(brain.gpu && !brain.gpu->nemo && engine.speculate && body["speculate"].truthy(brain.gpu->file.arch == "qwen4exp" || brain.gpu->drafting || brain.gpu->museFlash || brain.gpu->hy4)){
         hooks.guessStart = brain.gpu->tiedDraft || brain.gpu->hy4 ? 2 : 0;
         hooks.contextLimit = brain.gpu->contextLimit;
-        hooks.verifyLimit = brain.gpu->hy4 ? brain.gpu->hyBuffers.everyCap : brain.gpu->drafting ? brain.gpu->relayLimit : brain.gpu->verifyLimit;
+        hooks.verifyLimit = brain.gpu->hy4 ? brain.gpu->hyBuffers.everyCap : brain.gpu->drafting || brain.gpu->flash.ready ? brain.gpu->relayLimit : brain.gpu->verifyLimit;
         if(brain.gpu->remote && frontLink.relayLimit > 1) hooks.verifyLimit = std::min(hooks.verifyLimit, frontLink.relayLimit);
         // el gemma 4 acierta mas con borrador corto: medido 3 en el 26b y 4 en el 31b contra 16
         int gemmaDraft = brain.gpu->gemmaShape.experts > 0 ? 3 : 4;
@@ -2329,7 +2329,9 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
             proposeMs+=(nowMicros()-asked)/1000.0;
             return ids;
         };
-        if(brain.gpu->drafting) hooks.propose = [&](int token, int most){
+        hooks.steady = brain.gpu->flash.ready;
+        if(brain.gpu->flash.ready) hooks.draftLimit = brain.gpu->flash.block - 1;
+        if(brain.gpu->drafting || brain.gpu->flash.ready) hooks.propose = [&](int token, int most){
             uint64_t asked = nowMicros();
             std::vector<int> drafts = brain.gpu->draftPropose(token, std::min(most, brain.gpu->relayLimit - 1));
             proposeMs += (nowMicros() - asked) / 1000.0;

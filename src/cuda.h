@@ -2,6 +2,7 @@
 #include "hardware.h"
 #include <map>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <filesystem>
 
@@ -538,6 +539,7 @@ inline const char* cardPrelude = R"(
 #define __shfl_xor_sync(mask, value, step) __shfl_xor(value, step, 32)
 #define __shfl_down_sync(mask, value, step) __shfl_down(value, step, 32)
 #define __shfl_up_sync(mask, value, step) __shfl_up(value, step, 32)
+#define __shfl_sync(mask, value, from) __shfl(value, from, 32)
 #define __ballot_sync(mask, wanted) cardBallot(wanted)
 #define __syncwarp(...) cardWarpSync()
 #define __ldg(at) (*(at))
@@ -573,22 +575,47 @@ __device__ __forceinline__ unsigned int cardSub4(unsigned int a, unsigned int b)
 }
 )";
 
+// hiprtc busca a amd_comgr por su nombre exacto (amd_comgr0702.dll o amd_comgr_3.dll) y si falta o es de otra version se cae:
+// primero va la carpeta del sdk entera, despues runtime, y amd_comgr se carga antes desde la misma carpeta
 inline HMODULE cardCompiler(std::string& log) {
-    std::vector<std::filesystem::path> places = {runtimeFolder()};
+    std::vector<std::filesystem::path> places;
     char hip[MAX_PATH] = {};
     if(GetEnvironmentVariableA("HIP_PATH", hip, MAX_PATH) > 0) places.push_back(std::filesystem::path(hip) / "bin");
+    places.push_back(runtimeFolder());
     for(const auto& place : places){
         std::error_code code;
+        std::vector<std::string> helpers, compilers;
         for(const auto& entry : std::filesystem::directory_iterator(place, code)){
             std::string name = entry.path().filename().string();
-            if(name.rfind("hiprtc", 0) != 0 || entry.path().extension() != ".dll" || name.find("builtins") != std::string::npos) continue;
-            SetDllDirectoryA(place.string().c_str());
-            HMODULE lib = LoadLibraryA(entry.path().string().c_str());
-            if(lib) return lib;
+            if(entry.path().extension() != ".dll" || name.find("builtins") != std::string::npos) continue;
+            if(name.rfind("amd_comgr", 0) == 0) helpers.push_back(entry.path().string());
+            if(name.rfind("hiprtc", 0) == 0) compilers.push_back(entry.path().string());
+        }
+        if(compilers.empty()) continue;
+        SetDllDirectoryA(place.string().c_str());
+        for(const std::string& path : helpers) LoadLibraryA(path.c_str());
+        for(const std::string& path : compilers){
+            HMODULE lib = LoadLibraryA(path.c_str());
+            if(!lib) continue;
+            std::cout << "AMD kernel compiler: " << path << ", " << helpers.size() << " amd_comgr files beside it" << std::endl;
+            return lib;
         }
     }
-    log = "the AMD kernel compiler (hiprtc) is not in " + places[0].string() + ", install the AMD HIP SDK or copy its hiprtc and amd_comgr files there";
+    log = "the AMD kernel compiler (hiprtc) is not in " + places.back().string() + ", install the AMD HIP SDK or copy its hiprtc and amd_comgr files there with their own names";
     return nullptr;
+}
+
+// una caida dentro del compilador de amd vuelve como error y no cierra el motor
+inline int cardBuild(NvrtcCreate create, NvrtcCompile compile, void** program, const char* source, int count, const char** options) {
+#ifdef _MSC_VER
+    __try {
+#endif
+        return create(program, source, "sneo.hip", 0, nullptr, nullptr) != 0 ? -1 : compile(*program, count, options);
+#ifdef _MSC_VER
+    } __except(1) {
+        return -2;
+    }
+#endif
 }
 
 inline std::string compileCard(const std::string& source, std::string& log) {
@@ -617,13 +644,15 @@ inline std::string compileCard(const std::string& source, std::string& log) {
         return "";
     }
     void* program = nullptr;
-    if(create(&program, full.c_str(), "sneo.hip", 0, nullptr, nullptr) != 0){
-        log = "hiprtc could not create the program";
-        return "";
-    }
     std::vector<const char*> options = {"-O3", "-ffast-math", "-std=c++17"};
     if(!wanted.empty()) options.push_back(wanted.c_str());
-    int status = compile(program, (int)options.size(), options.data());
+    int status = cardBuild(create, compile, &program, full.c_str(), (int)options.size(), options.data());
+    if(status < 0){
+        log = status == -1
+            ? "hiprtc could not create the program"
+            : "the AMD kernel compiler crashed, its amd_comgr file is missing or from another version: install the AMD HIP SDK or copy its hiprtc and amd_comgr files to runtime with their own names";
+        return "";
+    }
     size_t size = 0;
     if(logSize && logText && logSize(program, &size) == 0 && size > 1){
         log.resize(size);

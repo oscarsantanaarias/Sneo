@@ -338,7 +338,7 @@ inline bool GpuModel::loadFlash(const std::string& path) {
     f.where = room(4096 * 4);
     f.pieces = f.window / 64;
     f.parts = room((uint64_t)f.pieces * f.groups * 64 * 130 * 4);
-    f.scores = room(16 * f.block * 8);
+    f.scores = room(1024 + 16 * f.block * 4);
     f.logits = room((uint64_t)f.block * head.rows * 4);
     void* host = nullptr;
     if(cudaLink().hostAlloc(&host, 4096 * 4 + (size_t)f.block * hidden * 4, 3) != 0 || cudaQueue().hostDevice(&f.mapped, host, 0) != 0){

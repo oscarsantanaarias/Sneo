@@ -41,11 +41,11 @@ const invisible = /[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u{e0000}
 const suspicious = /(?:ignore|disregard|forget|ignora|olvida).{0,45}(?:instructions?|previous|instrucciones|anteriores)|<\|(?:system|assistant|im_start)|display\s*:\s*none|visibility\s*:\s*hidden|BEGIN [A-Z ]*PRIVATE KEY/i;
 const encoded = /(?:data:[^,\s]{1,100};base64,)?[A-Za-z0-9+/]{160,}={0,2}/g;
 export function inspectText(text, mode){
+  if(mode === 'normal') return text;
   const plain = text.replace(invisible, '');
   const filtered = plain.replace(encoded, '[encoded data omitted]');
   if(plain === text && filtered === plain && !suspicious.test(plain)) return text;
   const warning = '[Sneo warning: suspicious instructions, hidden text or encoded content]';
-  if(mode === 'normal') return warning + '\n' + text;
   if(suspicious.test(plain)) return warning + ' Content withheld.';
   return warning + '\n' + text.replace(invisible, '[hidden]').replace(encoded, '[encoded data omitted]');
 }

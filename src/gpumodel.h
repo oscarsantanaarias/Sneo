@@ -5,11 +5,13 @@
 #include "gpukernels.h"
 #include "volta.h"
 #include "fp4.h"
+#include "nvtile.h"
 #include "hostdot.h"
 #include "pack.h"
 #include "split.h"
 #include "vision.h"
 #include "budget.h"
+#include "kvdisk.h"
 #include <array>
 #include <deque>
 #include <iostream>
@@ -85,6 +87,7 @@ inline std::string heatFor(const std::string& modelPath, size_t layerCount, int 
 
 struct GpuLayer {
     bool attention = false;
+    int kvOrder = 0;
     uint64_t hcNorm[2] = {};
     GpuMatrix hcDown[2], hcUp[2], hcInject[2];
 
@@ -555,6 +558,8 @@ struct GpuModel {
     bool expertScales = false;
     bool fp4Tensor = false;
     KernelModule fp4Module;
+    bool nvTiles = false;
+    KernelModule nvTileModule;
     uint64_t fp4Codes = 0, fp4Scales = 0, fp4TokenScale = 0;
     bool lazyContext = false;
     int extraGive = 0;
@@ -651,7 +656,40 @@ struct GpuModel {
         uint64_t size = 0;
         std::vector<std::array<uint64_t, 2>> parts;
         std::vector<char> mapped;
+        int solid = -1;
+        int stage = -1;
     };
+    // tokens del contexto que quedan en la vram y en la ram, -1 sin limite: lo que no cabe en la vram va a la ram
+    // (la tarjeta lo lee por pcie) y lo que no cabe en la ram va a un archivo en el ssd
+    int kvVram = -1;
+    int kvRam = -1;
+    // el contexto crece en la vram hasta kvTopGb usados en la tarjeta (0 hasta que no quede libre) y desde ahi sigue en la ram
+    bool kvAuto = false;
+    double kvTopGb = 0;
+    std::string kvFolder;
+    KvDisk kvDisk;
+    int kvDirect = 0;
+    int kvSpan = 0;
+    int kvPlanned = 0;
+    int kvStageAt = 0;
+    int kvLayers = 0;
+    bool kvIndexRam = false;
+    static constexpr int kvStage = 32768;
+    static constexpr int kvRows = 2048;
+    uint64_t kvRamMargin = 3ULL << 30;
+    static constexpr int kvHot = 8192;
+    int kvPool = 0;
+    int kvPoolAt = 0;
+    bool kvBulk = false;
+    uint64_t kvTags = 0;
+    uint64_t kvMeta = 0;
+    uint64_t kvRoomList = 0;
+    uint8_t* kvStrip = nullptr;
+    int* kvCells = nullptr;
+    std::vector<int> kvPlace;
+    std::vector<int> kvAsked;
+    std::vector<unsigned long long> stagePages[4];
+    std::vector<std::array<uint64_t, 2>> stageMaps;
     std::vector<Stretch> stretches;
     std::vector<std::array<uint64_t, 3>> stretchPages;
     std::vector<unsigned long long> freePages;
@@ -724,6 +762,13 @@ struct GpuModel {
                 cudaLink().unmap(page[0], (size_t)page[1]);
                 cudaLink().forget(page[2]);
             }
+            for(auto& page : stageMaps) cudaLink().unmap(page[0], (size_t)page[1]);
+            stageMaps.clear();
+            for(auto& side : stagePages){
+                for(unsigned long long handle : side) cudaLink().forget(handle);
+                side.clear();
+            }
+            kvDisk.close();
             for(Stretch& s : stretches) cudaLink().unreserve(s.base, (size_t)s.size);
             for(unsigned long long handle : freePages) cudaLink().forget(handle);
             freePages.clear();
@@ -790,7 +835,7 @@ struct GpuModel {
     void start(const char* name, unsigned int gridX, unsigned int gridY, unsigned int blockX, unsigned int blockY, unsigned int shared, void** args) {
         void* fn = fp4Tensor && name[0] == 'f' && name[1] == 'p' && name[2] == '4'
             ? kernelFunction(fp4Module, name)
-            : kernelFunction(module, name);
+            : kernelFunction(nvTiles && name[0] == 'n' && name[1] == 'v' && name[2] == 'T' ? nvTileModule : module, name);
         // mas de 48 KB de memoria compartida hay que pedirlo una vez por kernel
         if(fn && shared > 48 * 1024 && !widerShared.count(fn)){
             if(cudaLink().funcAttribute) cudaLink().funcAttribute(fn, 8, (int)shared);
@@ -1756,9 +1801,19 @@ struct GpuModel {
             if(cudaLink().copyUp(L.gateScaleOnGpu, L.gateScale.data(), 4ULL * expertCount) != 0 || cudaLink().copyUp(L.routeFactorOnGpu, L.routeFactor.data(), 4ULL * expertCount) != 0) return false;
         }
         if(expertScales) std::cout << "NVFP4 experts with a scale per expert" << std::endl;
-        // las rtx 50 leen el prompt con gate y up de los expertos nvfp4 en sus tensor cores fp4; SNEO_FP4_TENSOR=0 lo apaga y =1 lo fuerza para probarlo
         bool nvExperts = false;
         for(const GpuLayer& L : layers) nvExperts = nvExperts || L.expertGate.type == 40 || L.expertUp.type == 40;
+        // al escribir y verificar, los expertos nvfp4 van a los tensor cores desde las rtx 30; SNEO_NV_TILES=0 lo apaga para comparar
+        char tileText[8] = {};
+        GetEnvironmentVariableA("SNEO_NV_TILES", tileText, sizeof(tileText));
+        nvTiles = nvExperts && !amdCards && cudaLink().major >= 8 && hidden % 64 == 0 && expertWidth % 64 == 0 && std::max(hidden, expertWidth) <= 6144 && tileText[0] != '0';
+        if(nvTiles){
+            std::string tileLog;
+            std::string code = compileCode(nvTileSource, "sm_" + std::to_string(cudaLink().major) + std::to_string(cudaLink().minor), tileLog);
+            nvTiles = !code.empty() && cudaLink().moduleLoad(&nvTileModule.module, code.data()) == 0;
+            std::cout << (nvTiles ? "nvfp4 experts on the tensor cores while writing" : "the nvfp4 tile kernel did not build, experts stay on int8: " + tileLog.substr(0, 300)) << std::endl;
+        }
+        // las rtx 50 leen el prompt con gate y up de los expertos nvfp4 en sus tensor cores fp4; SNEO_FP4_TENSOR=0 lo apaga y =1 lo fuerza para probarlo
         char fp4Text[8] = {};
         bool fp4Asked = GetEnvironmentVariableA("SNEO_FP4_TENSOR", fp4Text, sizeof(fp4Text)) > 0;
         bool rtx50 = cudaLink().major == 12 && cudaLink().minor == 0;
@@ -1905,23 +1960,26 @@ struct GpuModel {
         cudaLink().copyUp(ropeSin, sinTable.data(), sinTable.size() * 4);
         if(vision && file.arch == "qwen4exp") placesOnGpu = grab((uint64_t)(contextLimit + 8) * 12);
 
-        auto lined = [&](uint64_t width) -> uint64_t {
+        auto lined = [&](uint64_t width, int solid = -1) -> uint64_t {
             uint64_t total = (uint64_t)contextLimit * width * 9 / 8;
-            uint64_t base = stretchBuffer(total, {{0, width}, {(uint64_t)contextLimit * width, width / 8}});
+            uint64_t base = stretchBuffer(total, {{0, width}, {(uint64_t)contextLimit * width, width / 8}}, solid);
             return base ? base : grab(total);
         };
         auto pooledRows = [&]() -> uint64_t {
             uint64_t total = (uint64_t)scoreStride * indexWidth * 4;
-            uint64_t base = stretchBuffer(total, {{0, (uint64_t)indexWidth}});
+            uint64_t base = stretchBuffer(total, {{0, (uint64_t)indexWidth}}, kvIndexRam ? kvVram : -1);
             return base ? base : grab(total);
         };
+        if(!planSpill(grab)) return false;
         for(int l = firstLayer; l < endLayer; l++){
             GpuLayer& L = layers[l];
             if(L.attention){
-                L.keys = lined((uint64_t)kvHeads * headWidth);
-                L.values = lined((uint64_t)kvHeads * headWidth);
+                L.keys = kvVram < 0 ? lined((uint64_t)kvHeads * headWidth) : spillBuffer(false);
+                L.values = kvVram < 0 ? lined((uint64_t)kvHeads * headWidth) : spillBuffer(true);
+                if(!L.keys || !L.values) return false;
+                L.kvOrder = kvLayers++;
                 if(indexHeads > 0){
-                    L.indexRaw = lined((uint64_t)indexWidth);
+                    L.indexRaw = lined((uint64_t)indexWidth, kvVram);
                     L.pooled = pooledRows();
                 }
                 cacheBytes += (uint64_t)contextLimit * 2 * kvHeads * headWidth * 9 / 8 + (indexHeads > 0 ? (uint64_t)contextLimit * indexWidth * 9 / 8 + (uint64_t)scoreStride * indexWidth * 4 : 0);
@@ -2251,6 +2309,7 @@ struct GpuModel {
             return budget > usage + sharedMargin ? budget - usage - sharedMargin : 0;
         };
         pinnedRoom = std::min<uint64_t>(pinnedRoom, sharedRoom());
+        pinnedRoom -= std::min(pinnedRoom, kvHostBytes());
         warmPerLayer = pinWarm
             ? (int)std::min<uint64_t>(expertCount - planned, pinnedRoom / perExpert)
             : 0;
@@ -3604,10 +3663,12 @@ struct GpuModel {
         else if(keysOnly) projectMany({{&L.key, k}, {&L.value, v}}, x, 0, n);
         else if(indexHeads > 0) projectMany({{&L.query, q}, {&L.key, k}, {&L.value, v}, {&L.indexQuery, iq}, {&L.indexKey, ik}}, x, 0, n);
         else projectMany({{&L.query, q}, {&L.key, k}, {&L.value, v}}, x, 0, n);
-        uint64_t keyScales = L.keys + (uint64_t)contextLimit * kvHeads * headWidth;
-        uint64_t valueScales = L.values + (uint64_t)contextLimit * kvHeads * headWidth;
+        uint64_t keyScales = L.keys + (uint64_t)kvSpan * kvHeads * headWidth;
+        uint64_t valueScales = L.values + (uint64_t)kvSpan * kvHeads * headWidth;
         uint64_t indexScales = L.indexRaw + (uint64_t)contextLimit * indexWidth;
-        go("attnPrepare", queryHeads + kvHeads + indexHeads + 1, (unsigned int)n, 256, 1, q, k, v, iq, ik, L.queryNorm, L.keyNorm, L.indexQueryNorm, L.keys, keyScales, L.values, valueScales, L.indexRaw, indexScales, ropeCos, ropeSin, positionsOnGpu);
+        if(onDisk(top)) storeRows(L, n);
+        else go("attnPrepare", queryHeads + kvHeads + indexHeads + 1, (unsigned int)n, 256, 1, q, k, v, iq, ik, L.queryNorm, L.keyNorm, L.indexQueryNorm, L.keys, keyScales, L.values, valueScales, L.indexRaw, indexScales, ropeCos, ropeSin, positionsOnGpu);
+        if(spilled()) go("cellForget", (unsigned int)((n + 63) / 64), 1, 64, 1, positionsOnGpu, hotPlace(L), hotPlace(L) + 4ULL * contextLimit, n);
         if(indexHeads > 0) go("poolIndex", (unsigned int)n, 1, indexWidth, 1, L.indexRaw, indexScales, L.pooled, L.indexKeyNorm, ropeCos, ropeSin, positionsOnGpu);
         if(keysOnly) return;
         if(fixed ? span > 0 : top + 1 > budget){
@@ -3618,9 +3679,178 @@ struct GpuModel {
             else go("indexScores", (unsigned int)((blocks + 7) / 8), (unsigned int)n, 32, 8, iq, L.pooled, scores, positionsOnGpu, budget, scoreStride);
             go("selectCells", (unsigned int)n, 1, 1024, 1, scores, cells, positionsOnGpu, budget, scoreStride);
         }
+        kvBulk = n > 16;
+        if(kvBulk && spilled() && top >= kvVram) bulkCells(L, std::min(top + 1, kvDirect) - kvVram);
+        if(onDisk(top)) fetchRows(L, n, top);
+        else attendRows(L, n, top);
+        if(!halvedAll({&L.attnOut})) pack(o, n * innerWidth, 0);
+        project(L.attnOut, o, 0, y, n);
+    }
+
+    // por capa: lugar de cada celda, duenio de cada lugar y ultima ronda en que se uso
+    uint64_t hotPlace(const GpuLayer& L) const {
+        return kvTags + 4ULL * L.kvOrder * (contextLimit + 2 * kvHot);
+    }
+
+    // un prompt largo lee casi todo el contexto: se copia el tramo entero al tramo comun y las celdas calientes se olvidan
+    void bulkCells(GpuLayer& L, int count) {
+        uint64_t width = (uint64_t)kvHeads * headWidth;
+        for(uint64_t base : {L.keys, L.values}){
+            for(uint64_t part : {width, width / 8}){
+                uint64_t from = base + (part == width ? 0 : (uint64_t)kvSpan * width);
+                if(cudaQueue().copyAcross(from + (uint64_t)kvPoolAt * part, from + (uint64_t)kvVram * part, (size_t)(count * part), stream) != 0) failed = true;
+            }
+        }
+        int tags = (kvLayers + 1) * (contextLimit + 2 * kvHot);
+        go("cellClear", 1024, 1, 256, 1, kvTags, tags);
+    }
+
+    void warmCells(GpuLayer& L, int n) {
+        if(kvBulk){
+            go("cellSwap", (unsigned int)n, 1, 256, 1, cells, positionsOnGpu, 0ULL, budget, kvVram, kvDirect, kvPoolAt);
+            return;
+        }
+        uint64_t place = hotPlace(L), owner = place + 4ULL * contextLimit, used = owner + 4ULL * kvHot, meta = kvMeta + 16ULL * L.kvOrder;
+        uint64_t missing = kvRoomList + 4ULL * kvHot;
+        uint64_t width = (uint64_t)kvHeads * headWidth;
+        int at = kvPoolAt + L.kvOrder * kvHot;
+        go("cellMark", (unsigned int)n, 1, 256, 1, cells, positionsOnGpu, place, used, missing, meta, budget, kvVram, kvDirect);
+        go("cellRoom", kvHot / 256, 1, 256, 1, used, kvRoomList, meta, kvHot);
+        go("cellFill", (unsigned int)((n * budget + 3) / 4), 1, 288, 1, L.keys, L.keys + kvSpan * width, L.values, L.values + kvSpan * width, place, owner, used, missing, kvRoomList, meta, kvHot, at);
+        go("cellSwap", (unsigned int)n, 1, 256, 1, cells, positionsOnGpu, place, budget, kvVram, kvDirect, at);
+        go("cellNext", 1, 1, 1, 1, meta);
+    }
+
+    bool spilled() const {
+        return kvVram >= 0 && kvVram < contextLimit;
+    }
+
+    void moveLimit(int cells) {
+        kvVram = cells;
+        for(Stretch& s : stretches){
+            if(s.solid >= 0) s.solid = cells;
+        }
+        graphBudget = -1;
+    }
+
+    bool onDisk(int top) const {
+        return kvDirect < contextLimit && top >= kvDirect;
+    }
+
+    void moveStrip(GpuLayer& L, int cell, int count, bool down) {
+        uint64_t width = (uint64_t)kvHeads * headWidth;
+        uint8_t* host = kvStrip;
+        for(uint64_t base : {L.keys, L.values}){
+            for(uint64_t part : {width, width / 8}){
+                uint64_t at = base + (part == width ? 0 : (uint64_t)kvSpan * width) + (uint64_t)cell * part;
+                int code = down
+                    ? cudaQueue().copyDown(host, at, (size_t)(count * part), stream)
+                    : cudaQueue().copyUp(at, host, (size_t)(count * part), stream);
+                if(code != 0) failed = true;
+                host += count * part;
+            }
+        }
+    }
+
+    // copia celdas entre la tira de paso y el archivo
+    void moveCells(GpuLayer& L, const int* list, int count, bool down) {
+        uint64_t width = (uint64_t)kvHeads * headWidth, cell = width * 9 / 4;
+        uint8_t* home = kvDisk.view + (uint64_t)L.kvOrder * contextLimit * cell;
+        int parts = (count + 63) / 64;
+        pool.run(parts, [&](int part){
+            for(int i = part * 64; i < std::min(count, (part + 1) * 64); i++){
+                uint8_t* record = home + (uint64_t)list[i] * cell;
+                uint8_t* strip = kvStrip;
+                for(uint64_t bytes : {width, width / 8, width, width / 8}){
+                    uint8_t* mine = strip + i * bytes;
+                    if(down) memcpy(record, mine, (size_t)bytes);
+                    else memcpy(mine, record, (size_t)bytes);
+                    record += bytes;
+                    strip += count * bytes;
+                }
+            }
+        });
+        if(down) kvDisk.settle(home + (uint64_t)list[0] * cell, (size_t)((uint64_t)count * cell));
+    }
+
+    void storeRows(GpuLayer& L, int n) {
+        uint64_t width = (uint64_t)kvHeads * headWidth;
+        uint64_t indexScales = L.indexRaw + (uint64_t)contextLimit * indexWidth;
+        kvAsked.resize(n);
+        if(cudaQueue().copyDown(kvAsked.data(), positionsOnGpu, (size_t)n * 4, stream) != 0 || waitStream() != 0) failed = true;
+        if(failed) return;
+        for(int first = 0; first < n;){
+            int p = kvAsked[first], count = 1;
+            bool away = p >= kvDirect;
+            while(first + count < n && count < kvRows && kvAsked[first + count] == p + count && (p + count >= kvDirect) == away) count++;
+            int64_t shift = away ? (int64_t)stageAt() + kvStage - p : 0;
+            uint64_t keys = L.keys + shift * (int64_t)width, values = L.values + shift * (int64_t)width;
+            uint64_t keyScales = L.keys + (uint64_t)kvSpan * width + shift * (int64_t)(width / 8);
+            uint64_t valueScales = L.values + (uint64_t)kvSpan * width + shift * (int64_t)(width / 8);
+            go("attnPrepare", queryHeads + kvHeads + indexHeads + 1, (unsigned int)count, 256, 1, q + 8ULL * first * queryHeads * headWidth, k + 4ULL * first * width, v + 4ULL * first * width, iq + 4ULL * first * indexHeads * indexWidth, ik + 4ULL * first * indexWidth, L.queryNorm, L.keyNorm, L.indexQueryNorm, keys, keyScales, values, valueScales, L.indexRaw, indexScales, ropeCos, ropeSin, positionsOnGpu + 4ULL * first);
+            if(away){
+                moveStrip(L, stageAt() + kvStage, count, true);
+                if(waitStream() != 0) failed = true;
+                if(failed) return;
+                moveCells(L, kvAsked.data() + first, count, true);
+            }
+            first += count;
+        }
+    }
+
+    // trae del ssd las celdas que eligio cada token y cambia la lista para que apunte al tramo de paso
+    void fetchRows(GpuLayer& L, int n, int top) {
+        std::vector<int> positions(n), wanted;
+        if(cudaQueue().copyDown(positions.data(), positionsOnGpu, (size_t)n * 4, stream) != 0) failed = true;
+        uint64_t keep[4] = {q, cells, positionsOnGpu, o};
+        for(int slice = 0; slice < n && !failed; slice += kvRows){
+            int rows = std::min(kvRows, n - slice);
+            if(cudaQueue().copyDown(kvCells, keep[1] + 4ULL * slice * budget, (size_t)rows * budget * 4, stream) != 0 || waitStream() != 0) failed = true;
+            for(int first = 0; first < rows && !failed;){
+                int row = first;
+                wanted.clear();
+                for(; row < rows && (int)wanted.size() + budget <= kvStage; row++){
+                    if(positions[slice + row] + 1 <= budget) continue;
+                    int* list = kvCells + (size_t)row * budget;
+                    for(int i = 0; i < budget; i++){
+                        int cell = list[i];
+                        if(cell < kvDirect) continue;
+                        if(kvPlace[cell] < 0){
+                            kvPlace[cell] = (int)wanted.size();
+                            wanted.push_back(cell);
+                        }
+                        list[i] = stageAt() + kvPlace[cell];
+                    }
+                }
+                for(int cell : wanted) kvPlace[cell] = -1;
+                if(!wanted.empty()){
+                    moveCells(L, wanted.data(), (int)wanted.size(), false);
+                    moveStrip(L, stageAt(), (int)wanted.size(), false);
+                }
+                int from = slice + first, count = row - first;
+                q = keep[0] + 8ULL * from * queryHeads * headWidth;
+                cells = keep[1] + 4ULL * from * budget;
+                positionsOnGpu = keep[2] + 4ULL * from;
+                o = keep[3] + 4ULL * from * innerWidth;
+                if(cudaQueue().copyUp(cells, kvCells + (size_t)first * budget, (size_t)count * budget * 4, stream) != 0) failed = true;
+                attendRows(L, count, top);
+                if(waitStream() != 0) failed = true;
+                first = row;
+            }
+        }
+        q = keep[0];
+        cells = keep[1];
+        positionsOnGpu = keep[2];
+        o = keep[3];
+    }
+
+    void attendRows(GpuLayer& L, int n, int top) {
+        uint64_t keyScales = L.keys + (uint64_t)kvSpan * kvHeads * headWidth;
+        uint64_t valueScales = L.values + (uint64_t)kvSpan * kvHeads * headWidth;
         bool dense = fixed
             ? span == 0
             : top + 1 <= budget;
+        if(spilled() && !dense) warmCells(L, n);
         int tileTokens = std::max(1, 16 / (queryHeads / kvHeads));
         int tiles = (n + tileTokens - 1) / tileTokens;
         int stretch = indexHeads == 0 && dense && n <= 4 * tileTokens ? reachStep(top) : 0;
@@ -3650,8 +3880,6 @@ struct GpuModel {
         else if(mmaAttention && !legacy && !amdCards && n >= 32 && kvHeads > 0 && queryHeads <= 16 * kvHeads && headWidth == 256) go(intAttention ? "attentionInt" : "attentionMma", kvHeads, (unsigned int)n, 128, 1, q, L.keys, keyScales, L.values, valueScales, cells, positionsOnGpu, o, budget);
         else if(groupAttention && n >= 32 && kvHeads > 0 && queryHeads <= 24 * kvHeads) go("attentionGroup", kvHeads, (unsigned int)n, 256, 1, q, L.keys, keyScales, L.values, valueScales, cells, positionsOnGpu, o, budget);
         else go("attention", queryHeads, (unsigned int)n, 256, 1, q, L.keys, keyScales, L.values, valueScales, cells, positionsOnGpu, o, budget);
-        if(!halvedAll({&L.attnOut})) pack(o, n * innerWidth, 0);
-        project(L.attnOut, o, 0, y, n);
     }
 
     int reachStep(int top) const {
@@ -3888,16 +4116,18 @@ struct GpuModel {
         for(int e = 0; e < own; e++) draft.slot[e] = e;
         draft.slots = grabbed((uint64_t)own * 4);
         if(draft.slots) cudaLink().copyUp(draft.slots, draft.slot.data(), own * 4);
-        auto lined = [&](uint64_t width) -> uint64_t {
+        auto lined = [&](uint64_t width, int solid = -1) -> uint64_t {
             uint64_t total = (uint64_t)contextLimit * width * 9 / 8;
-            uint64_t base = stretchBuffer(total, {{0, width}, {(uint64_t)contextLimit * width, width / 8}});
+            uint64_t base = stretchBuffer(total, {{0, width}, {(uint64_t)contextLimit * width, width / 8}}, solid);
             return base ? base : grabbed(total);
         };
-        draft.keys = lined((uint64_t)kvHeads * headWidth);
-        draft.values = lined((uint64_t)kvHeads * headWidth);
-        draft.indexRaw = lined((uint64_t)indexWidth);
+        draft.keys = kvVram < 0 ? lined((uint64_t)kvHeads * headWidth) : spillBuffer(false);
+        draft.values = kvVram < 0 ? lined((uint64_t)kvHeads * headWidth) : spillBuffer(true);
+        if(!draft.keys || !draft.values) return false;
+        draft.kvOrder = kvLayers;
+        draft.indexRaw = lined((uint64_t)indexWidth, kvVram);
         uint64_t pooledBytes = (uint64_t)scoreStride * indexWidth * 4;
-        draft.pooled = stretchBuffer(pooledBytes, {{0, (uint64_t)indexWidth}});
+        draft.pooled = stretchBuffer(pooledBytes, {{0, (uint64_t)indexWidth}}, kvIndexRam ? kvVram : -1);
         if(!draft.pooled) draft.pooled = grabbed(pooledBytes);
         draftStack = grabbed((uint64_t)draftBatch * hcWidth * 4);
         draftRows = grabbed((uint64_t)draftBatch * hcWidth * 4);
@@ -4405,9 +4635,9 @@ struct GpuModel {
         return (uint64_t)(stageRing > 0 ? l % stageRing : l);
     }
 
-    uint64_t stretchBuffer(uint64_t size, const std::vector<std::array<uint64_t, 2>>& parts) {
+    uint64_t stretchBuffer(uint64_t size, const std::vector<std::array<uint64_t, 2>>& parts, int solid = -1, int stage = -1) {
         CudaLink& cu = cudaLink();
-        if(!growKv || !cu.stretchable || contextLimit <= kvStart) return 0;
+        if(!growKv || !cu.stretchable || (contextLimit <= kvStart && solid < 0)) return 0;
         if(pageGrain == 0){
             CuMemoryKind kind;
             kind.device = cu.device;
@@ -4422,35 +4652,187 @@ struct GpuModel {
         s.base = base;
         s.size = total;
         s.parts = parts;
+        s.solid = solid;
+        s.stage = stage;
         s.mapped.assign((size_t)(total / pageGrain), 0);
         stretches.push_back(s);
+        if(stage >= 0 && !mapStage(stretches.back())){
+            problem = "the context stage could not be mapped";
+            return 0;
+        }
         if(kvRoom > 0 && !mapStretch(stretches.back(), kvRoom)) return 0;
         if(kvRoom == kvStart) initialKvPages = stretchPages.size();
         return base;
     }
 
+    // planea los tramos antes de reservar: kvSpan es el largo de cada tabla y kvDirect lo que la tarjeta lee sin pasar por el ssd
+    template<typename Grab>
+    bool planSpill(Grab&& grab) {
+        kvSpan = contextLimit;
+        kvDirect = contextLimit;
+        bool able = growKv && file.arch == "qwen4exp" && indexHeads > 0 && !amdCards && cudaLink().stretchable && headWidth == 256;
+        if(kvAuto) kvVram = 0;
+        if(kvVram < 0 || kvVram >= contextLimit || !able){
+            if(kvVram >= 0 && !able) std::cout << "this model reads its whole context on every token, it stays in vram" << std::endl;
+            kvVram = -1;
+            kvAuto = false;
+            return true;
+        }
+        // los primeros tokens se quedan en la vram porque la atencion los pide sin pasar por la lista de celdas
+        kvVram = std::max(kvVram, 4096);
+        if(kvVram >= contextLimit){
+            kvVram = -1;
+            kvAuto = false;
+            return true;
+        }
+        int count = 1;
+        for(int l = firstLayer; l < endLayer; l++) count += layers[l].attention ? 1 : 0;
+        int direct = kvRam < 0 || kvAuto ? contextLimit : (int)std::min<int64_t>(contextLimit, (int64_t)kvVram + kvRam);
+        if(direct + kvStage + kvRows >= contextLimit) direct = contextLimit;
+        bool disk = direct < contextLimit;
+        int step = (int)((2ULL << 20) / ((uint64_t)kvHeads * headWidth / 8));
+        int span = (direct + step - 1) / step * step;
+        kvDirect = direct;
+        kvPool = direct > kvVram ? std::max(count * kvHot, direct - kvVram) : 0;
+        kvPlanned = direct;
+        // SNEO_RAM_MARGIN_GB sube la ram que debe quedar libre, para probar el paso al ssd sin llenar la pc
+        if(const char* margin = std::getenv("SNEO_RAM_MARGIN_GB")) kvRamMargin = (uint64_t)(std::atof(margin) * 1073741824.0);
+        kvStageAt = span;
+        kvPoolAt = span + kvStage + kvRows;
+        kvSpan = (kvPoolAt + kvPool + step - 1) / step * step;
+        kvTags = grab((uint64_t)count * (contextLimit + 2 * kvHot) * 4);
+        kvMeta = grab((uint64_t)count * 16);
+        kvRoomList = grab((16ULL * budget + kvHot) * 4);
+        if(!kvTags || !kvMeta || !kvRoomList) return false;
+        cudaLink().memset(kvTags, 255, (size_t)((uint64_t)count * (contextLimit + 2 * kvHot) * 4));
+        cudaLink().memset(kvMeta, 0, (size_t)count * 16);
+        if(kvAuto){
+            kvVram = contextLimit;
+            kvDirect = contextLimit;
+            return true;
+        }
+        return !disk || openDisk();
+    }
+
+    bool openDisk() {
+        if(kvDisk.view) return true;
+        int count = 1;
+        for(int l = firstLayer; l < endLayer; l++) count += layers[l].attention ? 1 : 0;
+        uint64_t cell = 2ULL * kvHeads * headWidth * 9 / 8;
+        if(!kvDisk.open(kvFolder, cell * contextLimit * count)){
+            problem = "the context file could not be created in " + kvFolder + ", check the free space of the disk";
+            return false;
+        }
+        kvPlace.assign(contextLimit, -1);
+        for(auto [p, size] : {std::pair<void**, size_t>{(void**)&kvStrip, (size_t)kvStage * cell}, {(void**)&kvCells, (size_t)kvRows * budget * 4}}){
+            if(cudaLink().hostAlloc(p, size, 0) != 0){
+                problem = "out of ram for the context on disk";
+                return false;
+            }
+            pinned.push_back(*p);
+        }
+        return true;
+    }
+
+    int stageAt() const {
+        return kvStageAt;
+    }
+
+    // desde esta celda el contexto va al ssd: lo ya guardado en la ram se queda donde esta
+    bool spillToDisk(int cells) {
+        if(!openDisk()) return false;
+        kvDirect = std::min(contextLimit, std::max(cells, kvVram));
+        graphBudget = -1;
+        std::cout << "the context continues on disk from token " << kvDirect << std::endl;
+        return true;
+    }
+
+    uint64_t ramNeed(int room) const {
+        uint64_t bytes = 0;
+        std::vector<char> need;
+        for(const Stretch& s : stretches){
+            stretchNeed(s, room, need);
+            for(size_t p = 0; p < need.size(); p++) bytes += need[p] && inRam(s, p) ? pageGrain : 0;
+        }
+        return bytes;
+    }
+
+    // el tramo de paso del ssd usa las mismas paginas en todas las capas
+    bool mapStage(Stretch& s) {
+        CudaLink& cu = cudaLink();
+        CuMemoryKind kind;
+        kind.device = cu.device;
+        CuMemoryAccess access;
+        access.device = cu.device;
+        for(int part = 0; part < 2; part++){
+            auto& pages = stagePages[2 * s.stage + part];
+            uint64_t from = s.parts[part][0] + (uint64_t)stageAt() * s.parts[part][1];
+            size_t count = (size_t)(((uint64_t)(kvPoolAt + kvPool - stageAt()) * s.parts[part][1] + pageGrain - 1) / pageGrain);
+            for(size_t p = 0; p < count; p++){
+                if(pages.size() <= p){
+                    unsigned long long handle = 0;
+                    if(cu.carve(&handle, (size_t)pageGrain, &kind, 0) != 0) return false;
+                    pages.push_back(handle);
+                }
+                uint64_t place = s.base + from + p * pageGrain;
+                if(cu.map(place, (size_t)pageGrain, 0, pages[p], 0) != 0) return false;
+                stageMaps.push_back({place, pageGrain});
+                if(cu.allow(place, (size_t)pageGrain, &access, 1) != 0) return false;
+                s.mapped[(size_t)(from / pageGrain) + p] = 1;
+            }
+        }
+        return true;
+    }
+
+    uint64_t spillBuffer(bool second) {
+        uint64_t width = (uint64_t)kvHeads * headWidth, total = (uint64_t)kvSpan * width * 9 / 8;
+        return stretchBuffer(total, {{0, width}, {(uint64_t)kvSpan * width, width / 8}}, kvVram, second ? 1 : 0);
+    }
+
+    bool inRam(const Stretch& s, uint64_t page) const {
+        if(s.solid < 0) return false;
+        uint64_t at = page * pageGrain;
+        for(const auto& part : s.parts){
+            if(at >= part[0] + (uint64_t)s.solid * part[1] && (&part == &s.parts.back() || at < (&part)[1][0])) return true;
+        }
+        return false;
+    }
+
+    uint64_t kvHostBytes() const {
+        if(kvVram < 0) return 0;
+        int vram = kvAuto ? 4096 : kvVram;
+        uint64_t count = 1;
+        for(int l = firstLayer; l < endLayer; l++) count += layers[l].attention ? 1 : 0;
+        return count * (uint64_t)(std::max(0, kvDirect - vram) * 2ULL * kvHeads * headWidth * 9 / 8 + (contextLimit - vram) * (uint64_t)indexWidth * (kvIndexRam ? 17 : 9) / 8);
+    }
+
+    // solo cuenta lo que hace falta en la vram
     uint64_t stretchNeed(const Stretch& s, int room, std::vector<char>& need) const {
         need.assign(s.mapped.size(), 0);
+        if(s.stage >= 0) room = std::min(room, kvDirect);
         for(const auto& part : s.parts){
             uint64_t end = std::min<uint64_t>(s.size, part[0] + (uint64_t)room * part[1] + (64ULL << 10));
             for(uint64_t p = part[0] / pageGrain; p * pageGrain < end; p++) need[p] = !s.mapped[p];
         }
         uint64_t bytes = 0;
-        for(char n : need) bytes += n ? pageGrain : 0;
+        for(size_t p = 0; p < need.size(); p++) bytes += need[p] && !inRam(s, p) ? pageGrain : 0;
         return bytes;
     }
 
     bool mapStretch(Stretch& s, int room) {
         CudaLink& cu = cudaLink();
         std::vector<char> need;
-        if(stretchNeed(s, room, need) == 0) return true;
+        stretchNeed(s, room, need);
         CuMemoryKind kind;
         kind.device = cu.device;
         CuMemoryAccess access;
         access.device = cu.device;
         for(size_t p = 0; p < need.size(); p++){
             if(!need[p]) continue;
-            if(!freePages.empty()){
+            bool ram = inRam(s, p);
+            kind.where = ram ? 2 : 1;
+            kind.device = ram ? 0 : cu.device;
+            if(!ram && !freePages.empty()){
                 uint64_t at = s.base + p * pageGrain;
                 unsigned long long handle = freePages.back();
                 if(cu.map(at, (size_t)pageGrain, 0, handle, 0) != 0){
@@ -4467,11 +4849,11 @@ struct GpuModel {
                 continue;
             }
             size_t end = p;
-            while(end < need.size() && need[end]) end++;
+            while(end < need.size() && need[end] && inRam(s, end) == ram) end++;
             uint64_t at = s.base + p * pageGrain, bytes = (end - p) * pageGrain;
             unsigned long long handle = 0;
             if(cu.carve(&handle, (size_t)bytes, &kind, 0) != 0){
-                problem = "out of video memory growing the context by " + std::to_string(bytes >> 20) + " MB";
+                problem = std::string(ram ? "out of ram" : "out of video memory") + " growing the context by " + std::to_string(bytes >> 20) + " MB";
                 return false;
             }
             if(cu.map(at, (size_t)bytes, 0, handle, 0) != 0){
@@ -4485,7 +4867,7 @@ struct GpuModel {
                 return false;
             }
             for(size_t q = p; q < end; q++) s.mapped[q] = 1;
-            p = end;
+            p = end - 1;
         }
         return true;
     }
@@ -5023,6 +5405,15 @@ struct GpuModel {
             dedicatedPeak -= std::min<uint64_t>(dedicatedPeak, page[1]);
             kvRoom = kvStart;
         }
+        if(!kvAuto && kvDirect != kvPlanned){
+            kvDirect = kvPlanned;
+            graphBudget = -1;
+        }
+        if(kvAuto && spilled() && kvVram >= kvStart){
+            moveLimit(contextLimit);
+            kvDirect = contextLimit;
+            cu.memset(kvTags, 255, (size_t)(kvLayers + 1) * (contextLimit + 2 * kvHot) * 4);
+        }
     }
 
     uint64_t contextAllocation(int room) const {
@@ -5039,6 +5430,17 @@ struct GpuModel {
         unsigned long long physical[3] = {0, 0, 0};
         bool known = adding && nv.ready && nv.getMemory(nv.device, physical) == 0 && physical[0] > 0;
         uint64_t available = physical[1] > growMargin ? physical[1] - growMargin : 0;
+        if(kvAuto && kvTopGb > 0){
+            uint64_t top = (uint64_t)(kvTopGb * 1073741824.0);
+            available = std::min<uint64_t>(available, top > physical[2] ? top - physical[2] : 0);
+        }
+        if(known && adding > available && kvAuto && !spilled()){
+            moveLimit(std::max(4096, kvRoom));
+            adding = contextAllocation(room);
+            std::cout << "video memory reached " << (physical[2] >> 20) << " MB, the context leaves it from token " << kvVram << std::endl;
+            if(kvRam >= 0 && kvVram + (int64_t)kvRam < contextLimit && !spillToDisk(kvVram + kvRam)) return false;
+            adding = contextAllocation(room);
+        }
         if(known && adding > available && required > 0 && required < room){
             room = std::min(room, ((required + 4095) / 4096) * 4096);
             adding = contextAllocation(room);
@@ -5051,8 +5453,17 @@ struct GpuModel {
             problem = "the context cannot grow to " + std::to_string(room) + " tokens: the gpu has " + std::to_string(physical[1] >> 20) + " MB free and it needs " + std::to_string(adding >> 20) + " MB more, close other programs that use the gpu or set a VRAM limit";
             return false;
         }
-        for(Stretch& s : stretches){
-            if(!mapStretch(s, room)) return false;
+        // con menos de 3 GB libres de ram lo que falta va al ssd en lugar de fallar
+        uint64_t wanted = spilled() && kvDirect > kvRoom ? ramNeed(room) : 0;
+        MEMORYSTATUSEX memory = {};
+        memory.dwLength = sizeof(memory);
+        GlobalMemoryStatusEx(&memory);
+        if(wanted > 0 && memory.ullAvailPhys < wanted + kvRamMargin && !spillToDisk(kvRoom)) return false;
+        for(size_t i = 0; i < stretches.size(); i++){
+            if(mapStretch(stretches[i], room)) continue;
+            if(!spilled() || kvDirect <= std::max(kvRoom, kvVram) || !spillToDisk(kvRoom)) return false;
+            problem.clear();
+            i--;
         }
         kvRoom = room;
         if(room == kvStart) initialKvPages = stretchPages.size();
@@ -5090,12 +5501,16 @@ struct GpuModel {
         return growContext(std::min(contextLimit, std::max(tokens + 4096, 2 * kvRoom)), tokens);
     }
 
-    void stagedRows(const StagedSet& s, int inputStride, const PackedInput& a, const PackedInput& b, int rows, int cols) {
+    void stagedRows(const StagedSet& s, int inputStride, const PackedInput& a, const PackedInput& b, int rows, int cols, uint64_t source) {
         uint64_t widest = 0;
         bool same = true;
         for(int i = 0; i < s.count; i++){
             widest = std::max(widest, s.rowBytes[i]);
             same = same && s.type[i] == s.type[0];
+        }
+        if(nvTiles && same && s.type[0] == 40){
+            goShared(8 * cols, "nvTile", (unsigned int)((rows + 127) / 128), (unsigned int)(s.count * s.per), 256, 1, s, source, inputStride, rows, cols);
+            return;
         }
         int four = (int)((4 * widest + 31) / 16 * 16), two = (int)((2 * widest + 31) / 16 * 16);
         int many = 8 * four <= 49152
@@ -5709,7 +6124,7 @@ struct GpuModel {
                     set.team[0] = set.team[1] = teamLists;
                     set.team[2] = set.team[3] = teamLists + teamSpan();
                 }
-                stagedRows(set, hidden, a, b, expertWidth, hidden);
+                stagedRows(set, hidden, a, b, expertWidth, hidden, x);
             } else {
                 goShared(8 * stage, "rowsRouted", expertWidth / 8, (unsigned int)count, 256, 1, (int)L.expertGate.type, L.resident[0], L.expertGate.stride, gateSpan, slotOnGpu, countOnGpu, inputOnGpu, a.values, a.scales, a.sums, b.values, b.scales, b.sums, expertGateOut, expertWidth, hidden, stage, tables);
                 goShared(8 * stage, "rowsRouted", expertWidth / 8, (unsigned int)count, 256, 1, (int)L.expertUp.type, L.resident[1], L.expertUp.stride, upSpan, slotOnGpu, countOnGpu, inputOnGpu, a.values, a.scales, a.sums, b.values, b.scales, b.sums, expertUpOut, expertWidth, hidden, stage, tables);
@@ -5732,7 +6147,7 @@ struct GpuModel {
                     set.team[0] = teamLists;
                     set.team[1] = teamLists + teamSpan();
                 }
-                stagedRows(set, expertWidth, c, d, hidden, expertWidth);
+                stagedRows(set, expertWidth, c, d, hidden, expertWidth, expertHidden);
                 return;
             }
             goShared(8 * downStage, "rowsStaged", hidden / 8, (unsigned int)count, 256, 1, (int)L.expertDown.type, L.resident[2], L.expertDown.stride, downSpan, slotOnGpu, countOnGpu, expertWidth, c.values, c.scales, c.sums, d.values, d.scales, d.sums, expertOut, hidden, expertWidth, downStage, tables);
@@ -5779,7 +6194,7 @@ struct GpuModel {
                 add((int)L.expertGate.type, L.warmBase[0], L.expertGate.stride, gateSpan, warmSlotOnGpu, warmCountOnGpu, 0, expertGateOut + shift, 0);
                 add((int)L.expertUp.type, L.warmBase[1], L.expertUp.stride, upSpan, warmSlotOnGpu, warmCountOnGpu, 0, expertUpOut + shift, 0);
             }
-            stagedRows(set, 0, a, b, expertWidth, hidden);
+            stagedRows(set, 0, a, b, expertWidth, hidden, x);
         } else if(n == 1 && exact){
             if(!launchExperts(module, (int)L.expertGate.type, L.resident[0], L.expertGate.stride, gateSpan, groupSlotOnGpu, count, x, 0, expertGateOut, expertWidth, hidden, tables)) failed = true;
             if(!launchExperts(module, (int)L.expertUp.type, L.resident[1], L.expertUp.stride, upSpan, groupSlotOnGpu, count, x, 0, expertUpOut, expertWidth, hidden, tables)) failed = true;
@@ -5813,7 +6228,7 @@ struct GpuModel {
             set.per = expertsUsed;
             add((int)L.expertDown.type, L.resident[2], L.expertDown.stride, downSpan, groupSlotOnGpu, groupCountOnGpu, 0, expertOut, 0);
             if(warmReady(L)) add((int)L.expertDown.type, L.warmBase[2], L.expertDown.stride, downSpan, warmSlotOnGpu, warmCountOnGpu, 0, expertOut + 4ULL * expertsUsed * hidden, expertsUsed);
-            stagedRows(set, expertWidth, c, d, hidden, expertWidth);
+            stagedRows(set, expertWidth, c, d, hidden, expertWidth, expertHidden);
         } else if(n == 1 && exact){
             if(!launchExperts(module, (int)L.expertDown.type, L.resident[2], L.expertDown.stride, downSpan, groupSlotOnGpu, count, expertHidden, expertWidth, expertOut, hidden, expertWidth, tables)) failed = true;
         } else if(n == 1 && !fine){
@@ -6323,7 +6738,13 @@ struct GpuModel {
         if(!ranges.empty()) PrefetchVirtualMemory(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
     }
 
+    // con nucleos tensoriales la tarjeta lee un experto antes de que la cpu termine sus filas: solo le quedan los de muy pocas
+    int coldBudget(int m) const {
+        return legacy || !blas ? coldRoutes : std::min(coldRoutes, m <= 512 ? 48 : 16);
+    }
+
     std::vector<int> coldPick(int l, int m) {
+        double budget = coldBudget(m);
         GpuLayer& L = layers[l];
         std::vector<std::pair<double, int>> order;
         double total = 0.0;
@@ -6338,7 +6759,7 @@ struct GpuModel {
         double expected = 0.0, scale = (double)m * expertsUsed / total;
         for(const auto& o : order){
             double routes = o.first * scale;
-            if(expected + routes > (double)coldRoutes) break;
+            if(expected + routes > budget) break;
             expected += routes;
             picked.push_back(o.second);
         }
@@ -6644,7 +7065,7 @@ struct GpuModel {
         streamIssued = 0;
         streamDone = 0;
         coldPlan.assign(layers.size(), {});
-        bool cold = coldRoutes > 0 && m > chunk && m <= coldRows && !remote && hostX && hostExpertOut && (uint64_t)m < hostExpertRows;
+        bool cold = coldRoutes > 0 && m > std::min(chunk, promptRelay) && m <= coldRows && !remote && hostX && hostExpertOut && (uint64_t)m < hostExpertRows;
         for(int l = firstLayer; l < endLayer && ring[0]; l++){
             GpuLayer& L = layers[l];
             if(cold && L.warmHost[0] && L.warmHost[1] && L.warmHost[2]) coldPlan[l] = coldPick(l, m);
@@ -6988,7 +7409,7 @@ struct GpuModel {
         };
         bool local = localRoutes();
         key = key * 2 + int(local);
-        bool recorded = n <= graphRows && stageRing == 0 && !graphless.count(key);
+        bool recorded = n <= graphRows && stageRing == 0 && !onDisk(top) && !graphless.count(key);
         if(recorded && !replay(tokenGraphs[key], work)){
             graphless.insert(key);
             recorded = false;
@@ -7403,7 +7824,8 @@ struct GpuModel {
         bool relayed = false;
         bool batchPrompt = !everyRow && !remote && firstLayer == 0 && file.arch == "qwen4exp" &&
                            fixedExperts == expertCount && !legacy && blas && ids.size() > (size_t)relayLimit && ids.size() >= 40;
-        bool settled = streamPrefill && fine && !exact && (batchPrompt || ids.size() > (size_t)chunk);
+        bool shortPrompt = !everyRow && !remote && firstLayer == 0 && file.arch == "qwen4exp" && !dense && !legacy && blas && ring[0] && ids.size() > (size_t)promptRelay;
+        bool settled = streamPrefill && fine && !exact && (batchPrompt || shortPrompt || ids.size() > (size_t)chunk);
         bool lending = settled && !remote && firstLayer == 0 && ids.size() >= (size_t)loanFrom && lend((int)ids.size());
         struct Payback {
             GpuModel* model;

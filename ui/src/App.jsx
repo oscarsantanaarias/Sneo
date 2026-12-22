@@ -739,7 +739,7 @@ function App(){
   const [pickedFile, setPickedFile] = useState('');
   const [fileBusy, setFileBusy] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
-  const [memoryPlan, setMemoryPlan] = useState({self: '', screen: -1, slots: [], vramTotal: 0, ramTotal: 0, vram: 0, ram: 0, savedVram: 0, savedRam: 0, gpus: [], mainGpu: -1, savedMainGpu: -1, secondGpu: true, savedSecondGpu: true, helperGpu: -1, savedHelperGpu: -1, helperGb: 0, savedHelperGb: 0, helperFirst: false, savedHelperFirst: false, drafts: 3, savedDrafts: 3, draftSure: 0.6, savedDraftSure: 0.6, draftSource: 'auto', savedDraftSource: 'auto', copyReach: 8, savedCopyReach: 8, holdRam: true, savedHoldRam: true, pinShare: 50, savedPinShare: 50, pinGb: 0, savedPinGb: 0, vision: false, savedVision: false, visionGpu: -1, savedVisionGpu: -1, visionReady: false, visionProblem: ''});
+  const [memoryPlan, setMemoryPlan] = useState({self: '', screen: -1, slots: [], vramTotal: 0, ramTotal: 0, vram: 0, ram: 0, savedVram: 0, savedRam: 0, gpus: [], mainGpu: -1, savedMainGpu: -1, secondGpu: true, savedSecondGpu: true, helperGpu: -1, savedHelperGpu: -1, helperGb: 0, savedHelperGb: 0, helperFirst: false, savedHelperFirst: false, drafts: 3, savedDrafts: 3, draftSure: 0.6, savedDraftSure: 0.6, draftSource: 'auto', savedDraftSource: 'auto', copyReach: 8, savedCopyReach: 8, cpuUse: 'full', savedCpuUse: 'full', contextVram: -1, savedContextVram: -1, contextRam: -1, savedContextRam: -1, contextTopGb: 0, savedContextTopGb: 0, contextIndex: 'vram', savedContextIndex: 'vram', holdRam: true, savedHoldRam: true, pinShare: 50, savedPinShare: 50, pinGb: 0, savedPinGb: 0, vision: false, savedVision: false, visionGpu: -1, savedVisionGpu: -1, visionReady: false, visionProblem: ''});
   const [recipeBusy, setRecipeBusy] = useState('');
   const [recipePlan, setRecipePlan] = useState(null);
   const [modelDrive, setModelDrive] = useState('');
@@ -1191,6 +1191,11 @@ function App(){
       const drafts = res.speculate === false ? 0 : Number(res.draftLength || 3);
       const draftSource = res.draftSource === 'sneo' || res.draftSource === 'model' ? res.draftSource : 'auto';
       const copyReach = Number(res.copyReach ?? 8);
+      const cpuUse = res.cpuUse === 'saver' ? 'saver' : 'full';
+      const contextVram = Number(res.contextVram ?? -1);
+      const contextRam = Number(res.contextRam ?? -1);
+      const contextTopGb = Number(res.contextTopGb || 0);
+      const contextIndex = res.contextIndex === 'ram' ? 'ram' : 'vram';
       const holdRam = res.holdRam !== false;
       const ramWhole = res.ramWhole === true;
       const pinShare = Number(res.pinShare ?? 50);
@@ -1199,11 +1204,13 @@ function App(){
       const visionGpu = Number(res.visionGpu ?? -1);
       const maxContext = Number(res.model?.contextLength || 0);
       setModelDrive(String(stats.drive || ''));
-      setMemoryPlan({self: res.self || '', screen: Number(res.selfScreen ?? -1), slots, vramTotal, ramTotal, vram, ram, savedVram: vram, savedRam: ram, gpus, mainGpu, savedMainGpu: mainGpu, secondGpu, savedSecondGpu: secondGpu, helperGpu, savedHelperGpu: helperGpu, helperGb, savedHelperGb: helperGb, helperFirst, savedHelperFirst: helperFirst, drafts, savedDrafts: drafts, draftSure, savedDraftSure: draftSure, draftSource, savedDraftSource: draftSource, copyReach, savedCopyReach: copyReach, holdRam, savedHoldRam: holdRam, ramWhole, savedRamWhole: ramWhole, pinShare, savedPinShare: pinShare, pinGb, savedPinGb: pinGb, vision, savedVision: vision, visionGpu, savedVisionGpu: visionGpu, visionReady: res.visionReady === true, visionProblem: String(res.visionProblem || ''), maxContext});
+      setMemoryPlan({self: res.self || '', screen: Number(res.selfScreen ?? -1), slots, vramTotal, ramTotal, vram, ram, savedVram: vram, savedRam: ram, gpus, mainGpu, savedMainGpu: mainGpu, secondGpu, savedSecondGpu: secondGpu, helperGpu, savedHelperGpu: helperGpu, helperGb, savedHelperGb: helperGb, helperFirst, savedHelperFirst: helperFirst, drafts, savedDrafts: drafts, draftSure, savedDraftSure: draftSure, draftSource, savedDraftSource: draftSource, copyReach, savedCopyReach: copyReach, cpuUse, savedCpuUse: cpuUse, contextVram, savedContextVram: contextVram, contextRam, savedContextRam: contextRam, contextTopGb, savedContextTopGb: contextTopGb, contextIndex, savedContextIndex: contextIndex, holdRam, savedHoldRam: holdRam, ramWhole, savedRamWhole: ramWhole, pinShare, savedPinShare: pinShare, pinGb, savedPinGb: pinGb, vision, savedVision: vision, visionGpu, savedVisionGpu: visionGpu, visionReady: res.visionReady === true, visionProblem: String(res.visionProblem || ''), maxContext});
     } catch(e) {
       setSavedContext(0);
     }
   };
+
+  const contextPlace = memoryPlan.contextVram === -2 ? 'auto' : memoryPlan.contextVram < 0 ? 'vram' : memoryPlan.contextVram > 0 || memoryPlan.contextRam > 0 ? 'mix' : memoryPlan.contextRam < 0 ? 'ram' : 'ssd';
 
   const saveEngineContext = async () => {
     const body = {};
@@ -1236,6 +1243,15 @@ function App(){
     const copyMoved = memoryPlan.copyReach !== memoryPlan.savedCopyReach;
     if(copyMoved){
       body.copyReach = memoryPlan.copyReach;
+    }
+    const cpuMoved = memoryPlan.cpuUse !== memoryPlan.savedCpuUse;
+    if(cpuMoved) body.cpuUse = memoryPlan.cpuUse;
+    const placeMoved = memoryPlan.contextVram !== memoryPlan.savedContextVram || memoryPlan.contextRam !== memoryPlan.savedContextRam || memoryPlan.contextTopGb !== memoryPlan.savedContextTopGb || memoryPlan.contextIndex !== memoryPlan.savedContextIndex;
+    if(placeMoved){
+      body.contextVram = memoryPlan.contextVram;
+      body.contextRam = memoryPlan.contextRam;
+      body.contextTopGb = memoryPlan.contextTopGb;
+      body.contextIndex = memoryPlan.contextIndex;
     }
     const holdMoved = memoryPlan.holdRam !== memoryPlan.savedHoldRam;
     if(holdMoved){
@@ -1276,6 +1292,8 @@ function App(){
       if(sureMoved) setMemoryPlan(prev => ({...prev, savedDraftSure: prev.draftSure}));
       if(draftSourceMoved) setMemoryPlan(prev => ({...prev, savedDraftSource: prev.draftSource}));
       if(copyMoved) setMemoryPlan(prev => ({...prev, savedCopyReach: prev.copyReach}));
+      if(cpuMoved) setMemoryPlan(prev => ({...prev, savedCpuUse: prev.cpuUse}));
+      if(placeMoved) setMemoryPlan(prev => ({...prev, savedContextVram: prev.contextVram, savedContextRam: prev.contextRam, savedContextTopGb: prev.contextTopGb, savedContextIndex: prev.contextIndex}));
       if(holdMoved) setMemoryPlan(prev => ({...prev, savedHoldRam: prev.holdRam}));
       if(wholeMoved) setMemoryPlan(prev => ({...prev, savedRamWhole: prev.ramWhole}));
       if(pinMoved) setMemoryPlan(prev => ({...prev, savedPinShare: prev.pinShare, savedPinGb: prev.pinGb}));
@@ -3978,6 +3996,100 @@ function App(){
                       {memoryPlan.ramWhole
                         ? tr('Sneo also reads the rest of the model file into RAM after loading and holds it there, so long prompts never wait on the disk. It uses about as much RAM as the model file.')
                         : tr('Sneo keeps in RAM only what the graphics card needs and reads the rest of the model file from the disk when it is used. It uses far less RAM; Windows keeps the file in its cache when RAM is free.')} {tr('The model reloads when you press Save.')}
+                    </em>
+                  </div>
+
+                  <div className="field">
+                    <span className="field-label">{tr('Where the context lives')}</span>
+                    <div className="segmented">
+                      {[['vram', 'Graphics card', -1, -1], ['auto', 'Automatic', -2, -1], ['ram', 'RAM', 0, -1], ['ssd', 'SSD', 0, 0], ['mix', 'Mix', 16384, 32768]].map(([place, label, contextVram, contextRam]) => (
+                        <button
+                          key={place}
+                          type="button"
+                          className={contextPlace === place ? 'active' : ''}
+                          disabled={!memoryPlan.self}
+                          onClick={() => setMemoryPlan(prev => ({...prev, contextVram, contextRam}))}
+                        >
+                          {tr(label)}
+                        </button>
+                      ))}
+                    </div>
+                    {contextPlace === 'auto' && (
+                      <div className="field-inline">
+                        <input
+                          type="number"
+                          step="0.1"
+                          min="0"
+                          aria-label={tr('GB in use on the graphics card (empty: until it is full)')}
+                          value={memoryPlan.contextTopGb || ''}
+                          disabled={!memoryPlan.self}
+                          onChange={(e) => {
+                            const contextTopGb = Math.max(0, Number(e.target.value) || 0);
+                            setMemoryPlan(prev => ({...prev, contextTopGb}));
+                          }}
+                        />
+                        <span className="memory-unit">{tr('GB in use on the graphics card (empty: until it is full)')}</span>
+                      </div>
+                    )}
+                    {(contextPlace === 'mix' || contextPlace === 'auto') && [['contextVram', 'tokens on the graphics card'], ['contextRam', 'tokens in RAM (empty: all the rest)']].filter(([name]) => contextPlace === 'mix' || name === 'contextRam').map(([name, label]) => (
+                      <div className="field-inline" key={name}>
+                        <input
+                          type="number"
+                          step="1024"
+                          min="0"
+                          aria-label={tr(label)}
+                          value={memoryPlan[name] < 0 ? '' : memoryPlan[name]}
+                          disabled={!memoryPlan.self}
+                          onChange={(e) => {
+                            const tokens = e.target.value === '' ? (name === 'contextRam' ? -1 : 0) : Math.max(0, Math.round(Number(e.target.value) || 0));
+                            setMemoryPlan(prev => ({...prev, [name]: tokens}));
+                          }}
+                        />
+                        <span className="memory-unit">{tr(label)}</span>
+                      </div>
+                    ))}
+                    {contextPlace !== 'vram' && (
+                      <label className="field-inline">
+                        <input
+                          type="checkbox"
+                          checked={memoryPlan.contextIndex === 'ram'}
+                          disabled={!memoryPlan.self}
+                          onChange={(e) => {
+                            const contextIndex = e.target.checked ? 'ram' : 'vram';
+                            setMemoryPlan(prev => ({...prev, contextIndex}));
+                          }}
+                        />
+                        <span className="memory-unit">{tr('Also move the search index to RAM (slower)')}</span>
+                      </label>
+                    )}
+                    <em className="field-help">
+                      {contextPlace === 'vram'
+                        ? tr('The whole chat stays on the graphics card. It is the fastest.')
+                        : contextPlace === 'auto'
+                        ? tr('The chat grows on the graphics card and, when it reaches this limit, the rest continues in RAM without reloading the model. What does not fit in RAM goes to the SSD. It works with Qwen4 and Qwen3.8 Flash Next.')
+                        : tr('It fills the graphics card first, then RAM, and what is left goes to a file next to the engine that is deleted when it closes. The first 4096 tokens and a small working area always stay on the graphics card. It works with Qwen4 and Qwen3.8 Flash Next; other models keep the context on the graphics card.')} {tr('The model reloads when you press Save.')}
+                    </em>
+                  </div>
+
+                  <div className="field">
+                    <span className="field-label">{tr('CPU use')}</span>
+                    <div className="segmented">
+                      {[['full', 'Full'], ['saver', 'Saver']].map(([use, label]) => (
+                        <button
+                          key={use}
+                          type="button"
+                          className={memoryPlan.cpuUse === use ? 'active' : ''}
+                          disabled={!memoryPlan.self}
+                          onClick={() => setMemoryPlan(prev => ({...prev, cpuUse: use}))}
+                        >
+                          {tr(label)}
+                        </button>
+                      ))}
+                    </div>
+                    <em className="field-help">
+                      {memoryPlan.cpuUse === 'saver'
+                        ? tr('CPU threads sleep between steps, so the CPU stays free for other programs. Some models write a little slower.')
+                        : tr('When a step ends, the CPU threads stay awake waiting for the next one. It is the fastest, but the CPU shows close to 100% while the model writes.')} {tr('It applies when you press Save, without reloading the model.')}
                     </em>
                   </div>
 

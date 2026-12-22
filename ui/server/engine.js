@@ -68,7 +68,7 @@ router.get('/pool', async (req, res) => {
 });
 
 router.post('/pool', async (req, res) => {
-  const {slots, context, mainGpu, secondGpu, helperGpu, helperGb, helperFirst, frontLayers, draftLength, draftSure, draftSource, speculate, copyReach, cpuPlan, warmShare, holdRam, ramWhole, pinShare, pinGb, vision, visionGpu} = req.body ?? {};
+  const {slots, context, mainGpu, secondGpu, helperGpu, helperGb, helperFirst, frontLayers, draftLength, draftSure, draftSource, speculate, copyReach, cpuPlan, cpuUse, contextVram, contextRam, contextTopGb, contextIndex, warmShare, holdRam, ramWhole, pinShare, pinGb, vision, visionGpu} = req.body ?? {};
 
   if(slots !== undefined && !Array.isArray(slots)){
     return res.status(400).json({message: 'slots must be a list'});
@@ -131,6 +131,22 @@ router.post('/pool', async (req, res) => {
 
   if(['auto', 'performance', 'performance-ht', 'all'].includes(cpuPlan)){
     body.cpuPlan = cpuPlan;
+  }
+
+  if(['full', 'saver'].includes(cpuUse)){
+    body.cpuUse = cpuUse;
+  }
+
+  for(const [name, value] of Object.entries({contextVram, contextRam})){
+    if(Number.isInteger(value) && value >= (name === 'contextVram' ? -2 : -1) && value <= 100000000) body[name] = value;
+  }
+
+  if(Number.isFinite(contextTopGb) && contextTopGb >= 0 && contextTopGb <= 4096){
+    body.contextTopGb = contextTopGb;
+  }
+
+  if(['vram', 'ram'].includes(contextIndex)){
+    body.contextIndex = contextIndex;
   }
 
   if(warmShare !== undefined && Number.isInteger(Number(warmShare)) && Number(warmShare) >= 0 && Number(warmShare) <= 8){

@@ -285,6 +285,8 @@ __device__ __forceinline__ void signPairs(u32& p, u32& q, u32 bits) {
 
 // las filas de una pieza de 256 pesos que lee cada hilo del cuarteto: dos grupos de 32 seguidos, casi todo en bytes contiguos
 template<int TYPE> struct Piece { u32 a[8], b[8], scale[2], shift[2]; };
+template<> struct Piece<8> { u32 a[16], scale[2]; };
+template<> struct Piece<14> { u32 a[16], b[8], scale[4]; };
 
 template<int TYPE>
 __device__ __forceinline__ void readPiece(const u8* b, int tig, Piece<TYPE>& o) {
@@ -330,6 +332,24 @@ __device__ __forceinline__ void readPiece(const u8* b, int tig, Piece<TYPE>& o) 
         }
     }
 }
+template<>
+__device__ __forceinline__ void readPiece<8>(const u8* b, int tig, Piece<8>& o) {
+    #pragma unroll
+    for(int k = 0; k < 2; k++){
+        const u8* at = b + 34 * (2 * tig + k);
+        u32 d = *(const u16*)at;
+        o.scale[k] = d | d << 16;
+        wordsAt<8>(at + 2, o.a + 8 * k);
+    }
+}
+template<>
+__device__ __forceinline__ void readPiece<14>(const u8* b, int tig, Piece<14>& o) {
+    float d = half(*(const u16*)(b + 208));
+    wordsAt<16>(b + 64 * (tig >> 1), o.a);
+    wordsAt<8>(b + 128 + 32 * (tig >> 1), o.b);
+    #pragma unroll
+    for(int k = 0; k < 4; k++) o.scale[k] = h1(d * (float)(i8)b[192 + 4 * tig + k]);
+}
 
 )"
     + R"(
@@ -359,6 +379,17 @@ __device__ __forceinline__ void openPiece(const Piece<TYPE>& o, int tig, int j, 
     }
 }
 
+template<>
+__device__ __forceinline__ void openPiece<8>(const Piece<8>& o, int tig, int j, const u32* grid, const u32* nl, u32& p, u32& q) {
+    openBytes(o.a[j] ^ 0x80808080u, 0xE480E480u, o.scale[j >> 3], 0, p, q);
+}
+template<>
+__device__ __forceinline__ void openPiece<14>(const Piece<14>& o, int tig, int j, const u32* grid, const u32* nl, u32& p, u32& q) {
+    int half2 = tig & 1, k = 2 * half2 + (j >> 3);
+    u32 v = ((o.a[j] >> (4 * half2)) & 0x0F0F0F0Fu) | (((o.b[j & 7] >> (2 * k)) & 0x03030303u) << 4);
+    openBytes(v, 0xE420E420u, o.scale[j >> 2], 0, p, q);
+}
+
 // equipos de hasta 4 tokens por experto con tensor cores: 8 warps de 16 filas, la entrada se abre a f16 una vez por bloque
 template<int TYPE>
 __device__ __forceinline__ void tileTeam(const StagedSet& set, const float* source, int inputStride, int rows, int cols, const GridTables& t) {
@@ -382,7 +413,7 @@ __device__ __forceinline__ void tileTeam(const StagedSet& set, const float* sour
     u32* grid = (u32*)stage;
     u32* staged = grid + entries;
     // el trozo de 256 pesos de las 16 filas del warp, traido con lecturas seguidas
-    const int wide = TYPE == 23 || TYPE == 12 ? 9 : 8, reads = (16 * wide + 31) / 32;
+    const int wide = TYPE == 8 ? 18 : TYPE == 14 ? 14 : TYPE == 23 || TYPE == 12 ? 9 : 8, reads = (16 * wide + 31) / 32;
     u8* mine = (u8*)(staged + 2 * cols) + warp * 16 * wide * 16;
     for(int i = tid; i < entries; i += blockDim.x) grid[i] = __ldg((TYPE == 21 ? t.iq3s : t.iq3xxs) + i);
     int half4 = cols / 4;
@@ -403,7 +434,7 @@ __device__ __forceinline__ void tileTeam(const StagedSet& set, const float* sour
     const u8* base = (const u8*)set.weights[which] + set.expertBytes[which] * slot;
     bool has0 = r0 < rows, has1 = r1 < rows;
     const u8* first = base + rowBytes * (blockIdx.x * 128 + warp * 16);
-    const int bytes = blockBytes(TYPE);
+    const int bytes = TYPE == 8 ? 272 : blockBytes(TYPE);
     u32 nl[4] = {0, 0, 0, 0};
     if(TYPE == 23){ uint4 v = __ldg((const uint4*)t.iq4nl); nl[0] = v.x; nl[1] = v.y; nl[2] = v.z; nl[3] = v.w; }
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -448,7 +479,9 @@ __device__ __forceinline__ void tileTeam(const StagedSet& set, const float* sour
     }
 }
 #define TILE_TEAM(T) extern "C" __global__ void __launch_bounds__(256) tileTeam##T(StagedSet set, const float* source, int inputStride, int rows, int cols, GridTables t) { tileTeam<T>(set, source, inputStride, rows, cols, t); }
+TILE_TEAM(8)
 TILE_TEAM(12)
+TILE_TEAM(14)
 TILE_TEAM(18)
 TILE_TEAM(21)
 TILE_TEAM(23)

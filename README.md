@@ -8,6 +8,33 @@ Made by Oscar Santana, a developer from the Dominican Republic: [LinkedIn](https
   <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" width="180" />
 </a>
 
+## December 22, 2026 • Faster Qwen4 on RTX 30
+
+Qwen4 35B-A3B now writes HTML about 1.4 to 1.5 times as fast as with its MTP draft on the same card, and nothing changes in the model you download. Two things made the difference:
+
+- **A draft that writes whole blocks.** The MTP layer guesses one token at a time, so it usually offers one or two. With DFlash 2, Sneo reads the state of five layers of the main model and guesses up to seven tokens in a single pass. The main model still checks every guess and only the ones it agrees with are kept.
+- **Checking 8 tokens costs much less.** From the RTX 30 series on, each quantized weight is opened once to half precision and that one read serves all the tokens on the tensor cores, instead of two integer passes. It covers Q4_K, Q5_K, Q6_K and Q8_0 matrices and the experts in those formats plus IQ3_XXS, IQ3_S and IQ4_XS.
+
+| Qwen4 35B-A3B on one RTX 3090 | HTML decode | Prose decode | 16K decode | 16K prefill |
+|---|---:|---:|---:|---:|
+| UD-IQ3_S, MTP draft | 214.65 | 178.94 | 164.21 | 5,988.42 |
+| **UD-IQ3_S, DFlash 2** | **306.71** | **203.82** | **206.45** | **6,001.87** |
+| UD-Q6_K_XL, MTP draft | 156.10 | 135.12 | 118.52 | 4,867.86 |
+| **UD-Q6_K_XL, DFlash 2** | **231.74** | **143.82** | **169.99** | **4,670.65** |
+
+**How to read the table**
+
+- All numbers are tokens per second. *Decode* is how fast the answer is written, *prefill* is how fast your message is read.
+- **HTML** is the median of three coffee shop pages (41 input and 384 output tokens). **Prose** is the median of three plain explanations in English (22 to 24 input, 384 output). **16K** is one 16,025-token prompt with no reused prefix and 256 output tokens.
+- **HTML gains more than prose** because code repeats patterns and more guesses are right. In prose more guesses are thrown away, so expect gains between 6% and 14% there, and up to about half in code. Text in other languages can gain less.
+- **The Q6 is slower than the IQ3** because it is 50 GB and does not fit in 24 GB of video memory: part of its experts come from RAM or run on the CPU. The IQ3_S fits whole on the card.
+- Both rows of each model already use the new kernels, so the difference between them is only the draft. Prefill was not changed: these single runs differ by 4% or less.
+- Method: Windows, one RTX 3090 24 GB, vision off, fast routing on, temperature zero, 131,072 tokens of context and at least 30 seconds of warmup, one run of each. The MTP rows use two guesses.
+
+The time to check 8 tokens at once, on the card alone, went from 19.8 to 16.0 ms with the IQ3_S. One token takes 7.4 ms.
+
+**To use it**, put the DFlash 2 file for Qwen4 35B-A3B (a GGUF whose name starts with `dflash`) beside the model or in an `MTP` folder next to it. Sneo picks it over the MTP draft, prints `draft layer: block of 8` when it loads and falls back to the MTP draft if the file does not match the model. It needs an RTX 30 card or newer and the Q8_0 version of the draft. It has not been measured on Linux or on RTX 40 and 50 cards.
+
 ## December 21, 2026 • Inference update
 
 ### Qwen3.8 Flash-Next IQ3_S — choosing a draft
@@ -25,7 +52,7 @@ The main model writes the answer. A smaller multi-token prediction (MTP) layer g
 
 All speeds are tokens per second. Windows, one RTX 3090 24 GB, vision off, fast routing on, temperature zero, four guesses, 45% minimum confidence and at least 30 seconds of warmup. HTML is the median of three coffee shop prompts with 41 input and 384 output tokens. The long test used one 16,025-token prompt with no reused prefix and 256 output tokens. Q8 led on short HTML. Q2 left room for 20 more experts per layer and decoded faster in the long test. Outputs varied, so these runs establish neither quality equivalence nor a universal speed advantage. Linux throughput remains unmeasured for this comparison.
 
-On the same tests **Qwen4 35B-A3B UD-IQ3_S** with its Q8 MTP, two guesses and 60% confidence reached **195.62 decode / 891.30 prefill** on HTML and **161.92 decode / 6,040.33 prefill** on the long prompt.
+For Qwen4 35B-A3B on the same tests, see the December 22 table above.
 
 ### Engine and memory changes
 

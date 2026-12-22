@@ -118,6 +118,65 @@ TILE_ROWS(12)
 TILE_ROWS(13)
 TILE_ROWS(14)
 
+// Q8_0: 34 bytes por cada 32 pesos, asi que cada warp trae 16 filas de 272 bytes seguidas y las lee de la memoria compartida
+extern "C" __global__ void __launch_bounds__(256) tileRows8(const u8* weights, u64 rowBytes, const float* x, float* output, int rows, int cols, int count, GridTables t) {
+    __shared__ __align__(16) uint4 stage[8 * 272];
+    __shared__ float parts[8][32][4];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+    int base = blockIdx.x * 16;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool some = gid < count;
+    const float* mine = x + (u64)gid * cols;
+    bool has[2] = {base + gid < rows, base + gid + 8 < rows};
+    uint4* room = stage + warp * 272;
+    for(int sb = warp; sb < cols / 256; sb += 8){
+        const u8* b[2];
+        for(int i = lane; i < 272; i += 32){ int r = base + i / 17; if(r < rows) room[i] = __ldg((const uint4*)(weights + rowBytes * (u64)r + (u64)sb * 272) + i % 17); }
+        __syncwarp();
+        b[0] = (const u8*)(room + 17 * gid); b[1] = (const u8*)(room + 17 * (gid + 8));
+        #pragma unroll
+        for(int g = 0; g < 8; g++){
+            const float4* from = (const float4*)(mine + sb * 256 + g * 32);
+            u32 p[2][2], q[2][2];
+            #pragma unroll
+            for(int s = 0; s < 2; s++){
+                const u8* at = b[s] + 34 * g;
+                u32 raw = *(const u16*)at, scale = raw | raw << 16;
+                #pragma unroll
+                for(int h = 0; h < 2; h++){
+                    const u8* w = at + 2 + 16 * h + 4 * tig;
+                    u32 v;
+                    if(g & 1) v = *(const u32*)w;
+                    else {
+                        u32 lo = *(const u32*)(w - 2), hi = *(const u32*)(w + 2);
+                        v = __byte_perm(lo, hi, 0x5432u);
+                    }
+                    openBytes(v ^ 0x80808080u, 0xE480E480u, scale, 0, p[s][h], q[s][h]);
+                }
+            }
+            #pragma unroll
+            for(int h = 0; h < 2; h++){
+                u32 b0 = 0, b1 = 0;
+                if(some){ float4 v = __ldg(from + 4 * h + tig); b0 = clampPair(v.x, v.y); b1 = clampPair(v.z, v.w); }
+                halfMma(acc, p[0][h], p[1][h], q[0][h], q[1][h], b0, b1);
+            }
+        }
+        __syncwarp();
+    }
+    #pragma unroll
+    for(int e = 0; e < 4; e++) parts[warp][lane][e] = acc[e];
+    __syncthreads();
+    if(warp > 0) return;
+    #pragma unroll
+    for(int e = 0; e < 4; e++){
+        int token = 2 * tig + (e & 1), side = e >> 1;
+        float v = 0.0f;
+        #pragma unroll
+        for(int w = 0; w < 8; w++) v += parts[w][lane][e];
+        if(token < count && has[side]) output[(u64)token * rows + base + gid + 8 * side] = v;
+    }
+}
+
 __device__ __forceinline__ u32 brainPair(u32 raw) { return h2(__int_as_float(raw << 16), __int_as_float(raw & 0xFFFF0000u)); }
 
 // bajada de las hiperconexiones partida por columnas: cada bloque suma solo su tramo y la subida junta los tramos

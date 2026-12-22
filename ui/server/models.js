@@ -45,7 +45,7 @@ const readCatalog = async () => {
     for(const entry of tree){
       const name = path.posix.basename(entry.path || '');
 
-      if(entry.type !== 'file' || !name.endsWith('.gguf') || /^(mmproj|mtp)/i.test(name)){
+      if(entry.type !== 'file' || !name.endsWith('.gguf') || /^(mmproj|mtp|dflash-)/i.test(name)){
         continue;
       }
 
@@ -66,8 +66,11 @@ const readCatalog = async () => {
 
     const readers = tree.filter(entry => entry.type === 'file' && /^mmproj.*\.gguf$/i.test(path.posix.basename(entry.path || '')));
     const reader = [/bf16/i, /(^|[^b])f16/i, /f32/i].map(kind => readers.find(entry => kind.test(path.posix.basename(entry.path)))).find(Boolean);
-    const drafts = tree.filter(entry => entry.type === 'file' && /^mtp.*\.gguf$/i.test(path.posix.basename(entry.path || '')));
-    const draft = drafts.find(entry => /q8_0/i.test(entry.path)) || drafts[0];
+    // el rapido (dflash) va primero, el mtp queda para las tarjetas que no pueden con el rapido
+    const drafts = mtp ? [/^dflash-.*\.gguf$/i, /^mtp.*\.gguf$/i].map(kind => {
+      const own = tree.filter(entry => entry.type === 'file' && kind.test(path.posix.basename(entry.path || '')));
+      return own.find(entry => /q8_0/i.test(entry.path)) || own[0];
+    }).filter(Boolean) : [];
 
     for(const group of groups.values()){
       group.files.sort((a, b) => a.name.localeCompare(b.name));
@@ -75,9 +78,7 @@ const readCatalog = async () => {
         const name = path.posix.basename(reader.path);
         group.reader = {path: path.posix.join(path.posix.dirname(group.files[0].path), name), from: reader.path, name, size: reader.size || reader.lfs?.size || 0, oid: reader.lfs?.oid || reader.oid || ''};
       }
-      if(draft && mtp){
-        group.draft = {path: placed(draft.path), from: draft.path, name: path.posix.basename(draft.path), size: draft.size || draft.lfs?.size || 0, oid: draft.lfs?.oid || draft.oid || ''};
-      }
+      group.drafts = drafts.map(draft => ({path: placed(draft.path), from: draft.path, name: path.posix.basename(draft.path), size: draft.size || draft.lfs?.size || 0, oid: draft.lfs?.oid || draft.oid || ''}));
       options.push(group);
     }
   }
@@ -130,7 +131,7 @@ const engineInfo = async (baseUrl) => {
 
 const sameFile = (file, options, local) => {
   for(const option of options){
-    for(const other of option.files){
+    for(const other of [...option.files, ...option.drafts]){
       if(!file.oid || other.oid !== file.oid){
         continue;
       }
@@ -144,6 +145,18 @@ const sameFile = (file, options, local) => {
   }
 
   return null;
+};
+
+// los borradores van junto al modelo ya instalado, aunque su carpeta no sea la que usa la tienda
+const draftHome = (option, local) => {
+  const have = local.get(option.files[0].name.toLowerCase());
+
+  if(!have || have.size !== option.files[0].size){
+    return '';
+  }
+
+  const dir = path.dirname(have.full);
+  return path.basename(dir) === path.posix.dirname(option.files[0].from) ? path.dirname(dir) : dir;
 };
 
 export const modelCatalog = async (baseUrl) => {
@@ -177,10 +190,10 @@ export const modelCatalog = async (baseUrl) => {
     const needed = option.total - present - shared;
     const readerThere = !option.reader || !facts.folder || [path.join(facts.folder, ...option.reader.path.split('/')), path.join(facts.folder, option.reader.name)].some(place => fs.existsSync(place) && fs.statSync(place).size === option.reader.size);
     const readerNeeded = readerThere ? 0 : option.reader.size;
-    const draftThere = !option.draft || local.get(option.draft.name.toLowerCase())?.size === option.draft.size;
+    const draftSize = option.sneoDraft ? sneoDraftBytes : option.drafts.reduce((sum, file) => sum + file.size, 0);
     const draftNeeded = option.sneoDraft
       ? facts.sneoDraft ? 0 : sneoDraftBytes
-      : draftThere ? 0 : option.draft.size;
+      : option.drafts.reduce((sum, file) => sum + (local.get(file.name.toLowerCase())?.size === file.size ? 0 : file.size), 0);
     return {
       id: option.id,
       label: option.label,
@@ -196,7 +209,9 @@ export const modelCatalog = async (baseUrl) => {
       shared,
       needed,
       readerNeeded,
+      readerSize: option.reader?.size || 0,
       draftNeeded,
+      draftSize,
       draftApart: !!option.sneoDraft,
       diskOk: needed + readerNeeded + (option.sneoDraft ? 0 : draftNeeded) <= Math.max(0, diskFree - 2 * gb),
       ratio,
@@ -399,23 +414,24 @@ const fetchFile = async (url, file, target, signal) => {
 };
 
 const runDownload = async (option, folder, baseUrl, part) => {
-  const options = await readCatalog();
   const signal = stopper.signal;
   const link = (file) => `https://huggingface.co/${option.repo}/resolve/${option.revision}/${(file.from || file.path).split('/').map(encodeURIComponent).join('/')}`;
-  const files = part === 'draft' ? [option.draft] : [...option.files, option.reader, option.draft].filter(Boolean);
+  const files = part === 'draft' ? option.drafts : [...option.files, option.reader, ...option.drafts].filter(Boolean);
   job = {state: 'checking', id: option.id, label: option.label, file: option.files[0].name, done: 0, total: files.reduce((sum, file) => sum + file.size, 0), speed: 0, problem: '', note: 'checking the model header'};
+  const options = await readCatalog();
+  const home = draftHome(option, await localFiles(folder));
 
   await checkHeader(link(option.files[0]), option.arch, signal);
   job.state = 'downloading';
   job.note = '';
 
   for(const file of files){
-    const target = path.join(folder, ...file.path.split('/'));
+    const target = home && option.drafts.includes(file) ? path.join(home, 'MTP', file.name) : path.join(folder, ...file.path.split('/'));
     await fsp.mkdir(path.dirname(target), {recursive: true});
     job.file = file.name;
 
     const there = await fsp.stat(target).catch(() => null);
-    const above = file === option.reader || file === option.draft ? await fsp.stat(path.join(folder, file.name)).catch(() => null) : null;
+    const above = file === option.reader ? await fsp.stat(path.join(folder, file.name)).catch(() => null) : null;
 
     if((there && there.size === file.size) || (above && above.size === file.size)){
       job.done += file.size;
@@ -468,7 +484,7 @@ export const startDownload = async (id, baseUrl, part) => {
     return {...job, note: 'Sneo is downloading and building the draft layer, the model menu shows how it goes'};
   }
 
-  if(part === 'draft' && !option.draft){
+  if(part === 'draft' && !option.drafts.length){
     throw new Error('this model has no draft layer');
   }
 

@@ -142,6 +142,7 @@ export default function ModelStore({apiUrl, onClose, onReady}) {
         <div className="store-body">
           {problem && <div className="store-problem">{problem}</div>}
           {!store && !problem && <div className="store-empty">{tr('Loading...')}</div>}
+          {store && <span className="store-runs">{tr('A draft guesses the next words and the model checks them, so it writes faster.')}</span>}
           {store?.options.map((item, index) => (
             <React.Fragment key={item.id}>
             {store.options.findIndex(other => other.family === item.family) === index && <h3 className="store-family">{item.family}</h3>}
@@ -150,12 +151,21 @@ export default function ModelStore({apiUrl, onClose, onReady}) {
                 <div className="store-title">
                   <strong>{tr(item.label)}</strong>
                   {item.recommended && <span className="store-tag good">{tr('Best fit for this PC')}</span>}
+                  <span className="store-tag" title={item.draftApart ? tr('Sneo downloads 5.2 GB and builds the draft from them') : ''}>
+                    {!item.draftSize
+                      ? tr('No draft')
+                      : !item.draftNeeded
+                        ? tr('Draft on disk')
+                        : item.draftApart || item.installed ? tr('Draft apart') : tr('Draft included')}
+                  </span>
                   {item.installed && <span className="store-tag">{tr('On disk')}</span>}
                   {item.older && <span className="store-tag warn">{tr('Older upload on disk')}</span>}
                 </div>
                 <span className="store-runs">{item.runs}</span>
                 <span className="store-meta">
                   {tr('{0} in {1}', gb(item.size), item.parts)} {item.parts === 1 ? tr('file') : tr('files')}
+                  {item.draftSize > 0 ? tr(' + draft {0}', gb(item.draftSize)) : ''}
+                  {item.readerSize > 0 ? tr(' + picture reader {0}', gb(item.readerSize)) : ''}
                   {item.shared > 0 && !item.installed ? tr(', {0} already on disk from another model', gb(item.shared)) : ''}
                   {` · ${item.repo}`}
                 </span>

@@ -4842,6 +4842,7 @@ struct GpuModel {
     bool planSpill(Grab&& grab) {
         kvSpan = contextLimit;
         kvDirect = contextLimit;
+        kvPlanned = contextLimit;
         bool able = growKv && file.arch == "qwen4exp" && indexHeads > 0 && !amdCards && cudaLink().stretchable && headWidth == 256;
         if(kvAuto) kvVram = 0;
         if(kvVram < 0 || kvVram >= contextLimit || !able){

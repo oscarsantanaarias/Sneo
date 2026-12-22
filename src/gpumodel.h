@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <condition_variable>
 #include <psapi.h>
 #include "qwen4.h"
 #include "gpukernels.h"
@@ -438,6 +439,18 @@ struct GpuModel {
     bool timeHelper = false;
     uint64_t helperCalls = 0;
     double helperLimit = 400.0;
+    // las llamadas al driver de la segunda tarjeta van en su propio hilo: a veces el driver no las suelta hasta que la
+    // principal termina, y la principal estaba esperando a este mismo hilo (dos minutos parados y un timeout)
+    std::thread helperHand;
+    std::mutex helperDoor;
+    std::condition_variable helperBell;
+    std::atomic<int> helperJob{0};
+    std::atomic<bool> helperQuit{false};
+    GpuLayer* helperLayer = nullptr;
+    int helperRows = 0;
+    int helperCode = 0;
+    int helperHangs = 0;
+    bool helperStuck = false;
     int helperDelay = 0;
     int hostDelay = 0;
     uint64_t coldExperts = 0;
@@ -1069,7 +1082,65 @@ struct GpuModel {
         return perLayer;
     }
 
+    void helperLoop() {
+        CudaLink& cu = cudaLink();
+        while(true){
+            auto idle = std::chrono::steady_clock::now();
+            while(helperJob.load(std::memory_order_acquire) != 1 && !helperQuit){
+                // entre capas pasan decimas de ms: solo duerme cuando ya no se esta escribiendo
+                if(since(idle) < 5.0){
+                    _mm_pause();
+                    continue;
+                }
+                std::unique_lock<std::mutex> hold(helperDoor);
+                helperBell.wait(hold, [&]{ return helperJob == 1 || helperQuit; });
+            }
+            if(helperQuit) return;
+            int code = helperLaunch(*helperLayer, helperRows) ? 0 : -1;
+            if(code == 0){
+                cu.setCurrent(helper.context);
+                if(helper.done){
+                    while((code = cudaQueue().eventQuery(helper.done)) == 600 && !helperQuit) _mm_pause();
+                } else code = cu.sync();
+            }
+            helperCode = code;
+            helperJob.store(2, std::memory_order_release);
+        }
+    }
+
+    void helperAsk(GpuLayer& L, int rows) {
+        if(!helperHand.joinable()) helperHand = std::thread([this]{ helperLoop(); });
+        helperLayer = &L;
+        helperRows = rows;
+        {
+            std::lock_guard<std::mutex> hold(helperDoor);
+            helperJob = 1;
+        }
+        helperBell.notify_one();
+        helperCalls++;
+    }
+
+    // una llamada que se quedo colgada ya termino: la segunda tarjeta vuelve a ayudar, a la cuarta vez se queda fuera
+    void helperReturn() {
+        if(!helperStuck || helperJob != 2) return;
+        helperStuck = false;
+        helperJob = 0;
+        if(helperCode == 0 && ++helperHangs < 4) helper.ready = true;
+    }
+
     void closeHelper() {
+        if(helperHand.joinable()){
+            {
+                std::lock_guard<std::mutex> hold(helperDoor);
+                helperQuit = true;
+            }
+            helperBell.notify_one();
+            helperHand.join();
+        }
+        helperQuit = false;
+        helperJob = 0;
+        helperStuck = false;
+        helperHangs = 0;
         CudaLink& cu = cudaLink();
         if(helper.context && cu.setCurrent(helper.context) == 0){
             cu.sync();
@@ -6356,6 +6427,7 @@ struct GpuModel {
         bool batch = relayRows > 1 && n > 1;
         int rows = 0;
         std::vector<char> aside;
+        helperReturn();
         if(helper.ready && !L.help.empty() && (n == 1 || batch)){
             aside.assign(cpuRows, 0);
             for(int c = 0; c < cpuRows && rows < helper.capacity; c++){
@@ -6371,18 +6443,7 @@ struct GpuModel {
                 rows++;
             }
         }
-        auto launchClock = std::chrono::steady_clock::now();
-        bool launched = rows == 0 || helperLaunch(L, rows);
-        if(rows > 0){
-            helperLaunchMs += since(launchClock);
-            helperCalls++;
-        }
-        if(!launched){
-            helper.problem = helper.name + " stopped taking work, its experts went back to the cpu";
-            helper.ready = false;
-            rows = 0;
-            aside.clear();
-        }
+        if(rows > 0) helperAsk(L, rows);
         auto cpuClock = std::chrono::steady_clock::now();
         spillCpu(L, n, aside);
         if(rows > 0) helperCpuMs += since(cpuClock);
@@ -6390,32 +6451,19 @@ struct GpuModel {
 
         CudaLink& cu = cudaLink();
         auto clock = std::chrono::steady_clock::now();
-        cu.setCurrent(helper.context);
-        int code = 0;
-        bool late = false;
-        while(helper.done){
-            int state = cudaQueue().eventQuery(helper.done);
-            if(state != 600){
-                code = state;
-                break;
-            }
-            if(since(clock) > helperLimit){
-                late = true;
-                break;
-            }
-            _mm_pause();
-        }
-        if(!helper.done) code = cu.sync();
-        cu.setCurrent(cu.context);
+        while(helperJob.load(std::memory_order_acquire) != 2 && since(clock) < helperLimit) _mm_pause();
         helperWaitMs += since(clock);
-        if(late){
-            helper.problem = helper.name + " took more than " + std::to_string((int)helperLimit) + " ms on one layer, its experts went back to the cpu";
+        if(helperJob.load(std::memory_order_acquire) != 2){
+            helper.problem = helper.name + " took more than " + std::to_string((int)helperLimit) + " ms on one layer, the cpu did its part";
             helper.ready = false;
+            helperStuck = true;
             std::vector<char> rest(cpuRows, 1);
             for(int i = 0; i < rows; i++) rest[helper.where[i]] = 0;
             spillCpu(L, n, rest);
             return;
         }
+        helperJob = 0;
+        int code = helperCode;
         if(code == 0 && (profile || timeHelper) && helper.marks[4]){
             cu.setCurrent(helper.context);
             for(int i = 0; i < 4; i++){

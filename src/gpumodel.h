@@ -5,6 +5,7 @@
 #include "volta.h"
 #include "fp4.h"
 #include "nvtile.h"
+#include "halftile.h"
 #include "hostdot.h"
 #include "pack.h"
 #include "split.h"
@@ -559,6 +560,8 @@ struct GpuModel {
     bool fp4Tensor = false;
     KernelModule fp4Module;
     bool nvTiles = false;
+    bool halfTiles = false;
+    uint64_t hyperParts = 0;
     KernelModule nvTileModule;
     uint64_t fp4Codes = 0, fp4Scales = 0, fp4TokenScale = 0;
     bool lazyContext = false;
@@ -1381,7 +1384,10 @@ struct GpuModel {
             + "\n#define EXACT_MIX " + std::string(exactMix ? "1" : "0")
             + "\n#define SILU_NORM " + std::string(file.arch != "qwen4exp" ? "1" : "0") + "\n";
         loadSay("Building the GPU kernels");
-        if(!buildModule(sizes + quantKernelSource + modelKernelSource + (voltaAttention ? voltaKernelSource : ""), module)){
+        char halfText[8] = {};
+        GetEnvironmentVariableA("SNEO_HALF_TILES", halfText, sizeof(halfText));
+        halfTiles = file.arch == "qwen4exp" && !legacy && !amdCards && !voltaAttention && cudaLink().major >= 8 && hcRank % 64 == 0 && hcWidth % 512 == 0 && halfText[0] != '0';
+        if(!buildModule(sizes + quantKernelSource + modelKernelSource + (halfTiles ? halfTileSource : "") + (voltaAttention ? voltaKernelSource : ""), module)){
             problem = "kernel build failed: " + module.log;
             return false;
         }
@@ -2084,6 +2090,8 @@ struct GpuModel {
         shared = grab(T * hidden * 4);
         moeOut = grab(T * hidden * 8);
         splitScratch = grab(4ULL << 20);
+        if(halfTiles) hyperParts = grab(8 * 8 * 512 * 4);
+        if(!hyperParts) halfTiles = false;
         bool blasWanted = useBlas && streamPrefill && !legacy && !dense && blasLink().ready;
         if(blasWanted){
             uint64_t widest = hcWidth;
@@ -3320,6 +3328,10 @@ struct GpuModel {
         PackedInput& a = packs[slot];
         PackedInput b = fine && residual ? fines[slot] : PackedInput();
         bool known = m.type == 18 || m.type == 11 || m.type == 12 || m.type == 13 || m.type == 14 || m.type == 20 || m.type == 21 || m.type == 23 || m.type == 42 || m.type == 7 || m.type == 8;
+        if(halfTiles && n <= 8 && fine && !exact && m.type >= 12 && m.type <= 14 && m.cols % 256 == 0){
+            go(("tileRows" + std::to_string(m.type)).c_str(), (unsigned int)((m.rows + 15) / 16), 1, 256, 1, m.data, m.stride, input, output, m.rows, m.cols, n, tables);
+            return;
+        }
         // de 2 a 16 tokens con los nucleos tensoriales: cada pedazo de tokens se lee una vez para 16 filas de pesos
         // Q8_0 no entra: en matrices de 6 MB va a 333-367 GB/s contra 461-599 de dos filas por warp
         if(fewMma && known && m.type != 8 && n >= fewMmaFrom && n <= 16 && fine && !exact && !legacy && !amdCards && m.cols % 32 == 0){
@@ -3464,6 +3476,11 @@ struct GpuModel {
         else go("streamNorm", (unsigned int)(n * hcCount), 1, 256, 1, R, norm, xn);
         bool fused = fusedMix && n <= fewRows && hcCount == 4 && hcRank >= 32 && hcRank % 8 == 0 && hcWidth % 8 == 0 && inject
             && down.type == 30 && up.type == 30 && inject->type == 30 && down.rows == hcRank && inject->rows == hcCount && up.rows == hcWidth;
+        if(fused && halfTiles && n >= 4 && n <= 8 && hcRank + hcCount <= 512){
+            go("hyperDown", (unsigned int)((hcRank + hcCount + 15) / 16), 8, 256, 1, down.data, inject->data, down.stride, hcRank, hcRank + hcCount, xn, hcWidth, n, hyperParts);
+            go("hyperUp", (unsigned int)((hidden + 31) / 32), 1, 256, 1, up.data, up.stride, hyperParts, xn, out, injected, hcCount, n);
+            return;
+        }
         if(fused){
             std::string pairName = "plainPair" + std::to_string(n);
             std::string mixName = "hcUpMix" + std::to_string(n);
@@ -5537,6 +5554,12 @@ struct GpuModel {
         }
         if(nvTiles && same && s.type[0] == 40){
             goShared(8 * cols, "nvTile", (unsigned int)((rows + 127) / 128), (unsigned int)(s.count * s.per), 256, 1, s, source, inputStride, rows, cols);
+            return;
+        }
+        // la bajada siempre gana con los tensor cores; gate y up solo en los formatos que se abren con pocas cuentas
+        if(halfTiles && same && cols % 256 == 0 && (s.type[0] == 12 || ((s.type[0] == 18 || s.type[0] == 21 || s.type[0] == 23) && !s.input[0]) || (s.type[0] == 23 && s.per >= 4 * expertsUsed))){
+            int entries = s.type[0] == 21 ? 512 : s.type[0] == 18 ? 256 : 0;
+            goShared(4 * entries + 8 * cols + 8 * 16 * 9 * 16, ("tileTeam" + std::to_string(s.type[0])).c_str(), (unsigned int)((rows + 127) / 128), (unsigned int)(s.count * s.per), 256, 1, s, source, inputStride, rows, cols, tables);
             return;
         }
         int four = (int)((4 * widest + 31) / 16 * 16), two = (int)((2 * widest + 31) / 16 * 16);

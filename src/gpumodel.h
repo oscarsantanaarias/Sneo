@@ -3304,7 +3304,7 @@ struct GpuModel {
         PackedInput& a = packs[slot];
         PackedInput b = fine && residual ? fines[slot] : PackedInput();
         bool known = m.type == 18 || m.type == 11 || m.type == 12 || m.type == 13 || m.type == 14 || m.type == 20 || m.type == 21 || m.type == 23 || m.type == 42 || m.type == 7 || m.type == 8;
-        if(halfTiles && n <= 8 && fine && !exact && m.type >= 12 && m.type <= 14 && m.cols % 256 == 0){
+        if(halfTiles && n <= 8 && fine && !exact && ((m.type >= 12 && m.type <= 14) || (m.type == 8 && n >= 3)) && m.cols % 256 == 0){
             go(("tileRows" + std::to_string(m.type)).c_str(), (unsigned int)((m.rows + 15) / 16), 1, 256, 1, m.data, m.stride, input, output, m.rows, m.cols, n, tables);
             return;
         }

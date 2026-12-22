@@ -284,7 +284,7 @@ struct GpuModel {
     uint64_t planWidth = 0;
     int coldRoutes = 256;
     int coldRows = 3072;
-    std::vector<std::vector<int>> coldPlan;
+    bool coldOpen = false;
     uint64_t hostExpertRows = 0, hostXRows = 0;
     double coldMs = 0;
     uint64_t coldRouted = 0;
@@ -575,10 +575,16 @@ struct GpuModel {
         int layer;
         int first;
         int count;
+        int side = -1;
     };
+    std::vector<int> freeSides;
+    std::vector<float> chatTally;
+    double chatRows = 0;
+    double sureUse = 20.0;
+    double coldRowMs = 0.05;
+    double coldShare = 0.8;
     std::vector<std::vector<int>> streamPlan;
     std::vector<Piece> streamPieces;
-    size_t streamIssued = 0;
     size_t streamDone = 0;
     uint64_t moeOut = 0;
     uint64_t splitScratch = 0;
@@ -3277,6 +3283,17 @@ struct GpuModel {
                 ? phase + " " + name + " " + std::to_string(rows) + "x" + std::to_string(n) + "x" + std::to_string(cols)
                 : phase + " " + name;
             cudaQueue().eventRecord(marks[markUsed].second.first, stream);
+        }
+        // cublas suma en f32, que las tarjetas de juegos traen a la mitad: el kernel propio gana cuando llena la tarjeta
+        unsigned int tall = (unsigned int)((rows + 127) / 128), wide = (unsigned int)((n + 127) / 128);
+        void* quick = halfTiles && kind == 2 && keep == 0.0f && weightStride == cols && outputStride == rows && cols % 32 == 0 && tall * wide >= 128 ? kernelFunction(module, "quickMatrix") : nullptr;
+        if(quick){
+            void* args[] = {&weights, &input, &output, &rows, &n, &cols};
+            int launched = cudaLink().launch(quick, std::min(tall, wide), std::max(tall, wide), 1, 256, 1, 1, 0, stream, args, nullptr);
+            if(launched != 0 && !failed) launchProblem = std::string(name) + " (" + std::to_string(launched) + ")";
+            if(launched != 0) failed = true;
+            if(profile) cudaQueue().eventRecord(marks[markUsed++].second.second, stream);
+            return;
         }
         float one = 1.0f;
         int code = blasLink().gemm(blas, 1, 0, rows, n, cols, &one, (const void*)weights, kind, weightStride, (const void*)input, kind, cols, &keep, (void*)output, 0, outputStride, 68, -1);
@@ -6744,10 +6761,16 @@ struct GpuModel {
         go(tiled(L.expertDown.type, wide, fineValues).c_str(), (hidden + rowTile(L.expertDown.type, wide, fineValues) - 1) / rowTile(L.expertDown.type, wide, fineValues), (unsigned int)(b.groups * tiles), threads, 1, (int)L.expertDown.type, down, L.expertDown.stride, downBytes, slotOnGpu + shift, startOnGpu + shift, countOnGpu + shift, none, c.values - values, c.scales - scales, c.sums - scales, fineValues, fineScales, fineSums, moeOut, hidden, expertWidth, 0, tiles, inputOnGpu, weightOnGpu, moeOut, tables);
     }
 
-    void issuePiece() {
+    // manda la siguiente pieza si hay lugar: las capas que siguen dejan siempre un lado libre, para lo que falte en la actual
+    bool issuePiece(int current) {
+        size_t at = streamDone;
+        while(at < streamPieces.size() && streamPieces[at].side >= 0) at++;
+        if(at >= streamPieces.size() || freeSides.size() < (streamPieces[at].layer == current ? 1u : 2u)) return false;
         CudaQueue& queue = cudaQueue();
-        const Piece& piece = streamPieces[streamIssued];
-        int side = (int)(streamIssued % stageSides);
+        Piece& piece = streamPieces[at];
+        int side = freeSides.front();
+        freeSides.erase(freeSides.begin());
+        piece.side = side;
         int layer = piece.layer;
         GpuLayer& L = layers[layer];
         const Matrix* parts[3] = {&L.expertGate, &L.expertUp, &L.expertDown};
@@ -6815,10 +6838,9 @@ struct GpuModel {
         }
         queue.eventRecord(moved[side], copyStream);
         if(flushQueue) queue.query(copyStream);
-        streamIssued++;
         streamMs += since(clock);
-        if(!readAheadCold || streamIssued >= streamPieces.size()) return;
-        const Piece& next = streamPieces[streamIssued];
+        if(!readAheadCold || at + 1 >= streamPieces.size()) return true;
+        const Piece& next = streamPieces[at + 1];
         GpuLayer& N = layers[next.layer];
         const Matrix* nextParts[3] = {&N.expertGate, &N.expertUp, &N.expertDown};
         std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
@@ -6831,35 +6853,66 @@ struct GpuModel {
             }
         }
         if(!ranges.empty()) PrefetchVirtualMemory(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
+        return true;
     }
 
-    // con nucleos tensoriales la tarjeta lee un experto antes de que la cpu termine sus filas: solo le quedan los de muy pocas
-    int coldBudget(int m) const {
-        return legacy || !blas ? coldRoutes : std::min(coldRoutes, m <= 512 ? 48 : 16);
-    }
-
-    std::vector<int> coldPick(int l, int m) {
-        double budget = coldBudget(m);
+    // expertos que no estan en la tarjeta y que esta lectura va a usar casi seguro: cuenta lo que ya se uso en el chat y el calor
+    std::vector<int> likelyPick(int l, int m) {
         GpuLayer& L = layers[l];
-        std::vector<std::pair<double, int>> order;
+        std::vector<double> warmth(expertCount);
         double total = 0.0;
         for(int e = 0; e < expertCount; e++){
             size_t id = (size_t)l * expertCount + e;
-            double h = 1.0 + (id < heat.size() ? (double)heat[id] : 0.0) + (id < learned.size() ? (double)learned[id] : 0.0);
-            total += h;
-            if(L.slot[e] < 0 && L.warm[e] >= 0) order.push_back({h, e});
+            warmth[e] = 1.0 + (id < heat.size() ? (double)heat[id] : 0.0) + (id < learned.size() ? (double)learned[id] : 0.0);
+            total += warmth[e];
         }
-        std::sort(order.begin(), order.end());
         std::vector<int> picked;
-        double expected = 0.0, scale = (double)m * expertsUsed / total;
-        for(const auto& o : order){
-            double routes = o.first * scale;
-            if(expected + routes > budget) break;
-            expected += routes;
-            picked.push_back(o.second);
+        double share = chatRows > 0 ? 0.25 : 1.0;
+        for(int e = 0; e < expertCount; e++){
+            if(L.slot[e] >= 0) continue;
+            double uses = share * warmth[e] * m * expertsUsed / total;
+            if(chatRows > 0) uses += (1.0 - share) * chatTally[(size_t)l * expertCount + e] * m / chatRows;
+            if(uses >= sureUse) picked.push_back(e);
         }
-        std::sort(picked.begin(), picked.end());
         return picked;
+    }
+
+    // con las rutas ya sabidas: los de menos filas quedan en la cpu mientras los demas viajan, y los que nadie pidio no se mandan
+    std::vector<int> sendLate(GpuLayer& L, int layer, int m, bool coldOn) {
+        std::vector<int>& plan = streamPlan[layer];
+        std::vector<char> planned(expertCount, 0);
+        for(int e : plan) planned[e] = 1;
+        std::vector<int> late, cold;
+        for(int e = 0; e < expertCount; e++){
+            if(expertTally[e] && L.slot[e] < 0 && !planned[e]) late.push_back(e);
+        }
+        if(coldOn){
+            std::vector<int> order;
+            for(int e : late) if(L.warm[e] >= 0) order.push_back(e);
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b){ return expertTally[a] < expertTally[b]; });
+            // la cpu toma solo lo que termina en ese viaje, unos 22 GB por segundo: con una mas lenta le tocan menos
+            double trip = L.slice / 22.0e6, left = coldShare * trip * (late.size() + plan.size());
+            for(int e : order){
+                left -= expertTally[e] * coldRowMs + coldShare * trip;
+                if(left < 0 || (int)cold.size() * 2 >= expertCount) break;
+                cold.push_back(e);
+            }
+            std::sort(cold.begin(), cold.end());
+            late.erase(std::remove_if(late.begin(), late.end(), [&](int e){ return std::binary_search(cold.begin(), cold.end(), e); }), late.end());
+        }
+        if(!late.empty() && !ring[0]){
+            problem = "an expert outside the stream plan was routed";
+            failed = true;
+            return cold;
+        }
+        size_t at = streamDone;
+        while(at < streamPieces.size() && streamPieces[at].layer == layer) at++;
+        std::vector<Piece> pieces;
+        for(int from = 0; from < (int)late.size(); from += stageSlots) pieces.push_back({layer, (int)plan.size() + from, std::min(stageSlots, (int)late.size() - from)});
+        streamPieces.insert(streamPieces.begin() + at, pieces.begin(), pieces.end());
+        plan.insert(plan.end(), late.begin(), late.end());
+        while(!failed && issuePiece(layer)) {}
+        return cold;
     }
 
     void coldCompute(GpuLayer& L, int layer, const std::vector<int>& expertOf, const std::vector<int>& tokenOf, const float* rowsIn, float* rowsOut) {
@@ -6907,7 +6960,7 @@ struct GpuModel {
         int routes = m * expertsUsed;
         // antes de sharedAll: con wideHead la salida del experto compartido se escribe encima de x
         if(fp4Tensor) go("fp4Pack", (unsigned int)m, 1, 256, 1, x, fp4Codes, fp4Scales, fp4TokenScale, hidden);
-        bool coldOn = layer < (int)coldPlan.size() && !coldPlan[layer].empty();
+        bool coldOn = coldOpen && L.warmHost[0] && L.warmHost[1] && L.warmHost[2];
         if(coldOn && queue.copyDown(hostExpertOut, x, (size_t)m * hidden * 4, stream) != 0) failed = true;
         go("copyWords", (unsigned int)((routes + 255) / 256), 1, 256, 1, routeIds, mappedIds, routes);
         go("copyWords", (unsigned int)((routes + 255) / 256), 1, 256, 1, routeWeights, mappedWeights, routes);
@@ -6940,25 +6993,20 @@ struct GpuModel {
             expertTally[e]++;
         }
 
+        std::vector<int> coldList = sendLate(L, layer, m, coldOn);
+        for(int e = 0; e < expertCount; e++) chatTally[(size_t)layer * expertCount + e] += expertTally[e];
         std::vector<char> inPlan(expertCount, 0);
         for(int e : streamPlan[layer]) inPlan[e] = 1;
-        std::vector<char> inCold(expertCount, 0);
-        if(coldOn) for(int e : coldPlan[layer]) inCold[e] = 1;
         std::vector<int> kept, fetched;
         int cursor = 0, streamed = 0;
         for(int e = 0; e < expertCount; e++){
-            if(!expertTally[e] || L.slot[e] < 0 || inPlan[e] || inCold[e]) continue;
+            if(!expertTally[e] || L.slot[e] < 0 || inPlan[e]) continue;
             expertBegin[e] = cursor;
             kept.push_back(e);
             cursor += expertTally[e];
         }
         int keptRows = cursor;
-        for(int e = 0; e < expertCount; e++){
-            if(expertTally[e] && L.slot[e] < 0 && !inPlan[e] && !inCold[e]){
-                problem = "an expert outside the stream plan was routed";
-                failed = true;
-            }
-            if(!inPlan[e]) continue;
+        for(int e : streamPlan[layer]){
             expertBegin[e] = cursor;
             fetched.push_back(e);
             cursor += expertTally[e];
@@ -6966,12 +7014,10 @@ struct GpuModel {
         }
         int coldStart = cursor;
         std::vector<int> coldExpert;
-        if(coldOn){
-            for(int e : coldPlan[layer]){
-                expertBegin[e] = cursor;
-                cursor += expertTally[e];
-                coldExpert.insert(coldExpert.end(), expertTally[e], e);
-            }
+        for(int e : coldList){
+            expertBegin[e] = cursor;
+            cursor += expertTally[e];
+            coldExpert.insert(coldExpert.end(), expertTally[e], e);
         }
         for(int i = 0; i < routes; i++){
             int a = expertBegin[hostIds[i]]++;
@@ -7042,8 +7088,14 @@ struct GpuModel {
         };
         size_t layerStart = streamDone;
         while(streamDone < streamPieces.size() && streamPieces[streamDone].layer == layer){
-            const Piece& piece = streamPieces[streamDone];
-            int side = (int)(streamDone % stageSides);
+            while(!failed && streamPieces[streamDone].side < 0 && issuePiece(layer)) {}
+            const Piece piece = streamPieces[streamDone];
+            int side = piece.side;
+            if(side < 0){
+                problem = "an expert of the prompt could not be sent to the card";
+                failed = true;
+                break;
+            }
             // Fill a pending DMA gap with resident experts before blocking the compute stream.
             if(!keptDone && (streamDone - layerStart == (size_t)stageSides ||
                 (queue.eventQuery && queue.eventQuery(moved[side]) != 0))) runKept();
@@ -7072,10 +7124,11 @@ struct GpuModel {
             queue.eventRecord(stageFree[side], stream);
             if(flushQueue) queue.query(stream);
             streamDone++;
-            if(streamIssued < streamPieces.size()) issuePiece();
+            freeSides.push_back(side);
+            while(!failed && issuePiece(layer)) {}
         }
         if(!keptDone) runKept();
-        if(coldOn && !coldExpert.empty()){
+        if(!coldExpert.empty()){
             if(flushQueue) queue.query(stream);
             auto coldClock = std::chrono::steady_clock::now();
             int total = (int)coldExpert.size();
@@ -7093,7 +7146,9 @@ struct GpuModel {
                     tokenOut[i] = input[a];
                     weightOut[i] = weight[a];
                 }
+                auto begun = std::chrono::steady_clock::now();
                 coldCompute(L, layer, expertOf, tokenOf, hostExpertOut, rowsOut);
+                coldRowMs += 0.1 * (since(begun) / part - coldRowMs);
                 go("addRows", (unsigned int)((hidden + 255) / 256), (unsigned int)part, 256, 1, moeOut, mappedExpertOut + 4ULL * m * hidden, mappedX, mappedX + 4ULL * room, part);
             }
             coldMs += since(coldClock);
@@ -7159,21 +7214,16 @@ struct GpuModel {
         exchangeHold = true;
         streamPlan.assign(layers.size(), {});
         streamPieces.clear();
-        streamIssued = 0;
         streamDone = 0;
-        coldPlan.assign(layers.size(), {});
-        bool cold = coldRoutes > 0 && m > std::min(chunk, promptRelay) && m <= coldRows && !remote && hostX && hostExpertOut && (uint64_t)m < hostExpertRows;
+        freeSides.clear();
+        for(int i = 0; i < stageSides; i++) freeSides.push_back(i);
+        chatTally.resize(layers.size() * expertCount, 0.0f);
+        coldOpen = coldRoutes > 0 && m > std::min(chunk, promptRelay) && m <= coldRows && !remote && hostX && hostExpertOut && (uint64_t)m < hostExpertRows;
         for(int l = firstLayer; l < endLayer && ring[0]; l++){
-            GpuLayer& L = layers[l];
-            if(cold && L.warmHost[0] && L.warmHost[1] && L.warmHost[2]) coldPlan[l] = coldPick(l, m);
-            std::vector<char> skip(expertCount, 0);
-            for(int e : coldPlan[l]) skip[e] = 1;
-            for(int e = 0; e < expertCount; e++){
-                if(L.slot[e] < 0 && !skip[e]) streamPlan[l].push_back(e);
-            }
+            streamPlan[l] = likelyPick(l, m);
             for(int at = 0; at < (int)streamPlan[l].size(); at += stageSlots) streamPieces.push_back({l, at, std::min(stageSlots, (int)streamPlan[l].size() - at)});
         }
-        while(streamIssued < streamPieces.size() && streamIssued < (size_t)stageSides) issuePiece();
+        while(!failed && issuePiece(firstLayer)) {}
         wideHead = blas != nullptr && (uint64_t)m * (2 * hidden * 2 + expertCount * 4) <= (uint64_t)superLimit * hidden * 8;
         for(int l = firstLayer; l < endLayer; l++){
             GpuLayer& L = layers[l];
@@ -7220,7 +7270,9 @@ struct GpuModel {
         }
         halved.clear();
         streamPieces.clear();
-        coldPlan.clear();
+        // lo viejo pesa la mitad en cada lectura, asi el chat manda aunque cambie de tema
+        for(float& c : chatTally) c *= 0.5f;
+        chatRows = 0.5 * (chatRows + m);
         wideHead = false;
         liftHold = lifts;
         exchangeHold = swaps;

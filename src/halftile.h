@@ -485,4 +485,91 @@ TILE_TEAM(14)
 TILE_TEAM(18)
 TILE_TEAM(21)
 TILE_TEAM(23)
+
+// producto de matrices en media precision para leer: los tensor cores suman unas pocas veces en f16, donde la tarjeta
+// va al doble que sumando en f32, y cada par de pasos se pasa a f32 para no perder precision
+__device__ __forceinline__ void quickMma(u32* h, const u32* a, const u32* b) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};" : "+r"(h[0]), "+r"(h[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+}
+__device__ __forceinline__ void openPair(float& x, float& y, u32 h) {
+#if __CUDA_ARCH__ >= 800
+    asm("{.reg .b16 l, m; mov.b32 {l, m}, %2; cvt.f32.f16 %0, l; cvt.f32.f16 %1, m;}" : "=f"(x), "=f"(y) : "r"(h));
+#endif
+}
+__device__ __forceinline__ int quickCell(int row, int cell) { return row * 64 + (((cell ^ (row >> 1)) & 3) << 4); }
+
+// un bloque hace 128 filas x 128 tokens: 8 warps de 64 filas x 32 tokens
+extern "C" __global__ void __launch_bounds__(256, 2) quickMatrix(const u32* weights, const u32* input, float* output, int rows, int count, int cols) {
+    const int ACROSS = 4, TALL = 128, WIDE = 128;
+    __shared__ __align__(16) u8 room[2][(TALL + WIDE) * 64];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
+    int tall = (rows + TALL - 1) / TALL, wide = (count + WIDE - 1) / WIDE;
+    // los bloques vecinos comparten el lado mas largo, asi casi todo sale de la cache de la tarjeta
+    int row0 = (tall <= wide ? blockIdx.x : blockIdx.y) * TALL, token0 = (tall <= wide ? blockIdx.y : blockIdx.x) * WIDE;
+    int mineRow = (warp / ACROSS) * 64, mineToken = (warp % ACROSS) * 32;
+    auto issue = [&](int k, int st) {
+        #pragma unroll
+        for(int i = tid; i < (TALL + WIDE) * 4; i += 256){
+            int r = i >> 2, cell = i & 3;
+            bool left = r < TALL;
+            int at = left ? row0 + r : token0 + r - TALL;
+            bool real = at < (left ? rows : count);
+            copyAsync(room[st] + quickCell(r, cell), (const u8*)(left ? weights : input) + (real ? (u64)at * cols * 2 + k * 2 + cell * 16 : 0), real);
+        }
+        copyCommit();
+    };
+    float sum[4][4][4];
+    #pragma unroll
+    for(int i = 0; i < 64; i++) sum[i >> 4][(i >> 2) & 3][i & 3] = 0.0f;
+    u32 part[4][4][2];
+    #pragma unroll
+    for(int i = 0; i < 32; i++) part[i >> 3][(i >> 1) & 3][i & 1] = 0;
+    issue(0, 0);
+    for(int k = 0; k < cols; k += 32){
+        int st = (k >> 5) & 1;
+        if(k + 32 < cols) issue(k + 32, st ^ 1);
+        if(k + 32 < cols) copyWaitOne(); else copyWaitAll();
+        __syncthreads();
+        // una sola direccion por celda: las filas de cada cuadro quedan a distancias fijas
+        const u8* left[4];
+        const u8* right[4];
+        #pragma unroll
+        for(int c = 0; c < 4; c++){
+            left[c] = room[st] + mineRow * 64 + quickCell(gid, c) + 4 * tig;
+            right[c] = room[st] + (TALL + mineToken) * 64 + quickCell(gid, c) + 4 * tig;
+        }
+        #pragma unroll
+        for(int kk = 0; kk < 2; kk++){
+            u32 b[4][2];
+            #pragma unroll
+            for(int i = 0; i < 4; i++){ b[i][0] = *(const u32*)(right[2 * kk] + i * 512); b[i][1] = *(const u32*)(right[2 * kk + 1] + i * 512); }
+            #pragma unroll
+            for(int i = 0; i < 4; i++){
+                u32 a[4] = {*(const u32*)(left[2 * kk] + i * 1024), *(const u32*)(left[2 * kk] + i * 1024 + 512), *(const u32*)(left[2 * kk + 1] + i * 1024), *(const u32*)(left[2 * kk + 1] + i * 1024 + 512)};
+                #pragma unroll
+                for(int j = 0; j < 4; j++) quickMma(part[i][j], a, b[j]);
+            }
+        }
+        if(st == 1 || k + 32 >= cols){
+            #pragma unroll
+            for(int i = 0; i < 32; i++){
+                float x = 0.0f, y = 0.0f;
+                openPair(x, y, part[i >> 3][(i >> 1) & 3][i & 1]);
+                sum[i >> 3][(i >> 1) & 3][2 * (i & 1)] += x;
+                sum[i >> 3][(i >> 1) & 3][2 * (i & 1) + 1] += y;
+                part[i >> 3][(i >> 1) & 3][i & 1] = 0;
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for(int i = 0; i < 32; i++){
+        int r = row0 + mineRow + (i >> 3) * 16 + (i & 1) * 8 + gid, t = token0 + mineToken + ((i >> 1) & 3) * 8 + 2 * tig;
+        if(r >= rows) continue;
+        if(t < count) output[(u64)t * rows + r] = sum[i >> 3][(i >> 1) & 3][2 * (i & 1)];
+        if(t + 1 < count) output[(u64)(t + 1) * rows + r] = sum[i >> 3][(i >> 1) & 3][2 * (i & 1) + 1];
+    }
+}
 )";

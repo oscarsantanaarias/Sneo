@@ -35,6 +35,21 @@ The time to check 8 tokens at once, on the card alone, went from 19.8 to 16.0 ms
 
 **To use it**, put the DFlash 2 file for Qwen4 35B-A3B (a GGUF whose name starts with `dflash`) beside the model or in an `MTP` folder next to it. Sneo picks it over the MTP draft, prints `draft layer: block of 8` when it loads and falls back to the MTP draft if the file does not match the model. It needs an RTX 30 card or newer and the Q8_0 version of the draft. It has not been measured on Linux or on RTX 40 and 50 cards.
 
+### Faster reading for agents
+
+An agent adds a few hundred or a few thousand tokens at a time: a file, a search, the output of a command. Those short pieces now read faster, above all with Flash-Next.
+
+| One RTX 3090, tokens per second | Before | Now | Change |
+|---|---:|---:|---:|
+| Flash-Next GSQ-RCO IQ3_S, 12 short pieces | 955 | **1,398** | **+46%** |
+| Qwen4 35B-A3B UD-IQ3_S, 12 short pieces | 4,660 | **4,788** | +3% |
+| Qwen4 35B-A3B UD-IQ3_S, one 54,000-token prompt | 5,297 | **5,540** | +5% |
+
+- **Flash-Next** does not fit in 24 GB, so part of its experts travel from RAM to the card while it reads. Sneo used to send every expert the block might need. Now it sends first the ones that are almost always used and the rest only when the block asks for them.
+- **Qwen4 IQ3_S** fits whole on the card, so it only gains from the new half precision matrix kernel, which adds in FP16 and widens to FP32 every 64 products.
+- Writing speed did not change. In a recall test both models found 24 of 24 facts, the same as before.
+- The short pieces run from about 300 to 4,000 tokens, sent one after another in the same chat. Windows, vision off, temperature 0.6. Linux has not been measured.
+
 ## December 21, 2026 • Inference update
 
 ### Qwen3.8 Flash-Next IQ3_S — choosing a draft

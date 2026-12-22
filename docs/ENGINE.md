@@ -87,6 +87,11 @@ A PC in the pool with an NVIDIA GPU can take the first layers of the model. The 
 | `speculate` | draft and verify several tokens per step (on by default) |
 | `draftLength` | most drafts per step, 1 to 4 (default 3; the verify pass checks one token more) |
 | `draftSure` | probability a draft needs to be proposed (default 0.6) |
+| `contextVram` | tokens of context kept in video memory, `-1` (default) keeps all of them, `-2` grows in video memory up to `contextTopGb` and continues in RAM; the rest goes to RAM. The first 4096 tokens and a working area always stay in video memory. Only Qwen4 and Qwen3.8 Flash Next |
+| `contextRam` | tokens of context kept in RAM after `contextVram`, `-1` (default) takes all the rest; what does not fit, or everything after the RAM runs low, goes to a temporary file in the `context` folder next to the engine |
+| `contextTopGb` | GB in use on the card at which the context starts to continue in RAM with `contextVram` `-2`, `0` (default) waits until the card is full |
+| `contextIndex` | `vram` (default) or `ram`, where the index that finds the useful tokens lives; `ram` is slower |
+| `cpuUse` | `full` (default) keeps the CPU threads awake between layers, the fastest; `saver` lets them sleep and frees most of the CPU |
 | `slots` | ordered memory limits per machine and tier (`gpu`, `ram`, `ssd`) in GB, percent or "keep free" |
 | `model`, `folder` | last model loaded and the folder scanned for models (set from Settings) |
 

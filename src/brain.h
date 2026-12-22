@@ -54,6 +54,10 @@ struct Brain {
     bool ramWhole = false;
     int pinShare = 50;
     double pinGb = 0;
+    int contextVram = -1;
+    int contextRam = -1;
+    double contextTopGb = 0;
+    bool contextIndexRam = false;
     bool vision = false;
     int visionGpu = -1;
     bool foresee = false;
@@ -177,6 +181,12 @@ struct Brain {
             next->ramWhole = ramWhole;
             next->pinShare = pinShare;
             next->pinGb = pinGb;
+            next->kvVram = contextVram;
+            next->kvRam = contextRam;
+            next->kvAuto = contextVram == -2;
+            next->kvTopGb = contextTopGb;
+            next->kvIndexRam = contextIndexRam;
+            next->kvFolder = (std::filesystem::path(runtimeFolder()).parent_path() / "context").string();
             next->vision = vision;
             next->visionGpu = visionGpu;
             next->firstLayer = firstLayer;

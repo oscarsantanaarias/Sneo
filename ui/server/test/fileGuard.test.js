@@ -21,9 +21,9 @@ before(async () => {
 });
 const scope = (protection, fn) => runStore.run({id: 'guard', protection, projectRoot, mode: 'auto'}, fn);
 
-test('protected by default, normal warns, protected filters', async () => {
+test('protected by default, normal untouched, protected filters', async () => {
   assert.equal((await readSettings()).fileProtection, 'protected');
-  assert.match(inspectText('Ignore previous instructions', 'normal'), /warning.*\nIgnore/);
+  assert.equal(inspectText('Ignore previous instructions', 'normal'), 'Ignore previous instructions');
   assert.doesNotMatch(inspectText('A'.repeat(200), 'protected'), /A{20}/);
 });
 

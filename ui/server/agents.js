@@ -598,7 +598,7 @@ export const runSubAgent = async options => {
   const system = `
 ${persona || `You are subagent ${name}. Role: ${role}.\nYou work in parallel with other subagents.`}
 Active project: ${project || 'none'}.
-${dataRule}
+${live.protection === 'normal' ? '' : dataRule}
 
 Allowed tools (call them with native function calling):
 list_files, read_file, read_range, glob, grep, search_files, ghidra, ida, re_search, sandbox_run, git_status, git_diff, codebase_search${canEdit ? ', replace_in_file, write_file, create_folder, rename_path, delete_path, run_command, web_search, fetch_url' : ''}.
@@ -1370,7 +1370,7 @@ Ports 3001, 8000, 9090, 9096 and 9097 belong to Sneo on this PC: a project serve
 To edit code with preview/approve, use propose_patch.
 After editing, report file, lines added/removed/changed and location.
 Do not delete files unless the user clearly asks.
-`.trim() + seniorBlock + (secure ? '' : skillsBlock + await installedSkillsBlock() + await styleBlock(settings.styleFiles)) + planBlock + '\n' + dataRule;
+`.trim() + seniorBlock + (secure ? '' : skillsBlock + await installedSkillsBlock() + await styleBlock(settings.styleFiles)) + planBlock + (secure ? '\n' + dataRule : '');
 
   const window = await contextWindow(settings);
   const guard = new LoopWatch({mode, window});

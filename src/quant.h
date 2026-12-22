@@ -427,6 +427,9 @@ inline float dot(const float* a, const float* b, int n) {
     return total;
 }
 
+// cuanto espera despierto un hilo antes de dormirse: 4000 da la mejor velocidad y ocupa la cpu, 100 la libera
+inline std::atomic<int> idleSpinMicros{4000};
+
 struct ThreadPool {
     std::vector<std::thread> threads;
     std::mutex lock;
@@ -458,7 +461,7 @@ struct ThreadPool {
                 uint64_t seen = 0;
                 while(true){
                     auto idle = std::chrono::steady_clock::now();
-                    while(round.load(std::memory_order_acquire) == seen && std::chrono::steady_clock::now() - idle < std::chrono::milliseconds(4)){
+                    while(round.load(std::memory_order_acquire) == seen && std::chrono::steady_clock::now() - idle < std::chrono::microseconds(idleSpinMicros.load(std::memory_order_relaxed))){
                         for(int spin = 0; spin < 64 && round.load(std::memory_order_acquire) == seen; spin++) _mm_pause();
                     }
                     if(round.load(std::memory_order_acquire) == seen){

@@ -4476,6 +4476,85 @@ extern "C" __global__ void __launch_bounds__(256) indexTiles(const float* iq, co
     }
 }
 
+// el contexto que vive en la ram: cada capa guarda en la vram las celdas que usa y solo trae las nuevas
+// meta: ronda, celdas que faltan, lugares viejos, lugares recientes
+extern "C" __global__ void cellForget(const int* positions, int* place, int* owner, int n) {
+    for(int t = blockIdx.x * blockDim.x + threadIdx.x; t < n; t += gridDim.x * blockDim.x){
+        int p = positions[t], s = place[p];
+        if(s < 0) continue;
+        owner[s] = -1;
+        place[p] = -1;
+    }
+}
+
+extern "C" __global__ void cellMark(const int* cells, const int* positions, int* place, int* used, int* missing, int* meta, int budget, int low, int high) {
+    int t = blockIdx.x, round = meta[0];
+    if(positions[t] + 1 <= budget) return;
+    const int* list = cells + (u64)t * budget;
+    for(int i = threadIdx.x; i < budget; i += blockDim.x){
+        int c = list[i];
+        if(c < low || c >= high) continue;
+        int s = place[c];
+        if(s >= 0) used[s] = round;
+        else if(s == -1 && atomicCAS(&place[c], -1, -2) == -1) missing[atomicAdd(&meta[1], 1)] = c;
+    }
+}
+
+extern "C" __global__ void cellRoom(const int* used, int* room, int* meta, int slots) {
+    int round = meta[0];
+    if(meta[1] == 0) return;
+    for(int s = blockIdx.x * blockDim.x + threadIdx.x; s < slots; s += gridDim.x * blockDim.x){
+        if(used[s] == round) continue;
+        if(used[s] < round - 4) room[atomicAdd(&meta[2], 1)] = s;
+        else room[slots - 1 - atomicAdd(&meta[3], 1)] = s;
+    }
+}
+
+extern "C" __global__ void cellFill(uint4* keys, uint4* keyScales, uint4* values, uint4* valueScales, int* place, int* owner, int* used, const int* missing, const int* room, const int* meta, int slots, int at) {
+    const int wide = KVW / 16, thin = KVW / 128;
+    int i = blockIdx.x * 4 + threadIdx.x / 72, u = threadIdx.x % 72;
+    if(i >= meta[1]) return;
+    int c = missing[i], old = meta[2], recent = meta[3];
+    int s = i < old ? room[i] : i - old < recent ? room[slots - recent + (i - old)] : -1;
+    if(s >= 0){
+        for(int w = u; w < 2 * (wide + thin); w += 72){
+            int k = w;
+            if(k < wide) keys[(u64)(at + s) * wide + k] = keys[(u64)c * wide + k];
+            else if((k -= wide) < thin) keyScales[(u64)(at + s) * thin + k] = keyScales[(u64)c * thin + k];
+            else if((k -= thin) < wide) values[(u64)(at + s) * wide + k] = values[(u64)c * wide + k];
+            else valueScales[(u64)(at + s) * thin + k - wide] = valueScales[(u64)c * thin + k - wide];
+        }
+    }
+    if(u != 0) return;
+    if(s >= 0){
+        if(owner[s] >= 0) place[owner[s]] = -1;
+        owner[s] = c;
+        used[s] = meta[0];
+    }
+    place[c] = s;
+}
+
+extern "C" __global__ void cellSwap(int* cells, const int* positions, const int* place, int budget, int low, int high, int at) {
+    int t = blockIdx.x;
+    if(positions[t] + 1 <= budget) return;
+    int* list = cells + (u64)t * budget;
+    for(int i = threadIdx.x; i < budget; i += blockDim.x){
+        int c = list[i];
+        if(c < low || c >= high) continue;
+        if(!place) list[i] = at + c - low;
+        else if(place[c] >= 0) list[i] = at + place[c];
+    }
+}
+
+extern "C" __global__ void cellNext(int* meta) {
+    meta[0]++;
+    meta[1] = meta[2] = meta[3] = 0;
+}
+
+extern "C" __global__ void cellClear(int* tags, int count) {
+    for(int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) tags[i] = -1;
+}
+
 extern "C" __global__ void selectCells(const float* scores, int* cells, const int* positions, int budget, int stride) {
     __shared__ int hist[256];
     __shared__ int scratch[32];

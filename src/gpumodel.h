@@ -7,6 +7,7 @@
 #include "fp4.h"
 #include "nvtile.h"
 #include "halftile.h"
+inline const std::string& flashKernels();
 #include "hostdot.h"
 #include "pack.h"
 #include "split.h"
@@ -371,6 +372,32 @@ struct GpuModel {
     double frontMs = 0;
     std::string draftPath;
     std::string draftSpare;
+    std::string draftBlock;
+
+    struct FlashLayer {
+        uint64_t norm[2] = {0, 0}, base[2] = {0, 0}, qNorm = 0, kNorm = 0, ring = 0;
+        GpuMatrix conv[2], q, k, v, o, gate, up, down;
+    };
+    struct FlashDraft {
+        bool ready = false;
+        int block = 0, window = 0, heads = 0, groups = 0, wide = 0, mask = 0;
+        int span = 2304, piece = 256;
+        float theta = 0.0f, eps = 0.0f, step = 0.15f, trust = 1.7f;
+        std::vector<int> taps;
+        std::vector<FlashLayer> layers;
+        GpuMatrix join, feature, head;
+        uint64_t joinNorm = 0, outNorm = 0, before = 0, after = 0, names = 0;
+        uint64_t tapRows = 0, rows = 0, where = 0, scores = 0, logits = 0, mapped = 0, work[6] = {0, 0, 0, 0, 0, 0};
+        int* host = nullptr;
+        int pending = 0, pendingAt = 0, skip = 0;
+        std::vector<int> pendingPlace, cell, token, place;
+    } flash;
+    bool loadFlash(const std::string& path);
+    void flashProject(const GpuMatrix& m, uint64_t input, uint64_t output, int n);
+    void flashFlush();
+    void flashMark(int first, const int* places, int n);
+    void flashTap(int l, int n, int shift);
+    std::vector<int> flashPropose(int token, int most);
     std::string vocabPath;
     GpuMatrix draftHead;
     std::vector<int> draftVocab;
@@ -1354,6 +1381,10 @@ struct GpuModel {
             batchFine = false;
             directRows = false;
         }
+        if(!draftBlock.empty() && !legacy){
+            relayLimit = std::max(relayLimit, 8);
+            graphRows = std::max(graphRows, 8);
+        }
         verifyLimit = std::max(verifyLimit, relayLimit);
         // el borrador de sneo es de flash next (512 expertos), los demas modelos usan el que tienen al lado
         if(expertCount != 512 && !draftSpare.empty()) draftPath = draftSpare;
@@ -1381,7 +1412,7 @@ struct GpuModel {
         char halfText[8] = {};
         GetEnvironmentVariableA("SNEO_HALF_TILES", halfText, sizeof(halfText));
         halfTiles = file.arch == "qwen4exp" && !legacy && !amdCards && !voltaAttention && cudaLink().major >= 8 && hcRank % 64 == 0 && hcWidth % 512 == 0 && halfText[0] != '0';
-        if(!buildModule(sizes + quantKernelSource + modelKernelSource + (halfTiles ? halfTileSource : "") + (voltaAttention ? voltaKernelSource : ""), module)){
+        if(!buildModule(sizes + quantKernelSource + modelKernelSource + (halfTiles ? halfTileSource : "") + (halfTiles && !draftBlock.empty() ? flashKernels() : "") + (voltaAttention ? voltaKernelSource : ""), module)){
             problem = "kernel build failed: " + module.log;
             return false;
         }
@@ -2005,6 +2036,14 @@ struct GpuModel {
         if(stopLoading){
             problem = "loading stopped";
             return false;
+        }
+        if(last && halfTiles && !draftBlock.empty()){
+            loadSay("Loading the block draft");
+            if(loadFlash(draftBlock)) draftPath.clear();
+            else {
+                std::cout << "block draft: " << problem << std::endl;
+                problem.clear();
+            }
         }
         if(last && file.arch == "qwen4exp" && !draftPath.empty() && std::filesystem::exists(draftPath)) loadSay("Loading the draft layer");
         if(last && file.arch == "qwen4exp" && !draftPath.empty() && std::filesystem::exists(draftPath) && !loadDraft(draftPath)){
@@ -4508,6 +4547,7 @@ struct GpuModel {
         if(gemma) return gemmaPropose(token, most);
         if(hy4) return hyPropose(token, most);
         if(glm || ink || lfm || muse || nemo) return {};
+        if(flash.ready) return flashPropose(token, most);
         settleTail();
         std::vector<int> drafts;
         if(!drafting || draftPendingAt < 0 || most <= 0) return drafts;
@@ -6572,6 +6612,7 @@ struct GpuModel {
         if(l == 1 && usePle) perLayer(n);
 
         mix(L.hcNorm[0], L.hcDown[0], L.hcUp[0], &L.hcInject[0], stack, n, x, inj, dense && l != firstLayer ? shared : 0);
+        flashTap(l, n, 0);
         if(L.attention) attend(L, n, top);
         else deltaNet(L, n);
         mix(L.hcNorm[1], L.hcDown[1], L.hcUp[1], &L.hcInject[1], stack, n, x, inj, y);
@@ -6587,11 +6628,14 @@ struct GpuModel {
         int widest = 1;
     };
 
+    int crestShift = 0;
+
     void crest(GpuLayer& L, int l, int n, int top) {
         phase = "ple";
         if(l == 1 && usePle) perLayer(n);
         phase = "hc";
         mix(L.hcNorm[0], L.hcDown[0], L.hcUp[0], &L.hcInject[0], stack, n, x, inj);
+        flashTap(l, n, crestShift);
         phase = L.attention ? "attention" : "gdn";
         if(L.attention) attend(L, n, top);
         else deltaNet(L, n);
@@ -7035,7 +7079,9 @@ struct GpuModel {
     }
 
     void superChunk(const std::vector<int>& ids, const std::vector<int>& positions, size_t at, int m) {
+        flashFlush();
         size_t first = tokens.size();
+        flashMark((int)first, positions.data() + at, m);
         tokens.insert(tokens.end(), ids.begin() + at, ids.begin() + at + m);
         auto clock = std::chrono::steady_clock::now();
         pool.run(m, [&](int t){
@@ -7127,6 +7173,7 @@ struct GpuModel {
                 routeWeights += 4ULL * c0 * expertsUsed;
                 positionsOnGpu += 4ULL * c0;
                 mappedPle += 4ULL * c0 * hidden;
+                crestShift = c0;
                 crest(L, l, cn, top);
                 stack = keep[0];
                 x = keep[1];
@@ -7894,7 +7941,9 @@ struct GpuModel {
                 : chunk;
         for(size_t at = settled ? ids.size() : 0; at < ids.size() && !failed && !stopGenerating; at += step){
             n = (int)std::min(ids.size() - at, (size_t)step);
+            flashFlush();
             size_t first = tokens.size();
+            flashMark((int)first, positions.data() + at, n);
             tokens.insert(tokens.end(), ids.begin() + at, ids.begin() + at + n);
 
             auto clock = std::chrono::steady_clock::now();
@@ -8032,5 +8081,6 @@ struct GpuModel {
 #include "glm5run.h"
 #include "inkrun.h"
 #include "lfm3run.h"
+#include "flash.h"
 #include "muse.h"
 #include "nemo.h"

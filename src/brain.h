@@ -141,7 +141,7 @@ struct Brain {
             next->helperFirst = helperFirst;
             next->helperOrdinal = helperGpu;
             next->helperCap = (uint64_t)(helperGb * 1073741824.0);
-            auto findOwnDraft = [&](const std::string& modelPath) -> std::string {
+            auto findOwnDraft = [&](const std::string& modelPath, const std::string& kind = "mtp") -> std::string {
                 std::error_code ec;
                 std::filesystem::path dir = std::filesystem::path(modelPath).parent_path();
                 for(int up = 0; up < 2 && !dir.empty(); up++, dir = dir.parent_path()){
@@ -155,7 +155,7 @@ struct Brain {
                             std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
                             if(lower.size() < 5 || lower.substr(lower.size() - 5) != ".gguf") continue;
                             if(lower == "qwen3.8-flash-next.draft-q2.gguf") continue;
-                            if(lower.find(".draft") != std::string::npos || lower.rfind("mtp", 0) == 0) return entry.path().string();
+                            if((kind == "mtp" && lower.find(".draft") != std::string::npos) || lower.rfind(kind, 0) == 0) return entry.path().string();
                         }
                     }
                 }
@@ -174,6 +174,9 @@ struct Brain {
                 }
                 else if(draftSource == "model") next->draftPath = ownDraft;
                 else next->draftPath = !ownDraft.empty() ? ownDraft : sneoDraft;
+                // SNEO_BLOCK_DRAFT=0 deja el borrador de un token por paso para comparar
+                const char* asked = std::getenv("SNEO_BLOCK_DRAFT");
+                if(!blob && !(asked && *asked == '0')) next->draftBlock = findOwnDraft(path, "dflash");
             }
             next->relayLimit = std::max(2, std::min(33, std::max(draftLength, copyReach) + 1));
             next->graphRows = std::max(5, std::min(9, std::max(draftLength, copyReach) + 1));

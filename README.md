@@ -106,11 +106,24 @@ Sneo drafts several continuations of the text at once as a tree, and Muse checks
 
 Windows, one RTX 3090 24 GB, vision off, temperature 1, up to 700 tokens per answer. Muse answers directly, without a reasoning part, as it does in the app; with reasoning the drafts are right less often and it writes slower. The first eight rows are the slowest and fastest of four runs with different seeds, and the total is the mean of those runs. The long prompt was run twice, and the test without the draft once. Speed depends on the text: code repeats patterns, so more guesses are right than in prose. The first load builds the GPU kernels and can take a minute or two.
 
+**With finer weights.** The [`UD-Q5_K_M`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) file (19.2 GB) has its own fast path on NVIDIA cards from the RTX 20 series on. It uses the same draft as the INT4 file, and the app downloads both. Every value in the file is kept as it is.
+
+| `UD-Q5_K_M` | Tokens per second |
+|---|---:|
+| JSON | 285 |
+| New code | 169 |
+| Explaining | 95 |
+| Prose | 73 |
+| **All four together** | **124** |
+| Reading an 8,085-token prompt | 800 |
+
+One RTX 3090 24 GB on Windows, vision off, temperature 1, three seeds for each kind of text and up to 300 tokens per answer. In this same test INT4 averages 179, so it is still the fastest file. With the draft and a 64K context `UD-Q5_K_M` takes 22.2 GB of video memory. Other files with `Q4_K`, `Q5_K` and `Q6_K` weights use the same path, but only this one has been measured.
+
 ### Experimental model support
 
 | Model | Current status |
 |---|---|
-| Muse Glimmer 1.5 | CUDA text generation with INT4 Tensor Cores for uniform `Q4_K` files and tree drafts with DFlash 2: **225 tok/s** on average over eight tasks at temperature 1 with `INT4-Q4_K`. Other quantizations run on the standard path. |
+| Muse Glimmer 1.5 | CUDA text generation with INT4 Tensor Cores for uniform `Q4_K` files and tree drafts with DFlash 2: **225 tok/s** on average over eight tasks at temperature 1 with `INT4-Q4_K`. Files with `Q4_K`, `Q5_K` and `Q6_K` weights have their own fast path on NVIDIA cards: **124 tok/s** with `UD-Q5_K_M` over four tasks. Other quantizations run on the standard path. |
 | Mistral 5 Nano / NemoChonk Nano 95B-A7B Preview | Text generation on one card with the most used experts in video memory and the rest in pinned RAM: **84 to 90 tok/s** on new text and about **156 tok/s** when it rewrites a file from the chat, at temperature 1 with the 41.4 GB UD-IQ3_XXS file on an RTX 3090 24 GB with 96 GB of RAM. Context up to 131,072 tokens, tried with chats of up to 20,700. It can call tools, reuses the chat between steps and copies repeated text as a draft. Long prompts read at about **1,200 to 1,340 tok/s**, measured with 6,318 and 16,384 tokens; it was 326 before. |
 | DeepSeek V4.1 Flash | GGUF inspection and shard validation. Native inference and performance work are still in progress. No generation benchmark yet. |
 | ERNIE 5.5 Flash | GGUF inspection and shard validation only. Generation is pending. |
@@ -152,6 +165,7 @@ Windows, one RTX 3090 24 GB, vision off, temperature 1, up to 700 tokens per ans
 | Inkling-2-Mini UD-Q4_K_XL (preview) | Thinking Machines, 128 experts, 26B with 2.7B active | 16 GB | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), see [Inkling-2-Mini](#inkling-2-mini-preview) |
 | Mistral 5 Nano NemoChonk 95B-A7B UD-IQ3_XXS | 512 experts | 41 GB | [unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF), its UD-Q3_K_XL, UD-Q4_K_XL and UD-Q8_K_XL files are in the app too |
 | Muse Glimmer 1.5 30B INT4-Q4_K | Dense | 16 GB | [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF), its draft comes along |
+| Muse Glimmer 1.5 30B UD-Q5_K_M | Dense, finer weights | 19 GB | [unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF), slower than INT4, its draft comes along |
 
 The same models as GGUF files from Hugging Face load too, and so do other quantizations of them, as long as their tensors are of these types: IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q2_0, Q4_K, Q5_K, Q5_1, Q6_K, Q8_0, NVFP4, MXFP4, F16, BF16 and F32 (for example the usual Q4_K_M, Q5_K_M, Q6_K and Q8_0 files, and the NVFP4 ones that keep a scale per expert).
 

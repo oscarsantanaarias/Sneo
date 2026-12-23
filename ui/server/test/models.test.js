@@ -51,7 +51,7 @@ test('the store lists only the NemoChonk and Muse files the engine reads', async
   const gb = 1024 ** 3;
   const trees = {
     'unsloth/NemoChonk': ['NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf', 'NemoChonk-Nano-95B-A7B-Preview-UD-IQ3_XXS.gguf', 'UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf'].map(name => file(name, 40 * gb)),
-    'unsloth/Muse': [file('Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf', 13 * gb), file('Muse-Glimmer-1.5-30B-Q8_0.gguf', 29 * gb), file('Muse-Glimmer-1.5-30B-NVFP4.gguf', 16 * gb)],
+    'unsloth/Muse': [file('Muse-Glimmer-1.5-30B-UD-Q5_K_M.gguf', 19 * gb), file('Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf', 13 * gb), file('Muse-Glimmer-1.5-30B-Q8_0.gguf', 29 * gb), file('Muse-Glimmer-1.5-30B-NVFP4.gguf', 16 * gb)],
     'meta-models/Muse': [file('Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', 15 * gb), file('dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', 5)]
   };
   const real = globalThis.fetch;
@@ -69,10 +69,13 @@ test('the store lists only the NemoChonk and Muse files the engine reads', async
   });
 
   const list = (await modelCatalog('http://engine')).options;
-  assert.deepEqual(list.map(item => item.quant).sort(), ['INT4-Q4_K', 'Q8_0', 'UD-IQ3_M', 'UD-IQ3_XXS', 'UD-Q8_K_XL']);
+  assert.deepEqual(list.map(item => item.quant).sort(), ['INT4-Q4_K', 'Q8_0', 'UD-IQ3_M', 'UD-IQ3_XXS', 'UD-Q5_K_M', 'UD-Q8_K_XL']);
   assert.equal(list.find(item => item.quant === 'UD-IQ3_XXS').recommended, true);
   assert.equal(list.find(item => item.quant === 'UD-IQ3_M').runs, 'Runs whole on the card, much slower than INT4');
   assert.equal(list.find(item => item.quant === 'INT4-Q4_K').draftSize, 5);
+  assert.equal(list.find(item => item.quant === 'UD-Q5_K_M').draftSize, 5);
+  assert.equal(list.find(item => item.quant === 'UD-Q5_K_M').runs, 'Runs whole on the card, finer weights but slower than INT4');
+  assert.equal(list.find(item => item.quant === 'UD-IQ3_M').draftSize, 0);
   assert.equal(list.find(item => item.quant === 'INT4-Q4_K').recommended, true);
   assert.equal(list.find(item => item.quant === 'Q8_0').runs, 'Needs a card with more video memory');
 });

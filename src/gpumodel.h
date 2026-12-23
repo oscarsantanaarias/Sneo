@@ -350,6 +350,7 @@ struct GpuModel {
     bool nemo=false;
     std::shared_ptr<NemoRun> nemoRun;
     void nemoClear();
+    void nemoClose();
     bool loadNemo();
     std::vector<float> forwardNemo(const std::vector<int>& ids,const std::vector<int>& positions);
     int museHeads = 0, museGroups = 0, museDim = 0, museWindow = 0;
@@ -807,6 +808,7 @@ struct GpuModel {
         if(cudaLink().ready){
             cudaLink().setCurrent(cudaLink().context);
             cudaLink().sync();
+            nemoClose();
             if(blas) blasLink().destroy(blas);
             if(hyBuffers.blas) blasLink().destroy(hyBuffers.blas);
             blas = nullptr;

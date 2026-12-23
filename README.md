@@ -124,7 +124,7 @@ One RTX 3090 24 GB on Windows, vision off, temperature 1, three seeds for each k
 | Model | Current status |
 |---|---|
 | Muse Glimmer 1.5 | CUDA text generation with INT4 Tensor Cores for uniform `Q4_K` files and tree drafts with DFlash 2: **225 tok/s** on average over eight tasks at temperature 1 with `INT4-Q4_K`. Files with `Q4_K`, `Q5_K` and `Q6_K` weights have their own fast path on NVIDIA cards: **124 tok/s** with `UD-Q5_K_M` over four tasks. Other quantizations run on the standard path. |
-| Mistral 5 Nano / NemoChonk Nano 95B-A7B Preview | Text generation on one card with the most used experts in video memory and the rest in pinned RAM: **84 to 90 tok/s** on new text and about **156 tok/s** when it rewrites a file from the chat, at temperature 1 with the 41.4 GB UD-IQ3_XXS file on an RTX 3090 24 GB with 96 GB of RAM. Context up to 131,072 tokens, tried with chats of up to 20,700. It can call tools, reuses the chat between steps and copies repeated text as a draft. Long prompts read at about **1,200 to 1,340 tok/s**, measured with 6,318 and 16,384 tokens; it was 326 before. |
+| Mistral 5 Nano / NemoChonk Nano 95B-A7B Preview | Text generation on one card with the most used experts in video memory and the rest in pinned RAM: about **101 tok/s** in short chats, **106** with its draft and **125 to 140** when it writes web pages with it, at temperature 1 with the 41.4 GB UD-IQ3_XXS file on an RTX 3090 24 GB with 96 GB of RAM. Context up to 131,072 tokens, tried with chats of up to 20,700. It can call tools, reuses the chat between steps and copies repeated text as a draft. Long prompts read at about **1,200 to 1,340 tok/s**, measured with 6,318 and 16,384 tokens; it was 326 before. |
 | DeepSeek V4.1 Flash | GGUF inspection and shard validation. Native inference and performance work are still in progress. No generation benchmark yet. |
 | ERNIE 5.5 Flash | GGUF inspection and shard validation only. Generation is pending. |
 
@@ -226,12 +226,12 @@ D:\Models\
         Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf
 ```
 
-### Models you already downloaded with Ollama or Strata
+### Models you already downloaded with Ollama or another app
 
 No need to download them again: Sneo runs them straight from the other app's files, so nothing is copied.
 
 - **Ollama:** nothing to choose. Sneo lists the models Ollama has downloaded (in `%USERPROFILE%\.ollama\models`, or in the folder set in `OLLAMA_MODELS` if you moved them) under the names they have there, for example `qwen3.8:27b`, marked *From another app*.
-- **Strata, or any other folder with GGUF files:** choose that folder as Sneo's models folder, in **Settings > Engine > Models folder** and **Scan**, or with **Change folder...** in the model menu.
+- **Any other folder with GGUF files:** choose that folder as Sneo's models folder, in **Settings > Engine > Models folder** and **Scan**, or with **Change folder...** in the model menu.
 
 ### Files Sneo prepares by itself
 

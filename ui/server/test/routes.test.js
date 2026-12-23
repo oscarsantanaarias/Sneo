@@ -271,3 +271,41 @@ test('a chat message stops the agents and the main one reads it', async () => {
   assert.equal(working().every(item => item.status === 'stopped'), true);
   assert.match(text(model.state.requests.at(-1)), /Do it yourself/);
 });
+
+test('a long chat is sent in pieces and saving a piece keeps the rest', async () => {
+  const json = answer => answer.json();
+  const call = (path, method = 'GET', body) => fetch(`${base}/api${path}`, {method, headers: {'Content-Type': 'application/json'}, body: body && JSON.stringify(body)}).then(json);
+  const {chat} = await call('/chats', 'POST', {title: 'long'});
+  const all = Array.from({length: 75}, (_, i) => i % 2
+    ? {role: 'assistant', content: `answer ${i}`, steps: [`step ${i}`], usage: {inputTokens: 1, outputTokens: 2}}
+    : {role: 'user', content: `question ${i}`});
+  await call(`/chats/${chat.id}`, 'PUT', {messages: all});
+
+  const list = (await call('/chats?last=30')).chats;
+  assert.equal(list[0].messages.length, 30);
+  assert.equal(list.slice(1).some(item => item.messages), false);
+
+  const end = (await call(`/chats/${chat.id}?last=30`)).chat;
+  assert.equal(end.older, 45);
+  assert.equal(end.olderUsage.received, 44);
+  assert.deepEqual(end.messages, all.slice(45));
+  const middle = (await call(`/chats/${chat.id}?last=30&before=45`)).chat;
+  const first = (await call(`/chats/${chat.id}?last=30&before=15`)).chat;
+  assert.equal(first.older, 0);
+  assert.deepEqual([...first.messages, ...middle.messages, ...end.messages], all);
+
+  // el modelo lee el chat entero aunque la app solo tenga el final
+  model.reset([{content: 'The new answer.'}]);
+  const run = openStream({chatId: chat.id, message: 'and now', history: end.messages.map(({role, content}) => ({role, content})), older: end.older});
+  await run.until('done');
+  await run.reading;
+  assert.match(text(model.state.requests[0]), /question 44/);
+  const kept = (await call('/chats')).chats.find(item => item.id === chat.id).messages;
+  assert.equal(kept.length, 77);
+  assert.deepEqual(kept.slice(0, 45), all.slice(0, 45));
+
+  await call(`/chats/${chat.id}`, 'PUT', {messages: [...end.messages, {role: 'user', content: 'and now'}, {role: 'assistant', content: 'The new answer.'}], older: end.older});
+  const saved = (await call('/chats')).chats.find(item => item.id === chat.id).messages;
+  assert.deepEqual(saved.slice(0, 75), all);
+  assert.equal(saved.length, 77);
+});

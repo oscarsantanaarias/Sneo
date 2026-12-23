@@ -8,6 +8,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: fileURLToPath(new URL('./index.html', import.meta.url)),
+        editor: fileURLToPath(new URL('./editor.html', import.meta.url)),
         phone: fileURLToPath(new URL('./m.html', import.meta.url))
       }
     }

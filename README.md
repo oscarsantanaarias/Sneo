@@ -37,11 +37,11 @@ These ran the same test: the same prompts, temperature 1, with the draft of each
 | Muse Glimmer 1.5 30B | INT4-Q4_K | 257 | 131 | 1,922 |
 | Qwen3.6 35B-A3B | Q4_K_M | 255 | 201 | 5,442 |
 | Qwen4 35B-A3B | UD-IQ3_S | 252 | 170 | 4,408 |
-| Gemma 4 26B | Q4_K_M | 201 | 165 | 4,088 |
+| Gemma 4 26B | Q4_K_M | 202 | 161 | 4,725 |
 | Qwen3.5 4B | Q4_K_M | 199 | 201 | 6,194 |
-| Muse Glimmer 1.5 30B | UD-Q5_K_M | 190 | 92 | 987 |
+| Muse Glimmer 1.5 30B | UD-Q5_K_M | 191 | 93 | 1,305 |
 | Qwen4 35B-A3B | UD-Q6_K_XL, 50 GB | 185 | 126 | 1,530 |
-| Gemma 4 31B | Q4_K_M | 114 | 73 | 792 |
+| Gemma 4 31B | Q4_K_M | 111 | 69 | 1,037 |
 | NemoChonk Nano 95B-A7B | UD-IQ3_XXS, 41 GB | 110 | 95 | 1,166 |
 | Qwen3.6 27B | Q4_K_M | 95 | 63 | 1,139 |
 | Qwen3.8 27B | Q4_K_M | 93 | 63 | 1,138 |

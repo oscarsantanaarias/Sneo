@@ -11,11 +11,11 @@ How each speed was measured. All of them on one RTX 3090 24 GB unless the text s
 | Muse Glimmer 1.5 30B | INT4-Q4_K | 257 | 131 | 1,922 |
 | Qwen3.6 35B-A3B | Q4_K_M | 255 | 201 | 5,442 |
 | Qwen4 35B-A3B | UD-IQ3_S | 252 | 170 | 4,408 |
-| Gemma 4 26B | Q4_K_M | 201 | 165 | 4,088 |
+| Gemma 4 26B | Q4_K_M | 202 | 161 | 4,725 |
 | Qwen3.5 4B | Q4_K_M | 199 | 201 | 6,194 |
-| Muse Glimmer 1.5 30B | UD-Q5_K_M | 190 | 92 | 987 |
+| Muse Glimmer 1.5 30B | UD-Q5_K_M | 191 | 93 | 1,305 |
 | Qwen4 35B-A3B | UD-Q6_K_XL, 50 GB | 185 | 126 | 1,530 |
-| Gemma 4 31B | Q4_K_M | 114 | 73 | 792 |
+| Gemma 4 31B | Q4_K_M | 111 | 69 | 1,037 |
 | NemoChonk Nano 95B-A7B | UD-IQ3_XXS, 41 GB | 110 | 95 | 1,166 |
 | Qwen3.6 27B | Q4_K_M | 95 | 63 | 1,139 |
 | Qwen3.8 27B | Q4_K_M | 93 | 63 | 1,138 |
@@ -25,15 +25,17 @@ How each speed was measured. All of them on one RTX 3090 24 GB unless the text s
 - Windows, Intel i9-12900K, 96 GB of RAM, vision off, thinking off, temperature 1, top_p 0.95, 32K of context, draft of each model on. Qwen3.5 4B has no draft.
 - It is a short test: four answers of each kind show the size of a model's speed, not its exact average. The sections below measure some of these models with other prompts and settings, so their numbers are different.
 
-## December 23, 2026 • Gemma 4 31B writes faster
+## December 23, 2026 • Gemma 4 writes and reads faster
 
 | Gemma 4 31B, tokens per second | Before | Now | Change |
 |---|---:|---:|---:|
-| Code | 71 | **114** | **+61%** |
-| Text | 51 | **73** | **+43%** |
-| Reading 9,501 tokens | 645 | **792** | **+23%** |
+| Code | 71 | **111** | **+56%** |
+| Text | 51 | **69** | **+35%** |
+| Reading 9,501 tokens | 645 | **1,037** | **+61%** |
 
 - Its weights now use the same fast path as the finer Muse files, on NVIDIA cards from the RTX 30 series on. Checking 8 tokens at once went from 59.8 to 35.4 ms.
+- Reading was held back by the order of the work: the blocks that run on the same core now share the same piece of your text, so it comes from the cache. Muse `UD-Q5_K_M` uses the same path and went from 987 to 1,305.
+- The attention that reads long texts is new: it adds in half precision and brings keys and values together, 2.1 to 2.6 times as fast by itself. Gemma 4 26B uses it too and went from 4,088 to 4,725.
 - With checks that cheap, the draft now offers up to 7 tokens instead of 4. The model still checks every one.
 - The new path is also closer to the exact result: in one test with a made up input, its error against full precision was between 0.05% and 0.2%, and the old one had between 0.8% and 1%.
 - The first load builds the new GPU kernels and takes about a minute and a half more, only once.
@@ -130,7 +132,7 @@ Windows, one RTX 3090 24 GB, vision off, temperature 1, up to 700 tokens per ans
 | Explaining | 108 |
 | Prose | 80 |
 | **All four together** | **135** |
-| Reading an 8,085-token prompt | 1,080 |
+| Reading an 8,085-token prompt | 1,305 |
 
 One RTX 3090 24 GB on Windows, vision off, with the settings recommended for Muse (temperature 1, top_p 0.95, top_k 64), three seeds for each kind of text and up to 300 tokens per answer. Release v0.5.1 averages 124 and reads at 800; the build with these numbers is newer. In this same test INT4 averages 177, so it is still the fastest file. With the draft and a 64K context `UD-Q5_K_M` takes 22.2 GB of video memory. Other files with `Q4_K`, `Q5_K` and `Q6_K` weights use the same path, but only this one has been measured.
 

@@ -144,8 +144,19 @@ foreach($running in Get-Process master -ErrorAction SilentlyContinue | Where-Obj
     }
 }
 
+# otro programa puede usar el mismo puerto en otra direccion y dejar la pregunta sin respuesta: solo cuenta la nuestra
+function Test-Port($port, $places) {
+    foreach($open in [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()){
+        if($open.Port -eq $port -and (-not $places -or $places -contains $open.Address.ToString())){ return $true }
+    }
+    return $false
+}
+
+$settings = Get-Content (Join-Path $ui "data\settings.json") -Raw -ErrorAction SilentlyContinue
+$here = if($settings -match '"allowNetwork":\s*true'){ "0.0.0.0" } else { "127.0.0.1" }
 $serverNewest = Get-ChildItem (Join-Path $ui "server") -Filter *.js -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-foreach($held in Get-NetTCPConnection -LocalPort 3001 -State Listen -ErrorAction SilentlyContinue){
+$holders = if(Test-Port 3001 $here){ Get-NetTCPConnection -LocalPort 3001 -State Listen -ErrorAction SilentlyContinue }
+foreach($held in $holders){
     $owner = Get-Process -Id $held.OwningProcess -ErrorAction SilentlyContinue
     $line = (Get-CimInstance Win32_Process -Filter "ProcessId=$($held.OwningProcess)").CommandLine
     if($owner -and $line -like "*server/server.js*" -and $serverNewest.LastWriteTime -gt $owner.StartTime){
@@ -155,11 +166,12 @@ foreach($held in Get-NetTCPConnection -LocalPort 3001 -State Listen -ErrorAction
     }
 }
 
-if(-not (Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue)){
+if(-not (Test-Port 8000)){
     Start-Process $master -ArgumentList "8000","-","-","modelos" -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput (Join-Path $root "master.log") -RedirectStandardError (Join-Path $root "master.log.err")
 }
 
 function Test-Sneo {
+    if(-not (Test-Port 3001 $here)){ return $false }
     try { return (Invoke-WebRequest "http://127.0.0.1:3001/api/sneo" -UseBasicParsing -TimeoutSec 2).Content -like '*"sneo":true*' } catch { return $false }
 }
 
@@ -195,9 +207,9 @@ if(-not (Test-Path $app) -or $appStale){
 }
 
 if(Test-Path $app){
-    foreach($i in 1..30){
+    foreach($i in 1..150){
         if(Test-Sneo){ break }
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds 100
     }
     Start-Process $app
     exit 0

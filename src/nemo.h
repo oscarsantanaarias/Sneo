@@ -54,22 +54,28 @@ template<int T> __device__ __forceinline__ float nemoSmooth(const u8* line,int c
         }
         continue;
 #endif
-        const int* q=(const int*)(packed+32*u);
+        int4 qa=((const int4*)(packed+32*u))[0],qb=((const int4*)(packed+32*u))[1];
+        int q[8]={qa.x,qa.y,qa.z,qa.w,qb.x,qb.y,qb.z,qb.w};
         if(T==108){
+            uint4 wa=((const uint4*)low)[2*u],wb=((const uint4*)low)[2*u+1];
+            u32 w[8]={wa.x,wa.y,wa.z,wa.w,wb.x,wb.y,wb.z,wb.w};
             int dot=0;
             #pragma unroll
-            for(int i=0;i<8;i++) dot=__dp4a((int)low[8*u+i],q[i],dot);
+            for(int i=0;i<8;i++) dot=__dp4a((int)w[i],q[i],dot);
             sum+=scales[u]*half(factor[u])*dot;
             continue;
         }
+        uint4 all=((const uint4*)low)[u];
+        uint2 tops=((const uint2*)high)[u];
+        u32 lows[4]={all.x,all.y,all.z,all.w};
         int both=0;
         #pragma unroll
         for(int side=0;side<2;side++){
             int dot=0;
-            u32 top=high[2*u+side];
+            u32 top=side?tops.y:tops.x;
             #pragma unroll
             for(int i=0;i<2;i++){
-                u32 w=low[4*u+2*side+i];
+                u32 w=lows[2*side+i];
                 int a=q[4*side+2*i],b=q[4*side+2*i+1];
                 dot=__dp4a((int)((w&0x0F0F0F0Fu)|((top>>(4*i))&0x03030303u)<<4),a,dot);
                 dot=__dp4a((int)(((w>>4)&0x0F0F0F0Fu)|((top>>(4*i+2))&0x03030303u)<<4),b,dot);
@@ -86,6 +92,12 @@ template<int T> __device__ __forceinline__ float nemoSmooth(const u8* line,int c
 
 template<int T> __device__ __forceinline__ float nemoLine(const u8* line,int cols,const float* x,const i8* packed,const float* scales,const int* sums,const GridTables& t){
     if(T>100) return nemoSmooth<T>(line,cols,x,packed,scales);
+    if(T==0 || T==30){
+        float sum=0;
+        for(int i=threadIdx.x;i<cols;i+=32) sum+=x[i]*(T==0?((const float*)line)[i]:__uint_as_float((u32)((const u16*)line)[i]<<16));
+        for(int n=16;n;n>>=1) sum+=__shfl_down_sync(0xffffffff,sum,n);
+        return sum;
+    }
     const int per=T==10?8:groupsPerBlock(T),bytes=T==10?84:blockBytes(T);
     float sum=0;
     for(int u=threadIdx.x;u<cols/32;u+=32){
@@ -140,13 +152,13 @@ extern "C" __global__ void nemoMul108(const u8* w,u64 s,const float* x,const i8*
 extern "C" __global__ void nemoMul114(const u8* w,u64 s,const float* x,const i8* p,const float* c,const int* m,float* o,int r,int n,int b,GridTables t){nemoMul<114>(w,s,x,p,c,m,o,r,n,b,t);}
 
 __device__ __forceinline__ float nemoSum(float* share,float v){
-    share[threadIdx.x]=v;
+    for(int n=16;n;n>>=1) v+=__shfl_down_sync(0xffffffff,v,n);
+    if(!(threadIdx.x&31)) share[threadIdx.x/32]=v;
     __syncthreads();
-    for(int n=128;n;n>>=1){
-        if(threadIdx.x<n) share[threadIdx.x]+=share[threadIdx.x+n];
-        __syncthreads();
-    }
-    return share[0];
+    v=0;
+    for(int i=0;i<8;i++) v+=share[i];
+    __syncthreads();
+    return v;
 }
 
 struct NemoLeaf{u64 weights,stride,out;int rows,type,start,pad;};
@@ -197,13 +209,26 @@ extern "C" __global__ void nemoRead(const float* lanes,float a,float b,float c,c
     }
 }
 
-extern "C" __global__ void nemoWrite(float* lanes,const float* y,const float* extra,float3 keep,float3 put){
-    lanes+=(u64)blockIdx.y*9216;
-    int j=blockIdx.x*256+threadIdx.x;
-    float v=y[blockIdx.y*3072+j]+(extra?extra[blockIdx.y*3072+j]:0);
-    lanes[j]=keep.x*lanes[j]+put.x*v;
-    lanes[3072+j]=keep.y*lanes[3072+j]+put.y*v;
-    lanes[6144+j]=keep.z*lanes[6144+j]+put.z*v;
+// escribe lo que salio de una parte y de una vez lee la entrada de la siguiente
+extern "C" __global__ void nemoTurn(float* lanes,const float* y,const float* extra,float3 keep,float3 put,float3 take,const float* gain,float* out,i8* packed,float* scales,int* sums){
+    __shared__ float share[8];
+    u64 r=blockIdx.x;
+    lanes+=r*9216;
+    float v[12],sum=0;
+    for(int i=0;i<12;i++){
+        int j=i*256+threadIdx.x;
+        float add=y[r*3072+j]+(extra?extra[r*3072+j]:0);
+        float a=keep.x*lanes[j]+put.x*add,b=keep.y*lanes[3072+j]+put.y*add,c=keep.z*lanes[6144+j]+put.z*add;
+        lanes[j]=a;lanes[3072+j]=b;lanes[6144+j]=c;
+        v[i]=take.x*a+take.y*b+take.z*c;
+        sum+=v[i]*v[i];
+    }
+    float n=1/sqrtf(nemoSum(share,sum)/3072+1e-5f);
+    for(int i=0;i<12;i++){
+        float o=v[i]*n*gain[i*256+threadIdx.x];
+        out[r*3072+i*256+threadIdx.x]=o;
+        nemoTight(o,r*3072+i*256+(threadIdx.x&~31),packed,scales,sums);
+    }
 }
 
 // las palabras entran por los tres canales iguales
@@ -602,14 +627,20 @@ inline bool GpuModel::loadNemo(){
         m.rows=rows;
         m.cols=cols;
         m.stride=t->bytes/rows;
+        uint64_t line=(m.stride+15)&~15ULL;
         if(t->type==8 || (t->type==14 && cols%1024==0) || (t->type==14 && cols==1536)){
-            std::vector<uint8_t> even(t->bytes);
+            cu.release(m.at);
+            allocations.pop_back();
+            vramHeld-=t->bytes;
+            m.at=grab(line*rows);
+            std::vector<uint8_t> even(line*rows);
             const uint8_t* home=maps[t->file].base+t->offset;
             std::vector<std::thread> hands;
             for(int h=0;h<8;h++) hands.emplace_back([&,h]{
-                for(int r=h;r<rows;r+=8) nemoReorder(t->type,home+r*m.stride,cols,even.data()+r*m.stride);
+                for(int r=h;r<rows;r+=8) nemoReorder(t->type,home+r*m.stride,cols,even.data()+r*line);
             });
             for(auto& h : hands) h.join();
+            m.stride=line;
             m.type=100+t->type;
             if((!m.at || cu.copyUp(m.at,even.data(),even.size())) && wrong.empty()) wrong=name;
             return m;
@@ -867,11 +898,20 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
     auto fan=[&](const NemoRun::Fan& f,uint64_t from){
         go("nemoFan",f.blocks,n,32,8,f.leaves,from,run.packed,run.scales,run.sums,3072,tables);
     };
+    // lo que falta por escribir en los canales, se une con la lectura que viene
+    bool owed=false;
+    NemoRun::Trio owedKeep,owedPut;
+    uint64_t owedExtra=0;
     auto read=[&](const NemoRun::Trio& w,uint64_t gain,uint64_t to){
-        go("nemoRead",n,1,256,1,run.lanes,w.x,w.y,w.z,gain,to,run.packed,run.scales,run.sums);
+        if(owed) go("nemoTurn",n,1,256,1,run.lanes,run.y,owedExtra,owedKeep,owedPut,w,gain,to,run.packed,run.scales,run.sums);
+        else go("nemoRead",n,1,256,1,run.lanes,w.x,w.y,w.z,gain,to,run.packed,run.scales,run.sums);
+        owed=false;
     };
     auto write=[&](const NemoRun::Trio& keep,const NemoRun::Trio& put,uint64_t extra){
-        go("nemoWrite",12,n,256,1,run.lanes,run.y,extra,keep,put);
+        owed=true;
+        owedKeep=keep;
+        owedPut=put;
+        owedExtra=extra;
     };
     for(size_t from=0;from<ids.size();from+=n){
         n=(int)std::min<size_t>(NemoRun::BATCH,ids.size()-from);
@@ -880,6 +920,7 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
         queue.streamSync(stream);
         for(int r=0;r<n;r++) dequantRow(emb->type,maps[emb->file].base+emb->offset+ids[from+r]*(emb->bytes/262144),run.wordsHost+r*3072,3072);
         *run.placeHost=at;
+        owed=false;
         std::fill(run.idsHost,run.idsHost+40*NemoRun::BATCH*10,-1);
         bool last=from+n==ids.size(),speak=everyRow || last;
         int skip=everyRow?0:n-1,many=n-skip;

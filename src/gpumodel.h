@@ -365,7 +365,8 @@ struct GpuModel {
     bool nemoSettle(int count);
     // muse: hasta donde se escribio y cuantas palabras se puede volver atras sin haber pisado lo que mira
     size_t museTop = 0;
-    static constexpr int museBack = 16640, museDraftSpan = 2560 + museBack;
+    // posiciones viejas que se guardan para poder volver atras, con poco lugar en la tarjeta se guardan menos
+    int museBack = 16640, museDraftSpan = 2560 + museBack;
     void nemoClose();
     bool loadNemo(int threads);
     std::vector<float> forwardNemo(const std::vector<int>& ids,const std::vector<int>& positions);

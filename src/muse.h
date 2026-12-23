@@ -1651,6 +1651,32 @@ inline bool GpuModel::loadMuse(int threads) {
     museHalf = museMatrix.count("blk.0.attn_q.weight.bricks") && museHeads == 32 && museGroups == 2 && q == 4096 && width <= 12288;
     const int maxIn = std::max({museFlash ? 5 * width : width, ffMax, q});
     const int work = std::max({width, ffMax, q + 2 * kv, museFlash ? 19968 : 0});
+    // si lo que falta no entra en lo que queda libre windows lo pasa a la ram y todo va varias veces mas lento
+    // primero se guarda menos historia para volver atras, despues menos contexto y al final muse va sin borrador
+    size_t freeNow = 0, totalNow = 0;
+    unsigned long long physical[3] = {};
+    cudaLink().info(&freeNow, &totalNow);
+    NvmlLink& nv = nvmlLink();
+    if(nv.ready && nv.getMemory && nv.getMemory(nv.device, physical) == 0 && physical[0]) freeNow = std::min<uint64_t>(freeNow, physical[1]);
+    std::error_code sizeCode;
+    uint64_t others = 4ULL * width * chunk + 4ULL * embed->dims[1] * verifyLimit + 20ULL * work * chunk + (slabs ? 6ULL : 2ULL) * maxIn * chunk + (384ULL << 20);
+    if(museFlash) others += std::filesystem::file_size(std::filesystem::path(draftPath), sizeCode) + 20ULL * width * chunk;
+    auto fits = [&] {
+        uint64_t caches = museFlash ? 5 * 8ULL * 1024 * museDraftSpan : 0;
+        for(int64_t local : museLocal) caches += (museHalf ? 4ULL : 8ULL) * kv * (local ? std::min<int64_t>(contextLimit, int64_t(museWindow) + chunk + museBack) : contextLimit);
+        return others + caches <= freeNow;
+    };
+    int askedContext = contextLimit;
+    while(!fits() && museBack > 1024) {
+        museBack = std::max(1024, museBack / 2);
+        museDraftSpan = 2560 + museBack;
+    }
+    while(!fits() && contextLimit > 8192) contextLimit = std::max(8192, contextLimit - 1024);
+    if(museBack < 16640) std::cout << "little video memory free (" << (freeNow >> 20) << " MB after the weights): Muse keeps " << museBack << " tokens to go back and " << contextLimit << " of " << askedContext << " of context" << std::endl;
+    if(!fits() && museFlash) {
+        problem = "The Muse draft does not fit in the free video memory, close other programs that use the card";
+        return false;
+    }
     musePos = grab(4);
     museInput = grab(4ULL * width * chunk);
     museOutput = grab(4ULL * embed->dims[1] * verifyLimit);

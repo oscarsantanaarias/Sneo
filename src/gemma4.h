@@ -870,9 +870,14 @@ extern "C" __global__ void __launch_bounds__(256) gemmaFlash512(const float* q, 
 // expertos de pocos tokens con el kernel de una fila por warp: el bloque lee el experto de su casilla en la tarjeta
 template<int TYPE>
 __device__ __forceinline__ void gemmaExpertDirect(const u8* weights, u64 rowBytes, u64 expertBytes, const int* ids, int perToken, const i8* packed, const float* scales, const int* sums, float* output, int rows, int cols, const GridTables& t) {
-    int slot = blockIdx.y;
+#ifdef SLAB8
+    // las casillas van primero: si dos palabras usan el mismo experto sus lecturas caen juntas y la memoria trabaja una vez
+    int slot = blockIdx.x, place = blockIdx.y;
+#else
+    int slot = blockIdx.y, place = blockIdx.x;
+#endif
     u64 at = (u64)(slot / perToken) * (cols / 32);
-    typedRows<TYPE, 1, true>(weights + expertBytes * ids[slot], rowBytes, packed + at * 32, scales + at, sums + at, nullptr, nullptr, nullptr, output + (u64)rows * slot, rows, cols, 0, t);
+    typedRows<TYPE, 1, true>(weights + expertBytes * ids[slot], rowBytes, packed + at * 32, scales + at, sums + at, nullptr, nullptr, nullptr, output + (u64)rows * slot, rows, cols, 0, t, place);
 }
 
 #define GEMMA_EXPERTS(T) extern "C" __global__ void gemmaExperts##T(const u8* weights, u64 rowBytes, u64 expertBytes, const int* ids, int perToken, const i8* packed, const float* scales, const int* sums, float* output, int rows, int cols, GridTables t) { gemmaExpertDirect<T>(weights, rowBytes, expertBytes, ids, perToken, packed, scales, sums, output, rows, cols, t); }
@@ -924,17 +929,30 @@ extern "C" __global__ void gemmaMixSorted(const float* expertOut, const float* w
     }
 }
 
-extern "C" __global__ void gemmaRouteLogits(const float* input, const float* router, float* logits, int cols, int experts) {
-    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int e = blockIdx.x * (blockDim.x >> 5) + warp;
-    int token = blockIdx.y;
+// puntos de cada experto, cada warp lleva uno y lee su fila una sola vez para varias palabras, hasta 8
+extern "C" __global__ void gemmaRouteLogits(const float* input, const float* router, float* logits, int cols, int experts, int count, int each) {
+    int lane = threadIdx.x & 31;
+    int e = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int first = blockIdx.y * each, many = min(count - first, each);
     if(e >= experts) return;
-    const float* x = input + (u64)token * cols;
+    const float* x = input + (u64)first * cols;
     const float* w = router + (u64)e * cols;
-    float sum = 0.0f;
-    for(int i = lane; i < cols; i += 32) sum += w[i] * x[i];
-    for(int step = 16; step > 0; step >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, step);
-    if(lane == 0) logits[(u64)token * experts + e] = sum;
+    float sum[8] = {};
+    int whole = cols / 128 * 128;
+    for(int i = lane * 4; i < whole; i += 128){
+        float4 a = *(const float4*)(w + i);
+        #pragma unroll
+        for(int k = 0; k < 8; k++) if(k < many){
+            float4 b = *(const float4*)(x + (u64)k * cols + i);
+            sum[k] += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        }
+    }
+    for(int i = whole + lane; i < cols; i += 32) for(int k = 0; k < many; k++) sum[k] += w[i] * x[(u64)k * cols + i];
+    for(int k = 0; k < many; k++){
+        float v = sum[k];
+        for(int step = 16; step > 0; step >>= 1) v += __shfl_xor_sync(0xffffffff, v, step);
+        if(lane == 0) logits[(u64)(first + k) * experts + e] = v;
+    }
 }
 
 extern "C" __global__ void gemmaRoutePick(float* logits, int* ids, float* weights, int experts, int used) {

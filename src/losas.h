@@ -212,6 +212,32 @@ template<> struct MuseKind<0> {
     typedef MuseLoad Load;
     static const int BYTES=BRICK;
 };
+// en 8 bits cada columna es un byte entero y detras van las 8 escalas de cada fila
+struct MuseByte {
+    int4 part[8];
+    int4 head[2];
+};
+template<> struct MuseKind<8> {
+    typedef MuseByte Load;
+    static const int BYTES=8704;
+};
+__device__ __forceinline__ void museLift(MuseByte& load,const u8* brick,int side){
+    const u8* p=brick+side*4352;
+    int lane=threadIdx.x;
+    #pragma unroll
+    for(int i=0;i<10;i++){
+        int4 v;
+        const u8* from=i<8?p+i*512+lane*16:p+4096+((lane>>2)+(i-8)*8)*16;
+        asm volatile("ld.global.cg.v4.b32 {%0,%1,%2,%3}, [%4];":"=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w):"l"(from));
+        if(i<8) load.part[i]=v;
+        else load.head[i-8]=v;
+    }
+}
+// la escala j de una fila de 8 bits
+__device__ __forceinline__ float museGrow(const int4& head,int j){
+    u32 v=(u32)(j<2?head.x:j<4?head.y:j<6?head.z:head.w);
+    return half((u16)(v>>(j&1)*16));
+}
 __device__ __forceinline__ void museLift(MuseLoad& load,const u8* brick,int side){load=museLift(brick,side);}
 template<int KIND>
 __device__ __forceinline__ void museLift(MuseSlab<KIND>& load,const u8* brick,int side){
@@ -261,6 +287,44 @@ __device__ __forceinline__ void museCross(float (*s)[4],const MuseLoad (&load)[L
     }
 }
 #ifdef SLABS
+template<int SLICES,int LOADS>
+__device__ __forceinline__ void museCross(float (*s)[4],const MuseByte (&load)[LOADS],const MuseSlice* const* feed,int at){
+    int lane=threadIdx.x;
+    float all[LOADS*SLICES][4];
+    #pragma unroll
+    for(int i=0;i<LOADS*SLICES*4;i++) all[i>>2][i&3]=0.f;
+    #pragma unroll
+    for(int j=0;j<8;j++){
+        int4 x[SLICES];
+        #pragma unroll
+        for(int c=0;c<SLICES;c++) x[c]=feed[c][at].wide[j][lane];
+        #pragma unroll
+        for(int k=0;k<LOADS;k++){
+            const int4& w=load[k].part[j];
+            float up=museGrow(load[k].head[0],j),down=museGrow(load[k].head[1],j);
+            #pragma unroll
+            for(int c=0;c<SLICES;c++){
+                int t[4]={0,0,0,0};
+                float* sum=all[k*SLICES+c];
+                museTile(t,w.x,w.y,w.z,w.w,x[c].x,x[c].y);
+                #pragma unroll
+                for(int i=0;i<4;i++) t[i]*=16;
+                museTile(t,w.x,w.y,w.z,w.w,x[c].z,x[c].w);
+                sum[0]+=up*t[0];sum[1]+=up*t[1];
+                sum[2]+=down*t[2];sum[3]+=down*t[3];
+            }
+        }
+    }
+    #pragma unroll
+    for(int k=0;k<LOADS;k++){
+        #pragma unroll
+        for(int c=0;c<SLICES;c++){
+            float a=feed[c][at].size[(lane&3)*2].x,b=feed[c][at].size[(lane&3)*2+1].x;
+            #pragma unroll
+            for(int i=0;i<4;i++) s[k*SLICES+c][i]+=(i&1?b:a)*all[k*SLICES+c][i];
+        }
+    }
+}
 // dos bytes a media precision: 1024+v tiene los bits 0x6400|v, asi el entero sale exacto
 __device__ __forceinline__ u32 museHalves(u32 two,u32 scale,u32 floor){
     u32 r;
@@ -351,6 +415,57 @@ __device__ __forceinline__ void museMany(float (*s)[4],const u8* slab,const Muse
         s[k][1]+=grow[0]*y*c[k][1];
         s[k][2]+=grow[1]*x*c[k][2];
         s[k][3]+=grow[1]*y*c[k][3];
+    }
+}
+// lo mismo con pesos de 8 bits, la mayor de sus 8 escalas se pone al final
+template<int SLICES>
+__device__ __forceinline__ void museManyBytes(float (*s)[4],const u8* slab,const MuseSlice* const* feed,int at){
+    int lane=threadIdx.x;
+    int4 head[2]={museLine(slab+4096+(lane>>2)*16),museLine(slab+4096+((lane>>2)+8)*16)};
+    float c[SLICES][4],top[2]={0.f,0.f},turn[2];
+    #pragma unroll
+    for(int i=0;i<SLICES*4;i++) c[i>>2][i&3]=0.f;
+    #pragma unroll
+    for(int h=0;h<2;h++){
+        #pragma unroll
+        for(int j=0;j<8;j++) top[h]=fmaxf(top[h],museGrow(head[h],j));
+        turn[h]=top[h]>0.f?0.5f/top[h]:0.f;
+    }
+    u32 near[SLICES][2];
+    #pragma unroll
+    for(int j=0;j<8;j++){
+        int4 pack=museLine(slab+j*512+lane*16);
+        u32 v[4]={(u32)pack.x,(u32)pack.y,(u32)pack.z,(u32)pack.w},a[2][4];
+        #pragma unroll
+        for(int h=0;h<2;h++){
+            float scale=museGrow(head[h],j)*turn[h];
+            u32 up=(u32)musePair(scale,scale),down=(u32)musePair(-128.f*scale,-128.f*scale);
+            #pragma unroll
+            for(int o=0;o<2;o++){
+                u32 q=v[o*2+h]^0x80808080u;
+                a[o][h]=museHalves((q&255u)|(q&0xFF00u)<<8,up,down);
+                a[o][h+2]=museHalves((q>>16&255u)|(q>>24)<<16,up,down);
+            }
+        }
+        #pragma unroll
+        for(int k=0;k<SLICES;k++){
+            int4 x=feed[k][at].fine[j][lane];
+            if(!(j&1)) near[k][0]=near[k][1]=0u;
+            museHalfTile(near[k],a[0],x.x,x.y);
+            museHalfTile(near[k],a[1],x.z,x.w);
+            if(j&1){
+                #pragma unroll
+                for(int i=0;i<4;i++) c[k][i]+=half((u16)(near[k][i>>1]>>(i&1)*16));
+            }
+        }
+    }
+    #pragma unroll
+    for(int k=0;k<SLICES;k++){
+        float x=feed[k][at].size[(lane&3)*2].x*3822.f,y=feed[k][at].size[(lane&3)*2+1].x*3822.f;
+        s[k][0]+=top[0]*x*c[k][0];
+        s[k][1]+=top[0]*y*c[k][1];
+        s[k][2]+=top[1]*x*c[k][2];
+        s[k][3]+=top[1]*y*c[k][3];
     }
 }
 template<int SLICES,int LOADS,int KIND>
@@ -538,7 +653,8 @@ __device__ __forceinline__ void museRead(const MuseWall& wall,const MuseSlice* s
     }
     #pragma unroll 1
     for(int u=0;u<units;u++){
-        museMany<SLICES,KIND>(s,slab+(u64)u*2*HALF,feed,u);
+        if constexpr(KIND==8) museManyBytes<SLICES>(s,slab+(u64)u*2*HALF,feed,u);
+        else museMany<SLICES,KIND>(s,slab+(u64)u*2*HALF,feed,u);
         __syncthreads();
     }
     if(GATED){
@@ -568,25 +684,41 @@ __device__ __forceinline__ void museRead(const MuseWall& wall,const MuseSlice* s
 // FEW: cuantos bloques entran a la vez en cada parte de la tarjeta, reparte los registros
 #define MUSE_SLAB(NAME,KIND,SLICES,CREW,FEW,GATED) extern "C" __global__ void __launch_bounds__(CREW*32,FEW) NAME##KIND##x##SLICES(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<SLICES,CREW,GATED,false,false,!GATED,KIND>(wall,slices,units,count);}
 #define MUSE_SLABS(KIND,CREW,FEW) MUSE_SLAB(museSlab,KIND,1,CREW,FEW,false) MUSE_SLAB(museSlab,KIND,2,CREW,FEW,false) MUSE_SLAB(museSlabGated,KIND,1,1,8,true) MUSE_SLAB(museSlabGated,KIND,2,1,8,true)
+#ifdef SLAB8
+MUSE_SLAB(museSlab,8,1,2,4,false) MUSE_SLAB(museSlab,8,2,2,4,false) MUSE_SLAB(museSlab,8,3,2,4,false)
+MUSE_SLAB(museSlabGated,8,1,2,4,true) MUSE_SLAB(museSlabGated,8,2,2,4,true) MUSE_SLAB(museSlabGated,8,3,2,4,true)
+#endif
+#ifndef ONLY8
 MUSE_SLABS(12,3,2) MUSE_SLABS(13,2,4) MUSE_SLABS(14,4,2)
+#endif
 #define MUSE_READ(NAME,KIND,GATED) extern "C" __global__ void __launch_bounds__(64,4) NAME##KIND(const MuseWall wall,const MuseSlice* slices,int units,int count){museRead<8,2,GATED,KIND>(wall,slices,units,count);}
+#ifdef SLAB8
+MUSE_READ(museRead,8,false) MUSE_READ(museReadGated,8,true)
+#endif
+#ifndef ONLY8
 MUSE_READ(museRead,12,false) MUSE_READ(museRead,13,false) MUSE_READ(museRead,14,false)
 MUSE_READ(museReadGated,12,true) MUSE_READ(museReadGated,13,true) MUSE_READ(museReadGated,14,true)
 MUSE_SLAB(museSlab,12,3,2,4,false) MUSE_SLAB(museSlab,13,3,2,4,false) MUSE_SLAB(museSlabGated,12,3,2,4,true) MUSE_SLAB(museSlabGated,13,3,2,4,true)
 #endif
+#endif
 )";
 
 // media losa son 16 filas por 256 columnas
-inline int slabHalf(int type) { return type == 12 ? 2304 : type == 13 ? 2816 : 3456; }
+inline int slabHalf(int type) { return type == 8 ? 4352 : type == 12 ? 2304 : type == 13 ? 2816 : 3456; }
 
-// pasa una matriz Q4_K, Q5_K o Q6_K al orden en que la lee la tarjeta
+// pasa una matriz Q8_0, Q4_K, Q5_K o Q6_K al orden en que la lee la tarjeta
 inline std::vector<uint8_t> slabWall(const uint8_t* data, int type, int cols, int rows) {
-    const int units = cols / 256, size = type == 12 ? 144 : type == 13 ? 176 : 210, half = slabHalf(type);
+    const int units = cols / 256, size = type == 8 ? 272 : type == 12 ? 144 : type == 13 ? 176 : 210, half = slabHalf(type);
     std::vector<uint8_t> wall(uint64_t(rows) / 16 * units * half);
     auto lay = [&](int from, int to) {
         for(int row = from; row < to; row++) for(int u = 0; u < units; u++) {
             const uint8_t* block = data + (uint64_t(row) * units + u) * size;
             uint8_t* slab = wall.data() + (uint64_t(row / 32) * units * 2 + u * 2 + row % 32 / 16) * half;
+            if(type == 8) {
+                for(int col = 0; col < 256; col++) slab[col / 32 * 512 + (row % 8 * 4 + col % 32 / 8) * 16 + ((col & 1) * 2 + row % 16 / 8) * 4 + col % 8 / 2] = block[col / 32 * 34 + 2 + col % 32];
+                for(int i = 0; i < 8; i++) memcpy(slab + 4096 + row % 16 * 16 + i * 2, block + i * 34, 2);
+                continue;
+            }
             for(int col = 0; col < 32; col++) {
                 int at = (row % 8 * 4 + col / 8) * 16 + ((col & 1) * 2 + row % 16 / 8) * 4 + col % 8 / 2;
                 for(int i = 0; i < 4; i++) {

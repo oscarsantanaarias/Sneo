@@ -150,6 +150,8 @@ Windows, one RTX 3090 24 GB, vision off, temperature 1, up to 700 tokens per ans
 | GLM-5.3-Flash Coder IQ2_XXS (preview) | Z.ai, 152 of 288 experts, made for code | 47 GB | [lapadatbogdan/GLM-5.3-Flash-Coder-RCO-152E-GGUF](https://huggingface.co/lapadatbogdan/GLM-5.3-Flash-Coder-RCO-152E-GGUF), see [GLM-5.3-Flash](#glm-53-flash-preview) |
 | GLM-5.3-Flash UD-Q2_K_XL (preview) | Z.ai, 288 experts, 18B active | 109 GB | [unsloth/GLM-5.3-Flash-GGUF](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) |
 | Inkling-2-Mini UD-Q4_K_XL (preview) | Thinking Machines, 128 experts, 26B with 2.7B active | 16 GB | [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF), see [Inkling-2-Mini](#inkling-2-mini-preview) |
+| Mistral 5 Nano NemoChonk 95B-A7B UD-IQ3_XXS | 512 experts | 41 GB | [unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF), its UD-Q3_K_XL, UD-Q4_K_XL and UD-Q8_K_XL files are in the app too |
+| Muse Glimmer 1.5 30B INT4-Q4_K | Dense | 16 GB | [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF), its draft comes along |
 
 The same models as GGUF files from Hugging Face load too, and so do other quantizations of them, as long as their tensors are of these types: IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q2_0, Q4_K, Q5_K, Q5_1, Q6_K, Q8_0, NVFP4, MXFP4, F16, BF16 and F32 (for example the usual Q4_K_M, Q5_K_M, Q6_K and Q8_0 files, and the NVFP4 ones that keep a scale per expert).
 

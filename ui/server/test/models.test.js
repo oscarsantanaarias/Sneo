@@ -44,3 +44,35 @@ test('the store offers the fast draft and puts it beside an installed model', as
   assert.deepEqual(fs.readdirSync(path.join(folder, 'mine', 'MTP')).sort(), ['dflash-Qwen4-35B-A3B-Q8_0.gguf', 'mtp-Qwen4-35B-A3B-Q8_0.gguf']);
   assert.equal((await modelCatalog('http://engine')).options.find(item => item.quant === 'UD-IQ3_S').draftNeeded, 0);
 });
+
+test('the store lists only the NemoChonk and Muse files the engine reads', async (t) => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'sneo-store-'));
+  const file = (name, size) => ({type: 'file', path: name, size, oid: name});
+  const gb = 1024 ** 3;
+  const trees = {
+    'unsloth/NemoChonk': ['NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf', 'NemoChonk-Nano-95B-A7B-Preview-UD-IQ3_XXS.gguf', 'UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf'].map(name => file(name, 40 * gb)),
+    'unsloth/Muse': [file('Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf', 13 * gb), file('Muse-Glimmer-1.5-30B-Q8_0.gguf', 29 * gb), file('Muse-Glimmer-1.5-30B-NVFP4.gguf', 16 * gb)],
+    'meta-models/Muse': [file('Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', 15 * gb), file('dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', 5)]
+  };
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const at = String(url);
+    if(at.includes('/tree/')) return Response.json(trees[Object.keys(trees).find(key => at.includes(key))] || []);
+    if(at.endsWith('/api/models')) return Response.json({folder, architectures: ['nemochonk', 'muse-glimmer']});
+    if(at.endsWith('/api/pool')) return Response.json({nodes: [{stats: {ramTotal: 96 * gb, gpu: {vramTotal: 24 * gb}}}]});
+    return Response.json({sha: 'two'});
+  };
+  t.mock.timers.enable({apis: ['Date'], now: Date.now() + 3600000});
+  t.after(() => {
+    globalThis.fetch = real;
+    fs.rmSync(folder, {recursive: true, force: true});
+  });
+
+  const list = (await modelCatalog('http://engine')).options;
+  assert.deepEqual(list.map(item => item.quant).sort(), ['INT4-Q4_K', 'Q8_0', 'UD-IQ3_M', 'UD-IQ3_XXS', 'UD-Q8_K_XL']);
+  assert.equal(list.find(item => item.quant === 'UD-IQ3_XXS').recommended, true);
+  assert.equal(list.find(item => item.quant === 'UD-IQ3_M').runs, 'Runs whole on the card, much slower than INT4');
+  assert.equal(list.find(item => item.quant === 'INT4-Q4_K').draftSize, 5);
+  assert.equal(list.find(item => item.quant === 'INT4-Q4_K').recommended, true);
+  assert.equal(list.find(item => item.quant === 'Q8_0').runs, 'Needs a card with more video memory');
+});

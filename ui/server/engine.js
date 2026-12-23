@@ -10,7 +10,7 @@ import { paths, port } from './config.js';
 import { readSettings, saveSettings } from './storage.js';
 import { forgetEngine } from './model.js';
 import { readRoutes, routePresets, saveRoutes, setLocalTurns } from './teams.js';
-import { downloadState, modelCatalog, startDownload, stopDownload } from './models.js';
+import { downloadState, dropDownload, modelCatalog, startDownload, stopDownload } from './models.js';
 import { pickFolder } from './picker.js';
 
 const router = express.Router();
@@ -554,6 +554,14 @@ router.post('/download', async (req, res) => {
 
 router.post('/download/stop', (req, res) => {
   return res.status(200).json(stopDownload());
+});
+
+router.post('/download/delete', async (req, res) => {
+  try {
+    return res.status(200).json(await dropDownload(String(req.body?.id || ''), await engineBase()));
+  } catch(e) {
+    return res.status(400).json({message: e.message});
+  }
 });
 
 const gib = 1024 ** 3;

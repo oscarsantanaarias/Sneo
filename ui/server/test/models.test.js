@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { downloadState, modelCatalog, startDownload } from '../models.js';
+import { downloadState, dropDownload, modelCatalog, startDownload, stopDownload } from '../models.js';
 
 test('the store offers the fast draft and puts it beside an installed model', async (t) => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'sneo-store-'));
@@ -75,4 +75,54 @@ test('the store lists only the NemoChonk and Muse files the engine reads', async
   assert.equal(list.find(item => item.quant === 'INT4-Q4_K').draftSize, 5);
   assert.equal(list.find(item => item.quant === 'INT4-Q4_K').recommended, true);
   assert.equal(list.find(item => item.quant === 'Q8_0').runs, 'Needs a card with more video memory');
+});
+
+test('deleting a stopped download removes only what it brought', async (t) => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'sneo-store-'));
+  const header = Buffer.alloc(24);
+  header.write('GGUF');
+  const name = 'Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf';
+  const other = path.join(folder, 'Muse-Glimmer-1.5-30B', 'mine.gguf');
+  fs.mkdirSync(path.dirname(other));
+  fs.writeFileSync(other, 'mine');
+  const real = globalThis.fetch;
+  const now = Date.now;
+  globalThis.fetch = async (url, options) => {
+    const at = String(url);
+    if(at.includes('/tree/')) return Response.json(at.includes('unsloth/Muse') ? [{type: 'file', path: name, size: 100, oid: name}] : []);
+    if(at.includes('/resolve/')){
+      if(options?.headers?.Range?.startsWith('bytes=0-')) return new Response(header);
+      return new Response(new ReadableStream({start(out){
+        out.enqueue(header);
+        options?.signal?.addEventListener('abort', () => out.error(new Error('aborted')));
+      }}));
+    }
+    if(at.endsWith('/api/models')) return Response.json({folder, architectures: ['muse-glimmer']});
+    return Response.json({sha: 'two'});
+  };
+  Date.now = () => now() + 864e5;
+  t.after(() => {
+    globalThis.fetch = real;
+    Date.now = now;
+    fs.rmSync(folder, {recursive: true, force: true});
+  });
+
+  const id = (await modelCatalog('http://engine')).options[0].id;
+  const part = path.join(folder, 'Muse-Glimmer-1.5-30B', `${name}.part`);
+  const begin = async () => {
+    await startDownload(id, 'http://engine');
+    while(!fs.statSync(part, {throwIfNoEntry: false})?.size) await new Promise(done => setTimeout(done, 10));
+  };
+
+  await begin();
+  stopDownload();
+  while(downloadState().state !== 'paused') await new Promise(done => setTimeout(done, 10));
+  assert.equal((await modelCatalog('http://engine')).options[0].partial, 24);
+  assert.equal((await dropDownload(id, 'http://engine')).state, 'idle');
+  assert.deepEqual(fs.readdirSync(path.dirname(part)), ['mine.gguf']);
+
+  // tambien mientras baja
+  await begin();
+  assert.equal((await dropDownload(id, 'http://engine')).state, 'idle');
+  assert.deepEqual(fs.readdirSync(path.dirname(part)), ['mine.gguf']);
 });

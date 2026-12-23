@@ -25,6 +25,9 @@ const sneoDraftBytes = 889036800;
 
 let catalog = null;
 let stopper = null;
+let working = null;
+// lo que bajo la descarga actual, para poder borrarlo sin tocar lo que ya estaba
+let made = {id: '', files: new Set()};
 let job = {state: 'idle', id: '', label: '', file: '', done: 0, total: 0, speed: 0, problem: '', note: ''};
 
 const hubJson = async (url) => {
@@ -191,6 +194,7 @@ export const modelCatalog = async (baseUrl) => {
   const memory = Math.max(0, facts.ramTotal - 6 * gb) + Math.max(0, facts.vramTotal - gb);
 
   const list = options.filter(option => facts.architectures.includes(option.arch)).map(option => {
+    const partial = facts.folder ? option.files.reduce((sum, file) => sum + (fs.statSync(partOf(facts.folder, file), {throwIfNoEntry: false})?.size || 0), 0) : 0;
     let present = 0;
     let shared = 0;
     let named = 0;
@@ -233,6 +237,7 @@ export const modelCatalog = async (baseUrl) => {
       older: present !== option.total && named === option.files.length,
       shared,
       needed,
+      partial,
       readerNeeded,
       readerSize: option.reader?.size || 0,
       draftNeeded,
@@ -392,8 +397,11 @@ const checkHeader = async (url, arch, signal) => {
   throw new Error('the model header is bigger than 64 MB, it does not look like a GGUF model');
 };
 
+const partOf = (folder, file) => `${path.join(folder, ...file.path.split('/'))}.part`;
+
 const fetchFile = async (url, file, target, signal) => {
   const part = `${target}.part`;
+  made.files.add(part);
   const have = await fsp.stat(part).then(stat => stat.size).catch(() => 0);
   let start = have > file.size ? 0 : have;
   const res = await fetch(url, {headers: start ? {Range: `bytes=${start}-`} : {}, signal});
@@ -438,6 +446,7 @@ const fetchFile = async (url, file, target, signal) => {
   }
 
   await fsp.rename(part, target);
+  made.files.add(target);
 };
 
 const runDownload = async (option, folder, baseUrl, part) => {
@@ -471,6 +480,7 @@ const runDownload = async (option, folder, baseUrl, part) => {
     if(twin){
       job.note = `${file.name} is the same file as ${path.basename(twin.full)}, linking it instead of downloading`;
       await fsp.link(twin.full, target).catch(async () => await fsp.copyFile(twin.full, target));
+      made.files.add(target);
       job.done += file.size;
       job.note = '';
       continue;
@@ -480,6 +490,7 @@ const runDownload = async (option, folder, baseUrl, part) => {
   }
 
   job.state = 'done';
+  made = {id: '', files: new Set()};
   job.speed = 0;
   job.note = `${option.label} is ready in ${folder}`;
   catalog = null;
@@ -515,7 +526,11 @@ export const startDownload = async (id, baseUrl, part) => {
     throw new Error('this model has no draft layer');
   }
 
-  runDownload(option, facts.folder, baseUrl, part).catch(e => {
+  if(made.id !== id){
+    made = {id, files: new Set()};
+  }
+
+  working = runDownload(option, facts.folder, baseUrl, part).catch(e => {
     job.speed = 0;
     job.state = stopper?.signal.aborted ? 'paused' : 'error';
     job.problem = stopper?.signal.aborted ? '' : e.message;
@@ -526,6 +541,41 @@ export const startDownload = async (id, baseUrl, part) => {
 
 export const stopDownload = () => {
   stopper?.abort();
+  return job;
+};
+
+// para la descarga y borra lo que dejo a medias. Un modelo ya instalado no se toca
+export const dropDownload = async (id, baseUrl) => {
+  const option = (await readCatalog()).find(item => item.id === id);
+
+  if(!option){
+    throw new Error('that model is not in the list');
+  }
+
+  if(job.id === id){
+    stopper?.abort();
+    await working;
+
+    if(job.state === 'done'){
+      throw new Error(`${option.label} already finished downloading`);
+    }
+  }
+
+  const {folder} = await engineInfo(baseUrl);
+  const files = new Set(folder ? option.files.map(file => partOf(folder, file)) : []);
+
+  if(made.id === id){
+    made.files.forEach(file => files.add(file));
+  }
+
+  for(const file of files){
+    await fsp.rm(file, {force: true});
+    // la carpeta del modelo se va solo si quedo vacia
+    if(path.dirname(file) !== path.resolve(folder)) await fsp.rmdir(path.dirname(file)).catch(() => {});
+  }
+
+  if(made.id === id) made = {id: '', files: new Set()};
+  if(job.id === id) job = {state: 'idle', id: '', label: '', file: '', done: 0, total: 0, speed: 0, problem: '', note: ''};
   return job;
 };
 

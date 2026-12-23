@@ -22,6 +22,7 @@ export default function ModelStore({apiUrl, onClose, onReady}) {
   const [problem, setProblem] = useState('');
   const [job, setJob] = useState(null);
   const [busy, setBusy] = useState('');
+  const [asking, setAsking] = useState('');
 
   const loadStore = async () => {
     try {
@@ -90,6 +91,33 @@ export default function ModelStore({apiUrl, onClose, onReady}) {
     setJob(await req.json());
   };
 
+  // el primer clic pregunta y el segundo borra
+  const drop = async (id) => {
+    if(asking !== id) return setAsking(id);
+    setAsking('');
+    setBusy(id);
+    try {
+      const req = await fetch(`${apiUrl}/api/engine/download/delete`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({id})
+      });
+      const res = await req.json();
+      if(!req.ok) throw new Error(res.message);
+      await loadStore();
+    } catch(e) {
+      setProblem(e.message);
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const dropButton = (id, bytes) => (
+    <button type="button" className="btn btn-ghost store-drop" disabled={!!busy} onClick={() => drop(id)} onBlur={() => setAsking('')}>
+      {asking === id ? tr('Delete {0}?', gb(bytes)) : tr('Delete')}
+    </button>
+  );
+
   const running = job && ['checking', 'downloading'].includes(job.state);
   const share = job?.total ? Math.min(100, job.done / job.total * 100) : 0;
 
@@ -132,6 +160,7 @@ export default function ModelStore({apiUrl, onClose, onReady}) {
             <div className="store-job-foot">
               <span>{job.problem || tr(job.note) || job.file}</span>
               {running && <button type="button" className="btn btn-ghost" onClick={pause}>{tr('Pause')}</button>}
+              {job.state !== 'done' && job.id && dropButton(job.id, job.done)}
               {(job.state === 'paused' || job.state === 'error') && job.id && (
                 <button type="button" className="btn btn-ghost" disabled={!!busy} onClick={() => download(job.id)}>{tr('Resume')}</button>
               )}
@@ -193,6 +222,7 @@ export default function ModelStore({apiUrl, onClose, onReady}) {
                     {busy === item.id ? tr('Starting...') : tr('Get draft {0}', gb(item.draftNeeded))}
                   </button>
                 )}
+                {item.partial > 0 && item.id !== job?.id && dropButton(item.id, item.partial)}
                 {item.installed
                   ? <span className="store-have"><i className="fa-solid fa-check"></i>{tr('Installed')}</span>
                   : (

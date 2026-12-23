@@ -616,6 +616,7 @@
   "Stopped": "Detenido",
   "Pause": "Pausar",
   "Resume": "Seguir",
+  "Delete {0}?": "¿Borrar {0}?",
   "Best fit for this PC": "El mejor para este PC",
   "On disk": "En el disco",
   "No draft": "Sin borrador",

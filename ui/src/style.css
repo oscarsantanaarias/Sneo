@@ -4660,6 +4660,10 @@ textarea:focus {
   white-space: nowrap;
 }
 
+.store-drop {
+  color: var(--danger);
+}
+
 .store-job.failed .store-job-foot span {
   color: var(--danger);
   white-space: normal;

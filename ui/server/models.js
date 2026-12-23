@@ -12,9 +12,9 @@ const repos = [
   // only deja las versiones con pesos que el motor lee, tested es la que ya probamos
   {repo: 'unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF', family: 'Mistral 5 Nano NemoChonk 95B-A7B', kind: 'General', arch: 'nemochonk', base: 'NemoChonk-Nano-95B-A7B-Preview-', sub: 'NemoChonk', only: ['UD-IQ3_XXS', 'UD-Q3_K_XL', 'UD-Q4_K_XL', 'UD-Q8_K_XL'], tested: 'UD-IQ3_XXS'},
   {repo: 'Xylolabs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF', family: 'Mistral 5 Nano NemoChonk 95B-A7B', kind: 'General', arch: 'nemochonk', base: 'NemoChonk-Nano-95B-A7B-Preview-', sub: 'NemoChonk', only: ['GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XL', 'MXFP4_MOE']},
-  // el camino rapido de muse es solo para int4, en las demas su borrador no ayuda y no se baja
+  // int4 y las de quick van por el camino rapido y bajan el borrador, en las demas no ayuda
   {repo: 'meta-models/Muse-Glimmer-1.5-30B-GGUF', family: 'Muse Glimmer 1.5 30B', kind: 'General', arch: 'muse-glimmer', base: 'Muse-Glimmer-1.5-30B-', sub: 'Muse-Glimmer-1.5-30B', only: ['INT4-Q4_K'], tested: 'INT4-Q4_K', ownDraft: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf'},
-  {repo: 'unsloth/Muse-Glimmer-1.5-30B-GGUF', family: 'Muse Glimmer 1.5 30B', kind: 'General', arch: 'muse-glimmer', base: 'Muse-Glimmer-1.5-30B-', sub: 'Muse-Glimmer-1.5-30B', only: ['UD-IQ2_XXS', 'UD-IQ3_M', 'UD-Q5_K_M', 'UD-Q6_K_XL', 'Q8_0']}
+  {repo: 'unsloth/Muse-Glimmer-1.5-30B-GGUF', family: 'Muse Glimmer 1.5 30B', kind: 'General', arch: 'muse-glimmer', base: 'Muse-Glimmer-1.5-30B-', sub: 'Muse-Glimmer-1.5-30B', only: ['UD-IQ2_XXS', 'UD-IQ3_M', 'UD-Q5_K_M', 'UD-Q6_K_XL', 'Q8_0'], quick: ['UD-Q5_K_M'], ownDraft: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', draftRepo: 'meta-models/Muse-Glimmer-1.5-30B-GGUF'}
 ];
 // muse va entero en la tarjeta: ademas del modelo caben su borrador, el contexto y la memoria de trabajo
 const museRoom = 4 * 1024 ** 3;
@@ -46,12 +46,14 @@ const readCatalog = async () => {
   }
 
   const options = [];
+  const seen = {};
 
-  for(const {repo, family, kind, arch, tuned, base, sub, sneoDraft, mtp, only, tested, ownDraft} of repos){
+  for(const {repo, family, kind, arch, tuned, base, sub, sneoDraft, mtp, only, tested, ownDraft, quick, draftRepo} of repos){
     const placed = (from) => sub ? path.posix.join(sub, from) : from;
     const info = await hubJson(`https://huggingface.co/api/models/${repo}`);
     const tree = await hubJson(`https://huggingface.co/api/models/${repo}/tree/${info.sha}?recursive=1`);
     const groups = new Map();
+    seen[repo] = {tree, revision: info.sha};
 
     for(const entry of tree){
       const name = path.posix.basename(entry.path || '');
@@ -73,7 +75,7 @@ const readCatalog = async () => {
       }
 
       const id = `${repo}:${quant}`;
-      const group = groups.get(id) || {id, repo, revision: info.sha, family, kind, arch, tuned: !!tuned, tested: tested === quant, sneoDraft, quant, label: `${kind} ${quant}`, files: [], total: 0};
+      const group = groups.get(id) || {id, repo, revision: info.sha, family, kind, arch, tuned: !!tuned, tested: tested === quant, quick: !!quick?.includes(quant), sneoDraft, quant, label: `${kind} ${quant}`, files: [], total: 0};
       group.files.push({path: placed(entry.path), from: entry.path, name, size: entry.size || entry.lfs?.size || 0, oid: entry.lfs?.oid || entry.oid || ''});
       group.total += entry.size || entry.lfs?.size || 0;
       groups.set(id, group);
@@ -94,11 +96,12 @@ const readCatalog = async () => {
         group.reader = {path: path.posix.join(path.posix.dirname(group.files[0].path), name), from: reader.path, name, size: reader.size || reader.lfs?.size || 0, oid: reader.lfs?.oid || reader.oid || ''};
       }
       group.drafts = drafts.map(draft => ({path: placed(draft.path), from: draft.path, name: path.posix.basename(draft.path), size: draft.size || draft.lfs?.size || 0, oid: draft.lfs?.oid || draft.oid || ''}));
-      const own = ownDraft && tree.find(entry => entry.type === 'file' && entry.path === ownDraft);
+      const from = seen[draftRepo || repo];
+      const own = ownDraft && (!quick || group.quick) && from?.tree.find(entry => entry.type === 'file' && entry.path === ownDraft);
       if(own){
-        // muse busca su borrador al lado y con su mismo nombre
-        const name = `dflash-${group.files[0].name}`;
-        group.drafts = [{path: path.posix.join(path.posix.dirname(group.files[0].path), name), from: own.path, name, size: own.size || own.lfs?.size || 0, oid: own.lfs?.oid || own.oid || ''}];
+        // muse busca su borrador al lado: el de su mismo nombre o el de int4
+        const name = draftRepo ? ownDraft : `dflash-${group.files[0].name}`;
+        group.drafts = [{repo: draftRepo || repo, revision: from.revision, path: path.posix.join(path.posix.dirname(group.files[0].path), name), from: own.path, name, size: own.size || own.lfs?.size || 0, oid: own.lfs?.oid || own.oid || ''}];
       }
       options.push(group);
     }
@@ -247,7 +250,7 @@ export const modelCatalog = async (baseUrl) => {
       ratio,
       tested: option.tested,
       runs:
-        whole ? ratio > 1 ? 'Needs a card with more video memory' : option.tested ? 'Runs whole on the card, the fastest one' : 'Runs whole on the card, much slower than INT4' :
+        whole ? ratio > 1 ? 'Needs a card with more video memory' : option.tested ? 'Runs whole on the card, the fastest one' : option.quick ? 'Runs whole on the card, finer weights but slower than INT4' : 'Runs whole on the card, much slower than INT4' :
         ratio <= 1 ? 'Runs from memory' :
         ratio <= 2.3 ? 'Hot experts stay in memory, the rest come from the SSD' :
         ratio <= 4 ? 'Reads many experts from the SSD each token (slower)' :
@@ -451,7 +454,7 @@ const fetchFile = async (url, file, target, signal) => {
 
 const runDownload = async (option, folder, baseUrl, part) => {
   const signal = stopper.signal;
-  const link = (file) => `https://huggingface.co/${option.repo}/resolve/${option.revision}/${(file.from || file.path).split('/').map(encodeURIComponent).join('/')}`;
+  const link = (file) => `https://huggingface.co/${file.repo || option.repo}/resolve/${file.revision || option.revision}/${(file.from || file.path).split('/').map(encodeURIComponent).join('/')}`;
   const files = part === 'draft' ? option.drafts : [...option.files, option.reader, ...option.drafts].filter(Boolean);
   job = {state: 'checking', id: option.id, label: option.label, file: option.files[0].name, done: 0, total: files.reduce((sum, file) => sum + file.size, 0), speed: 0, problem: '', note: 'checking the model header'};
   const options = await readCatalog();

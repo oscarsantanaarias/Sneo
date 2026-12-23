@@ -1858,7 +1858,10 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
             std::string kernel = (gated ? "museGated" : twin ? "museTwin" : lean ? "museLean" : flat ? "museFlat" : "museBuild") + std::to_string(slices);
             if(kind && !lean) kernel = (gated ? "museSlabGated" : "museSlab") + std::to_string(kind) + "x" + std::to_string(slices);
             if(reading) kernel = (gated ? "museReadGated" : "museRead") + std::to_string(kind);
-            go(kernel.c_str(), (count + 8 * slices - 1) / (8 * slices), blocks, 32, reading ? 2 : lean && kind ? 4 : twin || lean ? 3 : kind ? (gated ? (slices > 2 ? 2 : 1) : kind == 12 ? (slices > 2 ? 2 : 3) : kind == 13 ? 2 : 4) : crew[gated][slices - 1], wall, musePacked, units, count);
+            // al leer textos los bloques avanzan primero por filas
+            int wide = (count + 8 * slices - 1) / (8 * slices);
+            if(reading) std::swap(wide, blocks);
+            go(kernel.c_str(), wide, blocks, 32, reading ? 2 : lean && kind ? 4 : twin || lean ? 3 : kind ? (gated ? (slices > 2 ? 2 : 1) : kind == 12 ? (slices > 2 ? 2 : 3) : kind == 13 ? 2 : 4) : crew[gated][slices - 1], wall, musePacked, units, count);
         };
         auto multiply = [&](std::string name, uint64_t src, uint64_t dst, int count, bool skipQuant = false) {
             auto t = tensor(name);

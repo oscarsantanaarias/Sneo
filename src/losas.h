@@ -518,6 +518,7 @@ extern "C" __global__ void __launch_bounds__(64) museGated4(const MuseWall wall,
 extern "C" __global__ void __launch_bounds__(64) museGated6(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<6,2,true>(wall,slices,units,count);}
 #endif
 #ifdef SLABS
+// los bloques avanzan primero por filas: los que caen en el mismo nucleo comparten el trozo de texto y sale de la cache
 // para leer textos: cada grupo de hilos lleva 16 filas y todos van a la vez por el mismo trozo del texto, asi se trae una sola vez
 // GATED: la primera mitad de los grupos lleva la compuerta y la otra la subida
 template<int SLICES,int CREW,bool GATED,int KIND>
@@ -525,14 +526,14 @@ __device__ __forceinline__ void museRead(const MuseWall& wall,const MuseSlice* s
     const int SPAN=GATED?CREW/2:CREW,HALF=MuseKind<KIND>::BYTES/2;
     __shared__ float room[GATED?SPAN:1][SLICES][128];
     int lane=threadIdx.x,mate=threadIdx.y%SPAN,which=GATED?threadIdx.y/SPAN:0;
-    while(!GATED&&blockIdx.y>=wall.until[which]) which++;
-    int wide=wall.rows[which],start=(blockIdx.y-(which&&!GATED?wall.until[which-1]:0))*SPAN+mate,groups=(count+7)>>3;
+    while(!GATED&&blockIdx.x>=wall.until[which]) which++;
+    int wide=wall.rows[which],start=(blockIdx.x-(which&&!GATED?wall.until[which-1]:0))*SPAN+mate,groups=(count+7)>>3;
     const u8* slab=wall.bricks[which]+((u64)(start>>1)*units*2+(start&1))*HALF;
     const MuseSlice* feed[SLICES];
     float s[SLICES][4];
     #pragma unroll
     for(int c=0;c<SLICES;c++){
-        feed[c]=slices+(u64)min(blockIdx.x*SLICES+c,groups-1)*units;
+        feed[c]=slices+(u64)min(blockIdx.y*SLICES+c,groups-1)*units;
         s[c][0]=0.f;s[c][1]=0.f;s[c][2]=0.f;s[c][3]=0.f;
     }
     #pragma unroll 1
@@ -550,7 +551,7 @@ __device__ __forceinline__ void museRead(const MuseWall& wall,const MuseSlice* s
     }
     #pragma unroll
     for(int c=0;c<SLICES;c++){
-        int word=(blockIdx.x*SLICES+c)*8+(lane&3)*2,row=start*16+(lane>>2);
+        int word=(blockIdx.y*SLICES+c)*8+(lane&3)*2,row=start*16+(lane>>2);
         if(GATED){
             float4 up=*(const float4*)&room[mate][c][lane*4];
             s[c][0]=GATE(s[c][0])*up.x;

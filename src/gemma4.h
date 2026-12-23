@@ -643,8 +643,16 @@ extern "C" __global__ void __launch_bounds__(256) gemmaFew512(const float* q, co
 }
 
 #if __CUDA_ARCH__ >= 800
-__device__ __forceinline__ void gemmaMma(float* c, const u32* a, u32 b0, u32 b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};" : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+// suma en 16 bits, en las tarjetas de juego sumar en 32 va a la mitad
+__device__ __forceinline__ void gemmaHalfMma(u32* c, const u32* a, u32 b0, u32 b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};" : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// pasa a 32 bits lo que llevan sumado 64 productos
+__device__ __forceinline__ void gemmaSpill(float* sum, u32* c) {
+    #pragma unroll
+    for(int i = 0; i < 4; i++) sum[i] += half((u16)(c[i >> 1] >> (i & 1) * 16));
+    c[0] = c[1] = 0u;
 }
 
 __device__ __forceinline__ void gemmaQuad(u32* r, const void* p) {
@@ -663,40 +671,29 @@ __device__ __forceinline__ u32 gemmaTwo(float low, float high) {
     return r;
 }
 
-// atencion de prompt con nucleos tensoriales: 64 filas por bloque (tokens por cabezas de su clave), cada warp lleva 16 filas
-// y en las capas de 512 dos warps comparten filas y cada uno suma la mitad de las dimensiones de salida
-// las claves y despues los valores de un tramo pasan por la memoria compartida y el softmax se lleva en linea
-template<int HD, int G, int KT>
+// atencion de prompt con nucleos tensoriales: ROWS filas por bloque (tokens por cabezas de su clave) de 16 en 16
+// cada 16 filas las llevan SHARE warps, cada uno multiplica su parte de las dimensiones y las notas se juntan en la memoria compartida
+// las consultas van en registros, las claves y despues los valores de un tramo pasan por la memoria compartida y el softmax se lleva en linea
+template<int HD, int G, int KT, int ROWS, int SHARE>
 __device__ __forceinline__ void gemmaFlashAttend(const float* q, const u16* keys, const u16* values, const int* positions, float* output, int count, int heads, int kvHeads, int ring, int window) {
-    constexpr int ROWS = 64;
     constexpr int QT = ROWS / G;
     constexpr int PAD = HD + 8;
-    constexpr int HALVES = HD / 256;
+    constexpr int DIMS = HD / SHARE;
     constexpr int NT = KT / 8;
     extern __shared__ __align__(16) u8 room[];
-    u16* qs = (u16*)room;
-    u16* ks = qs + ROWS * PAD;
-    int* tokenPos = (int*)(ks + KT * PAD);
+    u16* ks = (u16*)room;
+    u16* vs = ks + KT * PAD;
+    int* tokenPos = (int*)(vs + KT * PAD);
     int* slotOf = tokenPos + QT;
+    float4* partOf = (float4*)(slotOf + KT);
     int kv = blockIdx.x;
     int first = blockIdx.y * QT;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int threads = blockDim.x;
-    int group = warp / HALVES;
-    int part = warp % HALVES;
+    int group = warp / SHARE;
+    int part = warp % SHARE;
     int g = lane >> 2, t4 = lane & 3;
     if(tid < QT) tokenPos[tid] = first + tid < count ? positions[first + tid] : -1;
-    for(int i = tid; i < ROWS * HD / 8; i += threads){
-        int row = i / (HD / 8), chunk = i % (HD / 8);
-        int tok = first + row / G;
-        uint4 packed = make_uint4(0, 0, 0, 0);
-        if(tok < count){
-            const float4* from = (const float4*)(q + ((u64)tok * heads + kv * G + row % G) * HD + chunk * 8);
-            float4 a = from[0], b = from[1];
-            packed = make_uint4(gemmaTwo(a.x, a.y), gemmaTwo(a.z, a.w), gemmaTwo(b.x, b.y), gemmaTwo(b.z, b.w));
-        }
-        *(uint4*)(qs + row * PAD + chunk * 8) = packed;
-    }
     __syncthreads();
     int lowest = 0x7fffffff, highest = -1;
     for(int i = 0; i < QT; i++){
@@ -707,9 +704,19 @@ __device__ __forceinline__ void gemmaFlashAttend(const float* q, const u16* keys
     // las dos filas de este hilo dentro de las 16 del warp: g y g+8
     int rowA = group * 16 + g, rowB = rowA + 8;
     int posA = tokenPos[rowA / G], posB = tokenPos[rowB / G];
-    float o[32][4];
+    int tokA = first + rowA / G, tokB = first + rowB / G;
+    u32 query[DIMS / 16][4];
+    const float* askA = q + ((u64)min(tokA, count - 1) * heads + kv * G + rowA % G) * HD + part * DIMS + t4 * 2;
+    const float* askB = q + ((u64)min(tokB, count - 1) * heads + kv * G + rowB % G) * HD + part * DIMS + t4 * 2;
     #pragma unroll
-    for(int n = 0; n < 32; n++) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+    for(int i = 0; i < DIMS / 8; i++){
+        float2 x = *(const float2*)(askA + i * 8), y = *(const float2*)(askB + i * 8);
+        query[i / 2][i % 2 * 2] = gemmaTwo(x.x, x.y);
+        query[i / 2][i % 2 * 2 + 1] = gemmaTwo(y.x, y.y);
+    }
+    float o[DIMS / 8][4];
+    #pragma unroll
+    for(int n = 0; n < DIMS / 8; n++) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
     float topA = -1e30f, topB = -1e30f, sumA = 0.0f, sumB = 0.0f;
     for(int at = lowest; at <= highest; at += KT){
         int end = min(highest + 1, at + KT);
@@ -721,24 +728,50 @@ __device__ __forceinline__ void gemmaFlashAttend(const float* q, const u16* keys
         for(int i = tid; i < KT * HD / 8; i += threads){
             int key = i / (HD / 8), chunk = i % (HD / 8);
             int slot = slotOf[key];
-            uint4 v = make_uint4(0, 0, 0, 0);
-            if(slot >= 0) v = __ldg((const uint4*)(keys + ((u64)slot * kvHeads + kv) * HD + chunk * 8));
-            *(uint4*)(ks + key * PAD + chunk * 8) = v;
+            uint4 k = make_uint4(0, 0, 0, 0), v = k;
+            if(slot >= 0){
+                u64 from = ((u64)slot * kvHeads + kv) * HD + chunk * 8;
+                k = __ldg((const uint4*)(keys + from));
+                v = __ldg((const uint4*)(values + from));
+            }
+            *(uint4*)(ks + key * PAD + chunk * 8) = k;
+            *(uint4*)(vs + key * PAD + chunk * 8) = v;
         }
         __syncthreads();
         float s[NT][4];
         #pragma unroll
         for(int j = 0; j < NT; j++) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
-        #pragma unroll 2
-        for(int kk = 0; kk < HD / 16; kk++){
-            u32 a[4];
-            gemmaQuad(a, qs + (group * 16 + (lane & 15)) * PAD + kk * 16 + (lane >> 4) * 8);
+        u32 near[NT][2];
+        #pragma unroll
+        for(int j = 0; j < NT; j++) near[j][0] = near[j][1] = 0u;
+        #pragma unroll
+        for(int kk = 0; kk < DIMS / 16; kk++){
             #pragma unroll
             for(int j = 0; j < NT; j += 2){
                 u32 b[4];
-                gemmaQuad(b, ks + (j * 8 + (lane & 7) + (lane >> 4) * 8) * PAD + kk * 16 + ((lane >> 3) & 1) * 8);
-                gemmaMma(s[j], a, b[0], b[1]);
-                gemmaMma(s[j + 1], a, b[2], b[3]);
+                gemmaQuad(b, ks + (j * 8 + (lane & 7) + (lane >> 4) * 8) * PAD + part * DIMS + kk * 16 + ((lane >> 3) & 1) * 8);
+                gemmaHalfMma(near[j], query[kk], b[0], b[1]);
+                gemmaHalfMma(near[j + 1], query[kk], b[2], b[3]);
+            }
+            if((kk & 3) == 3){
+                #pragma unroll
+                for(int j = 0; j < NT; j++) gemmaSpill(s[j], near[j]);
+            }
+        }
+        if(SHARE > 1){
+            #pragma unroll
+            for(int j = 0; j < NT; j++) partOf[(warp * NT + j) * 32 + lane] = make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+            __syncthreads();
+            #pragma unroll
+            for(int m = 1; m < SHARE; m++){
+                #pragma unroll
+                for(int j = 0; j < NT; j++){
+                    float4 other = partOf[((group * SHARE + (part + m) % SHARE) * NT + j) * 32 + lane];
+                    s[j][0] += other.x;
+                    s[j][1] += other.y;
+                    s[j][2] += other.z;
+                    s[j][3] += other.w;
+                }
             }
         }
         // mascara causal y de ventana y maximo de cada fila entre los cuatro hilos que la comparten
@@ -779,31 +812,30 @@ __device__ __forceinline__ void gemmaFlashAttend(const float* q, const u16* keys
             }
         }
         #pragma unroll
-        for(int n = 0; n < 32; n++){
+        for(int n = 0; n < DIMS / 8; n++){
             o[n][0] *= keepA;
             o[n][1] *= keepA;
             o[n][2] *= keepB;
             o[n][3] *= keepB;
         }
-        __syncthreads();
-        for(int i = tid; i < KT * HD / 8; i += threads){
-            int key = i / (HD / 8), chunk = i % (HD / 8);
-            int slot = slotOf[key];
-            uint4 v = make_uint4(0, 0, 0, 0);
-            if(slot >= 0) v = __ldg((const uint4*)(values + ((u64)slot * kvHeads + kv) * HD + chunk * 8));
-            *(uint4*)(ks + key * PAD + chunk * 8) = v;
-        }
-        __syncthreads();
+        u32 a[KT / 16][4];
         #pragma unroll
         for(int c = 0; c < KT / 16; c++){
-            u32 a[4] = {gemmaTwo(s[2 * c][0], s[2 * c][1]), gemmaTwo(s[2 * c][2], s[2 * c][3]), gemmaTwo(s[2 * c + 1][0], s[2 * c + 1][1]), gemmaTwo(s[2 * c + 1][2], s[2 * c + 1][3])};
             #pragma unroll
-            for(int n = 0; n < 32; n += 2){
+            for(int k = 0; k < 4; k++) a[c][k] = gemmaTwo(s[2 * c + k / 2][k % 2 * 2], s[2 * c + k / 2][k % 2 * 2 + 1]);
+        }
+        #pragma unroll
+        for(int n = 0; n < DIMS / 8; n += 2){
+            u32 sums[2][2] = {{0u, 0u}, {0u, 0u}};
+            #pragma unroll
+            for(int c = 0; c < KT / 16; c++){
                 u32 b[4];
-                gemmaQuadT(b, ks + (c * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * PAD + part * 256 + n * 8 + (lane >> 4) * 8);
-                gemmaMma(o[n], a, b[0], b[1]);
-                gemmaMma(o[n + 1], a, b[2], b[3]);
+                gemmaQuadT(b, vs + (c * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * PAD + part * DIMS + n * 8 + (lane >> 4) * 8);
+                gemmaHalfMma(sums[0], a[c], b[0], b[1]);
+                gemmaHalfMma(sums[1], a[c], b[2], b[3]);
             }
+            gemmaSpill(o[n], sums[0]);
+            gemmaSpill(o[n + 1], sums[1]);
         }
         __syncthreads();
     }
@@ -813,11 +845,10 @@ __device__ __forceinline__ void gemmaFlashAttend(const float* q, const u16* keys
     sumB += __shfl_xor_sync(0xffffffff, sumB, 2);
     float invA = sumA > 0.0f ? 1.0f / sumA : 0.0f;
     float invB = sumB > 0.0f ? 1.0f / sumB : 0.0f;
-    int tokA = first + rowA / G, tokB = first + rowB / G;
-    float* outA = output + ((u64)tokA * heads + kv * G + rowA % G) * HD + part * 256 + t4 * 2;
-    float* outB = output + ((u64)tokB * heads + kv * G + rowB % G) * HD + part * 256 + t4 * 2;
+    float* outA = output + ((u64)tokA * heads + kv * G + rowA % G) * HD + part * DIMS + t4 * 2;
+    float* outB = output + ((u64)tokB * heads + kv * G + rowB % G) * HD + part * DIMS + t4 * 2;
     #pragma unroll
-    for(int n = 0; n < 32; n++){
+    for(int n = 0; n < DIMS / 8; n++){
         if(tokA < count) *(float2*)(outA + n * 8) = make_float2(o[n][0] * invA, o[n][1] * invA);
         if(tokB < count) *(float2*)(outB + n * 8) = make_float2(o[n][2] * invB, o[n][3] * invB);
     }
@@ -826,13 +857,13 @@ __device__ __forceinline__ void gemmaFlashAttend(const float* q, const u16* keys
 
 extern "C" __global__ void __launch_bounds__(128) gemmaFlash256(const float* q, const u16* keys, const u16* values, const int* positions, float* output, int count, int heads, int kvHeads, int ring, int window) {
 #if __CUDA_ARCH__ >= 800
-    gemmaFlashAttend<256, 2, 64>(q, keys, values, positions, output, count, heads, kvHeads, ring, window);
+    gemmaFlashAttend<256, 2, 32, 64, 1>(q, keys, values, positions, output, count, heads, kvHeads, ring, window);
 #endif
 }
 
 extern "C" __global__ void __launch_bounds__(256) gemmaFlash512(const float* q, const u16* keys, const u16* values, const int* positions, float* output, int count, int heads, int kvHeads, int ring, int window) {
 #if __CUDA_ARCH__ >= 800
-    gemmaFlashAttend<512, 8, 32>(q, keys, values, positions, output, count, heads, kvHeads, ring, window);
+    gemmaFlashAttend<512, 8, 32, 64, 2>(q, keys, values, positions, output, count, heads, kvHeads, ring, window);
 #endif
 }
 

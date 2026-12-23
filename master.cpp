@@ -2385,6 +2385,38 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
                 return ok;
             };
         }
+        if(brain.gpu->nemo && brain.gpu->nemoRun->draft.ready){
+            static DraftPlanner planner;
+            hooks.planner = &planner;
+            NemoRun::Draft& draft = brain.gpu->nemoRun->draft;
+            draft.lastSize = 0;
+            draft.rest = 4;
+            hooks.tree = [&](int token, DraftTree& tree, std::mt19937_64& random){
+                uint64_t asked = nowMicros();
+                if(!draft.worth(asked, brain.tokens().size()) || !brain.gpu->nemoGuess(token)) return false;
+                tree = brain.gpu->nemoChain(token, request.temperature, request.minP, random);
+                proposeMs += (nowMicros() - asked) / 1000.0;
+                return tree.nodes.size() > 1;
+            };
+            hooks.treeRows = [&](const DraftTree& tree, std::vector<float>& rows){
+                uint64_t asked = nowMicros();
+                std::vector<int> ids, positions;
+                for(const DraftNode& node : tree.nodes){
+                    ids.push_back(node.id);
+                    positions.push_back((int)brain.tokens().size() + node.depth);
+                }
+                if(!brain.gpu->markRows((int)ids.size())) return false;
+                rows = brain.gpu->forwardAll(ids, positions);
+                verifyMs += (nowMicros() - asked) / 1000.0;
+                return !rows.empty();
+            };
+            hooks.treeKeep = [&](const std::vector<int>& path){
+                uint64_t asked = nowMicros();
+                bool ok = brain.gpu->nemoSettle((int)path.size());
+                commitMs += (nowMicros() - asked) / 1000.0;
+                return ok;
+            };
+        }
         hooks.copyLimit = engine.copyReach;
         if(brain.gpu->hy4 || brain.gpu->muse) hooks.copyLeast = 8;
         if(brain.gpu->museFlash) hooks.propose = [&](int token,int most){

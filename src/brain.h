@@ -186,6 +186,9 @@ struct Brain {
                     next->museFlash = true;
                 }
             }
+            // el borrador de nemochonk va en la carpeta DFlash2, al lado del modelo
+            std::filesystem::path chonk = std::filesystem::path(path).parent_path() / "DFlash2" / "model.safetensors";
+            if(wantDraft && std::filesystem::path(path).filename().string().rfind("NemoChonk", 0) == 0 && std::filesystem::exists(chonk)) next->draftBlock = chonk.string();
             next->relayLimit = std::max(2, std::min(33, std::max(draftLength, copyReach) + 1));
             next->graphRows = std::max(5, std::min(9, std::max(draftLength, copyReach) + 1));
             next->foresee = foresee;

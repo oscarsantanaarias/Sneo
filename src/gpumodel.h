@@ -38,6 +38,7 @@ struct GpuMatrix {
 #include "ink.h"
 #include "lfm3.h"
 #include "safetensors.h"
+#include "drafttree.h"
 
 inline std::atomic<bool> stopLoading{false};
 
@@ -355,11 +356,17 @@ struct GpuModel {
     static constexpr int NEMO_TRAIL = 8;
     bool nemoKeep(int slot, bool keep);
     bool nemoAccept(int count);
+    bool nemoKit();
+    bool loadNemoDraft();
+    void nemoLearn(int n, const std::function<void(const char*, int, int, void**)>& go);
+    bool nemoGuess(int token);
+    DraftTree nemoChain(int token, double temperature, double least, std::mt19937_64& random);
+    bool nemoSettle(int count);
     // muse: hasta donde se escribio y cuantas palabras se puede volver atras sin haber pisado lo que mira
     size_t museTop = 0;
     static constexpr int museBack = 8192, museDraftSpan = 2560 + museBack;
     void nemoClose();
-    bool loadNemo();
+    bool loadNemo(int threads);
     std::vector<float> forwardNemo(const std::vector<int>& ids,const std::vector<int>& positions);
     int museHeads = 0, museGroups = 0, museDim = 0, museWindow = 0;
     float museTheta = 0, museEps = 0, museScale = 0, museCap = 0;
@@ -1377,7 +1384,7 @@ struct GpuModel {
     bool loadFile(const ModelFile& opened, const std::string& path, int threads) {
         keepFullSpeed();
         file = opened;
-        if(file.arch=="nemochonk") return loadNemo();
+        if(file.arch=="nemochonk") return loadNemo(threads);
         if(file.arch == "dflash"){
             problem = "Select the main model, not its DFlash assistant";
             return false;
@@ -8291,4 +8298,6 @@ struct GpuModel {
 #include "lfm3run.h"
 #include "flash.h"
 #include "muse.h"
+#include "nemohands.h"
 #include "nemo.h"
+#include "nemodraft.h"

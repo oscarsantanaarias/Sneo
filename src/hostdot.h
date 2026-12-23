@@ -115,7 +115,28 @@ inline void kScaleMin(int j, const uint8_t* s, int& sc, int& m) {
 template<int TYPE>
 inline void groupCodes(const uint8_t* block, int g, float base, __m256i& mag, __m256i& sign, __m256& scale, float& drop) {
     const __m256i nibble = _mm256_set1_epi8(15);
-    if constexpr(TYPE == 23){
+    if constexpr(TYPE == 10 || TYPE == 11){
+        // 10: dos bits, cada 16 pesos su escala; el minimo se resta aparte. 11: dos bits mas uno y escala de 6 bits
+        __m256i raw = _mm256_loadu_si256((const __m256i*)(block + (TYPE == 10 ? 16 : 32) + 32 * (g / 4)));
+        __m256i w = _mm256_and_si256(_mm256_srl_epi16(raw, _mm_cvtsi32_si128(2 * (g % 4))), _mm256_set1_epi8(3));
+        int left, right;
+        if constexpr(TYPE == 10){
+            mag = w;
+            sign = _mm256_set1_epi8(1);
+            left = block[2 * g] & 15;
+            right = block[2 * g + 1] & 15;
+        } else {
+            __m256i top = _mm256_and_si256(_mm256_srl_epi16(_mm256_loadu_si256((const __m256i*)block), _mm_cvtsi32_si128(g)), _mm256_set1_epi8(1));
+            w = _mm256_sub_epi8(_mm256_or_si256(w, _mm256_slli_epi16(top, 2)), _mm256_set1_epi8(4));
+            mag = _mm256_sign_epi8(w, w);
+            sign = w;
+            const uint8_t* steps = block + 96;
+            auto step = [&](int j) { return (((steps[j % 8] >> (j < 8 ? 0 : 4)) & 15) | (((steps[8 + j % 4] >> (2 * (j / 4))) & 3) << 4)) - 32; };
+            left = step(2 * g);
+            right = step(2 * g + 1);
+        }
+        scale = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(base * (float)left)), _mm_set1_ps(base * (float)right), 1);
+    } else if constexpr(TYPE == 23){
         const __m128i table = _mm_loadu_si128((const __m128i*)nonLinear4);
         const __m128i mask = _mm_set1_epi8(15);
         __m128i raw = _mm_loadu_si128((const __m128i*)(block + 8 + 16 * g));
@@ -318,6 +339,10 @@ inline void rowDots(const uint8_t* row, int cols, const HostPacked& in, size_t a
     constexpr int perBlock = span / 32;
     constexpr uint64_t bytes = TYPE == 16
         ? 66
+        : TYPE == 10
+        ? 84
+        : TYPE == 11
+        ? 110
         : TYPE == 17
             ? 74
             : TYPE == 22
@@ -377,6 +402,12 @@ inline void rowDots(const uint8_t* row, int cols, const HostPacked& in, size_t a
                 part = _mm256_fmadd_ps(_mm256_cvtepi32_ps(byteDots<VNNI>(mag, lowered ? rv : _mm256_sign_epi8(rv, sign))), _mm256_set1_ps(k[1]), part);
             }
             acc[t] = _mm256_fmadd_ps(part, scale, acc[t]);
+            if constexpr(TYPE == 10){
+                float least = half(block + 82);
+                __m256 mins = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(least * (float)(block[2 * g] >> 4))), _mm_set1_ps(least * (float)(block[2 * g + 1] >> 4)), 1);
+                __m256 plain = _mm256_mul_ps(_mm256_cvtepi32_ps(byteDots<VNNI>(_mm256_set1_epi8(1), qv)), _mm256_set1_ps(k[0]));
+                acc[t] = _mm256_fnmadd_ps(plain, mins, acc[t]);
+            }
             if constexpr(TYPE == 12 || TYPE == 13 || TYPE == 7) minus[t] += drop * (k[0] * (float)sum[t][2 * u] + (RESIDUAL ? k[1] * (float)sum[t][2 * u + 1] : 0.0f));
         }
     };
@@ -401,7 +432,7 @@ inline void rowDots(const uint8_t* row, int cols, const HostPacked& in, size_t a
                 ? grid1Scale(block)
                 : TYPE == 40
                     ? 1.0f
-                    : half(TYPE == 14 ? block + 208 : block);
+                    : half(TYPE == 14 ? block + 208 : TYPE == 10 ? block + 80 : TYPE == 11 ? block + 108 : block);
             for(int g = 0; g < perBlock; g += 2){
                 group(block, g, base, b * perBlock + g, even);
                 group(block, g + 1, base, b * perBlock + g + 1, odd);
@@ -553,6 +584,16 @@ inline void productRows(const HostProduct& job, int start, int end) {
     const Matrix& m = job.weight;
     for(int row = start; row < end; row++){
         const uint8_t* line = m.data + (uint64_t)row * m.stride;
+        // la fila reordenada para la tarjeta se junta otra vez aqui, son unos cientos de bytes
+        uint8_t whole[98 * 16];
+        if(m.type == 118){
+            for(int b = 0; b < m.cols / 256; b++){
+                memcpy(whole + 98 * b, line + m.cols / 4 + m.cols / 8 + 2 * b, 2);
+                memcpy(whole + 98 * b + 2, line + 64 * b, 64);
+                memcpy(whole + 98 * b + 66, line + m.cols / 4 + 32 * b, 32);
+            }
+            line = whole;
+        }
         for(int t = 0; t < job.count; t += 8){
             int left = std::min(8, job.count - t);
             size_t at = (size_t)(job.first + t) * m.cols;
@@ -579,7 +620,9 @@ inline void productRowsOf(const HostProduct& job, int first, int end) {
     switch(job.weight.type){
         case 16: productRows<16, RESIDUAL, VNNI>(job, first, end); break;
         case 17: productRows<17, RESIDUAL, VNNI>(job, first, end); break;
-        case 18: productRows<18, RESIDUAL, VNNI>(job, first, end); break;
+        case 10: productRows<10, RESIDUAL, VNNI>(job, first, end); break;
+        case 11: productRows<11, RESIDUAL, VNNI>(job, first, end); break;
+        case 18: case 118: productRows<18, RESIDUAL, VNNI>(job, first, end); break;
         case 20: productRows<20, RESIDUAL, VNNI>(job, first, end); break;
         case 21: productRows<21, RESIDUAL, VNNI>(job, first, end); break;
         case 22: productRows<22, RESIDUAL, VNNI>(job, first, end); break;

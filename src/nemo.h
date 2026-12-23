@@ -1,6 +1,397 @@
 #pragma once
 #include <numeric>
 
+// nemo: 40 capas con tres canales. 32 capas llevan una memoria de tamano fijo y 8 miran el texto anterior
+// los expertos viven en la ram y los mas usados se quedan en la tarjeta
+const char* nemoSource = R"(
+template<int T> __device__ __forceinline__ float nemoGroup(const u8* block,int g,const int* q,float dx,int total,const GridTables& t){
+    if(T!=10) return dotGroupQ8(T,block,g,q,dx,total,t);
+    // Q2_K: dos bits por peso, cada 16 pesos llevan su escala y su minimo
+    const u8* codes=block+16+(g/4)*32;
+    float d=half(word(block+80)),m=half(word(block+82)),sum=0;
+    #pragma unroll
+    for(int part=0;part<2;part++){
+        int dot=0,plain=0;
+        #pragma unroll
+        for(int i=0;i<4;i++){
+            int four=q[part*4+i];
+            dot=__dp4a((int)((load32(codes+part*16+4*i)>>(2*(g%4)))&0x03030303u),four,dot);
+            plain=__dp4a(0x01010101,four,plain);
+        }
+        u8 scale=block[2*g+part];
+        sum+=d*(scale&15)*dot-m*(scale>>4)*plain;
+    }
+    return dx*sum;
+}
+
+#ifdef NEMO_EXACT
+// sin redondear la entrada a 8 bits, para comprobar
+template<int T> __device__ float nemoWhole(const u8* block,int g,const float* x,const GridTables& t){
+    if(T!=10) return dotGroup(T,block,g,x,t);
+    float sum=0;
+    for(int i=0;i<32;i++){
+        u8 scale=block[2*g+i/16];
+        sum+=x[i]*(half(word(block+80))*(scale&15)*((block[16+(g/4)*32+i]>>(2*(g%4)))&3)-half(word(block+82))*(scale>>4));
+    }
+    return sum;
+}
+#endif
+
+template<int T> __device__ __forceinline__ float nemoLine(const u8* line,int cols,const float* x,const i8* packed,const float* scales,const int* sums,const GridTables& t){
+    const int per=T==10?8:groupsPerBlock(T),bytes=T==10?84:blockBytes(T);
+    float sum=0;
+    for(int u=threadIdx.x;u<cols/32;u+=32){
+        const u8* block=line+(u64)(u/per)*bytes;
+#ifdef NEMO_EXACT
+        sum+=nemoWhole<T>(block,u%per,x+32*u,t);
+        continue;
+#endif
+        if(T==0 || T==30) sum+=dotGroup(T,block,u%per,x+32*u,t);
+        else{
+            const int* from=(const int*)(packed+32*u);
+            int q[8];
+            #pragma unroll
+            for(int i=0;i<8;i++) q[i]=from[i];
+            sum+=nemoGroup<T>(block,u%per,q,scales[u],sums[u],t);
+        }
+    }
+    for(int n=16;n;n>>=1) sum+=__shfl_down_sync(0xffffffff,sum,n);
+    return sum;
+}
+
+__device__ __forceinline__ float nemoBent(float v){
+    v=16*tanhf(fmaxf(v,0.f)/16);
+    return v*v;
+}
+
+struct NemoJob{u64 up,down;int row,at;};
+
+template<int T> __device__ __forceinline__ void nemoMul(const u8* weights,u64 stride,const float* x,const i8* packed,const float* scales,const int* sums,float* out,int rows,int cols,int bend,GridTables t){
+    int row=blockIdx.x*8+threadIdx.y,n=blockIdx.y;
+    if(row>=rows) return;
+    u64 at=(u64)cols*n;
+    float sum=nemoLine<T>(weights+stride*row,cols,x+at,packed+at,scales+at/32,sums+at/32,t);
+    if(!threadIdx.x) out[(u64)rows*n+row]=bend?nemoBent(sum):sum;
+}
+
+// un experto por columna de la malla: la subida lee la fila de su palabra, la bajada lee lo que dejo la subida
+template<int T> __device__ __forceinline__ void nemoExpert(const NemoJob* jobs,int down,u64 stride,const float* x,const i8* packed,const float* scales,const int* sums,float* out,int rows,int cols,GridTables t){
+    int row=blockIdx.x*8+threadIdx.y,n=blockIdx.y;
+    if(row>=rows) return;
+    NemoJob job=jobs[n];
+    u64 at=(u64)cols*(down?n:job.row);
+    float sum=nemoLine<T>((const u8*)(down?job.down:job.up)+stride*row,cols,x+at,packed+at,scales+at/32,sums+at/32,t);
+    if(!threadIdx.x) out[(u64)rows*(down?job.at:n)+row]=down?sum:nemoBent(sum);
+}
+
+#define NEMO_TYPE(T) \
+extern "C" __global__ void nemoMul##T(const u8* w,u64 s,const float* x,const i8* p,const float* c,const int* m,float* o,int r,int n,int b,GridTables t){nemoMul<T>(w,s,x,p,c,m,o,r,n,b,t);} \
+extern "C" __global__ void nemoExpert##T(const NemoJob* j,int d,u64 s,const float* x,const i8* p,const float* c,const int* m,float* o,int r,int n,GridTables t){nemoExpert<T>(j,d,s,x,p,c,m,o,r,n,t);}
+NEMO_TYPE(0) NEMO_TYPE(8) NEMO_TYPE(10) NEMO_TYPE(11) NEMO_TYPE(12) NEMO_TYPE(13) NEMO_TYPE(14) NEMO_TYPE(16) NEMO_TYPE(17) NEMO_TYPE(18) NEMO_TYPE(20) NEMO_TYPE(21) NEMO_TYPE(22) NEMO_TYPE(23) NEMO_TYPE(30) NEMO_TYPE(39)
+
+__device__ __forceinline__ float nemoSum(float* share,float v){
+    share[threadIdx.x]=v;
+    __syncthreads();
+    for(int n=128;n;n>>=1){
+        if(threadIdx.x<n) share[threadIdx.x]+=share[threadIdx.x+n];
+        __syncthreads();
+    }
+    return share[0];
+}
+
+// junta los tres canales y normaliza
+extern "C" __global__ void nemoRead(const float* lanes,float a,float b,float c,const float* gain,float* out){
+    __shared__ float share[256];
+    const float* x=lanes+(u64)blockIdx.x*9216;
+    out+=(u64)blockIdx.x*3072;
+    float v[12],sum=0;
+    for(int i=0;i<12;i++){
+        int j=i*256+threadIdx.x;
+        v[i]=a*x[j]+b*x[3072+j]+c*x[6144+j];
+        sum+=v[i]*v[i];
+    }
+    float r=1/sqrtf(nemoSum(share,sum)/3072+1e-5f);
+    for(int i=0;i<12;i++) out[i*256+threadIdx.x]=v[i]*r*gain[i*256+threadIdx.x];
+}
+
+extern "C" __global__ void nemoWrite(float* lanes,const float* y,const float* extra,float3 keep,float3 put){
+    lanes+=(u64)blockIdx.y*9216;
+    int j=blockIdx.x*256+threadIdx.x;
+    float v=y[blockIdx.y*3072+j]+(extra?extra[blockIdx.y*3072+j]:0);
+    lanes[j]=keep.x*lanes[j]+put.x*v;
+    lanes[3072+j]=keep.y*lanes[3072+j]+put.y*v;
+    lanes[6144+j]=keep.z*lanes[6144+j]+put.z*v;
+}
+
+// las palabras entran por los tres canales iguales
+extern "C" __global__ void nemoEnter(const float* words,float* lanes){
+    int j=blockIdx.x*256+threadIdx.x;
+    for(int h=0;h<3;h++) lanes[(blockIdx.y*3+h)*3072+j]=words[blockIdx.y*3072+j];
+}
+
+// los diez expertos de cada palabra, ordenados por nota mas preferencia, y su peso ya repartido
+extern "C" __global__ void nemoRoute(const float* scores,const float* bias,int* ids,float* shares){
+    __shared__ float rank[512];
+    __shared__ int who[512];
+    int t=threadIdx.x,r=blockIdx.x;
+    float score=1/(1+expf(-scores[r*512+t])),key=score+bias[t];
+    float got[10],sum=0;
+    for(int k=0;k<10;k++){
+        rank[t]=key;who[t]=t;
+        __syncthreads();
+        for(int n=256;n;n>>=1){
+            if(t<n && (rank[t+n]>rank[t] || (rank[t+n]==rank[t] && who[t+n]<who[t]))){rank[t]=rank[t+n];who[t]=who[t+n];}
+            __syncthreads();
+        }
+        int best=who[0];
+        if(!t){
+            ids[r*10+k]=best;
+            got[k]=1/(1+expf(-scores[r*512+best]));
+            sum+=got[k];
+        }
+        if(t==best) key=-1e30f;
+        __syncthreads();
+    }
+    if(!t) for(int k=0;k<10;k++) shares[r*10+k]=got[k]*3.16f/fmaxf(sum,1e-10f);
+}
+
+extern "C" __global__ void nemoGather(const float* parts,const float* shares,const float* gain,float* out){
+    __shared__ float share[256];
+    int r=blockIdx.x;
+    float v[3]={0,0,0},sum=0;
+    for(int i=0;i<3;i++){
+        for(int k=0;k<10;k++) v[i]+=shares[r*10+k]*parts[(u64)(r*10+k)*768+i*256+threadIdx.x];
+        sum+=v[i]*v[i];
+    }
+    float n=1/sqrtf(nemoSum(share,sum)/768+1e-5f);
+    for(int i=0;i<3;i++) out[r*768+i*256+threadIdx.x]=v[i]*n*gain[i*256+threadIdx.x];
+}
+
+// cada canal mezcla su valor con los tres anteriores, past guarda esos tres para la proxima vez
+extern "C" __global__ void nemoConv(const float* q,const float* k,const float* v,const float* conv,float* past,float* out,int n){
+    int c=blockIdx.x*256+threadIdx.x;
+    float a=past[3*c],b=past[3*c+1],d=past[3*c+2];
+    const float* w=conv+4*c;
+    for(int r=0;r<n;r++){
+        float x=c<3072?q[r*3072+c]:c<12288?k[r*9216+c-3072]:v[r*4608+c-12288];
+        float y=a*w[0]+b*w[1]+d*w[2]+x*w[3];
+        out[(u64)r*16896+c]=y/(1+expf(-y));
+        a=b;b=d;d=x;
+    }
+    past[3*c]=a;past[3*c+1]=b;past[3*c+2]=d;
+}
+
+extern "C" __global__ void nemoUnit(float* mixed){
+    float* x=mixed+(u64)blockIdx.y*16896+(blockIdx.x*8+threadIdx.y)*128+threadIdx.x;
+    float sum=0;
+    for(int i=0;i<128;i+=32) sum+=x[i]*x[i];
+    for(int n=16;n;n>>=1) sum+=__shfl_xor_sync(0xffffffff,sum,n);
+    float r=1/sqrtf(sum+1e-6f);
+    for(int i=0;i<128;i+=32) x[i]*=r;
+}
+
+// la memoria: olvida un poco, corrige tres veces y responde. Una fila de 128 numeros por salida
+extern "C" __global__ void nemoRemember(float* memory,const float* mixed,const float* alpha,const float* beta,const float* a,const float* dt,float* out,int n){
+    int row=blockIdx.x*8+threadIdx.y,h=row/64,j=row%64,t=threadIdx.x;
+    float* home=memory+row*128+t;
+    float p[4]={home[0],home[32],home[64],home[96]};
+    for(int r=0;r<n;r++){
+        const float* m=mixed+(u64)r*16896;
+        float s=alpha[r*24+h]+dt[h];
+        float decay=expf(a[h]*(fmaxf(s,0.f)+log1pf(expf(-fabsf(s)))));
+        for(int i=0;i<4;i++) p[i]*=decay;
+        for(int step=0;step<3;step++){
+            const float* key=m+3072+(step*24+h)*128+t;
+            float k[4]={key[0],key[32],key[64],key[96]},dot=0;
+            for(int i=0;i<4;i++) dot+=p[i]*k[i];
+            for(int w=16;w;w>>=1) dot+=__shfl_xor_sync(0xffffffff,dot,w);
+            float delta=(m[12288+(step*24+h)*64+j]-dot)/(1+expf(-beta[r*72+step*24+h]));
+            for(int i=0;i<4;i++) p[i]+=delta*k[i];
+        }
+        const float* ask=m+h*128+t;
+        float dot=p[0]*ask[0]+p[1]*ask[32]+p[2]*ask[64]+p[3]*ask[96];
+        for(int w=16;w;w>>=1) dot+=__shfl_down_sync(0xffffffff,dot,w);
+        if(!t) out[r*1536+row]=dot;
+    }
+    for(int i=0;i<4;i++) home[i*32]=p[i];
+}
+
+extern "C" __global__ void nemoGate(const float* gate,float* out,const float* gain){
+    int at=(blockIdx.x*4+threadIdx.y)*64+threadIdx.x;
+    const float* g=gate+blockIdx.y*1536+at;
+    float* o=out+blockIdx.y*1536+at;
+    float a=o[0]*g[0]/(1+expf(-g[0]))/sqrtf(128.f),b=o[32]*g[32]/(1+expf(-g[32]))/sqrtf(128.f),sum=a*a+b*b;
+    for(int n=16;n;n>>=1) sum+=__shfl_xor_sync(0xffffffff,sum,n);
+    float r=1/sqrtf(sum/64+1e-5f);
+    o[0]=a*r*gain[at];
+    o[32]=b*r*gain[at+32];
+}
+
+__device__ __forceinline__ u16 nemoHalf(float v){
+    u16 r;
+    asm("cvt.rn.f16.f32 %0, %1;":"=h"(r):"f"(v));
+    return r;
+}
+
+extern "C" __global__ void nemoStore(const float* k,const float* v,u16* cells,int at){
+    u16* c=cells+(u64)(at+blockIdx.x)*512+threadIdx.x;
+    c[0]=nemoHalf(k[blockIdx.x*256+threadIdx.x]);
+    c[256]=nemoHalf(v[blockIdx.x*256+threadIdx.x]);
+}
+
+// normaliza quitando la media: 128 numeros de la marca de cada palabra o 3072 de la pregunta
+extern "C" __global__ void nemoCenter(const float* x,const float* gain,const float* bias,int width,float* out,u16* marks,int at){
+    __shared__ float share[256];
+    int r=blockIdx.x,t=threadIdx.x;
+    x+=(u64)r*width;
+    float sum=0;
+    for(int i=t;i<width;i+=256) sum+=x[i];
+    float mean=nemoSum(share,sum)/width;
+    sum=0;
+    for(int i=t;i<width;i+=256) sum+=(x[i]-mean)*(x[i]-mean);
+    float n=1/sqrtf(nemoSum(share,sum)/width+1e-6f);
+    for(int i=t;i<width;i+=256){
+        float v=(x[i]-mean)*n*gain[i]+bias[i];
+        if(marks) marks[(u64)(at+r)*128+i]=nemoHalf(v);
+        else out[(u64)r*width+i]=v;
+    }
+}
+
+// nota de cada palabra anterior para saber cuales mirar
+extern "C" __global__ void nemoScan(const float* ask,const float* lift,const u16* marks,int at,float* scores,int room){
+    int c=blockIdx.x*256+threadIdx.x,r=blockIdx.y;
+    if(c>at+r) return;
+    const u16* m=marks+(u64)c*128;
+    float dot[4]={0,0,0,0};
+    for(int i=0;i<128;i++){
+        float v=half(m[i]);
+        for(int h=0;h<4;h++) dot[h]+=v*ask[r*512+h*128+i];
+    }
+    float sum=0;
+    for(int h=0;h<4;h++) sum+=fmaxf(dot[h],0.f)*lift[r*4+h]/sqrtf(512.f);
+    scores[(u64)r*room+c]=sum;
+}
+
+__device__ __forceinline__ u32 nemoKey(float v){
+    u32 k=__float_as_uint(v+0.f);
+    return k>>31?~k:k|0x80000000u;
+}
+
+// las 2048 mejores: busca la nota de corte por partes y entre iguales gana la mas antigua
+extern "C" __global__ void nemoPick(const float* scores,int at,int room,int* list){
+    __shared__ int bins[2048],base,left,taken;
+    __shared__ u32 cut;
+    __shared__ u8 same[1024];
+    int t=threadIdx.x,r=blockIdx.x,count=at+r+1;
+    scores+=(u64)r*room;
+    list+=r*2048;
+    if(count<=2048){
+        for(int c=t;c<count;c+=1024) list[c]=c;
+        return;
+    }
+    if(!t){cut=0;left=2048;taken=0;base=0;}
+    __syncthreads();
+    for(int step=0,shift=21;step<3;step++){
+        int bits=step<2?11:10;
+        for(int i=t;i<2048;i+=1024) bins[i]=0;
+        __syncthreads();
+        u32 front=cut;
+        for(int c=t;c<count;c+=1024){
+            u32 k=nemoKey(scores[c]);
+            if(!step || (k>>(shift+bits))==front) atomicAdd(&bins[(k>>shift)&((1<<bits)-1)],1);
+        }
+        __syncthreads();
+        if(!t){
+            int b=(1<<bits)-1;
+            while(b>0 && bins[b]<left) left-=bins[b--];
+            cut=(cut<<bits)|b;
+        }
+        __syncthreads();
+        shift=step?0:10;
+    }
+    u32 edge=cut;
+    for(int c=t;c<((count+1023)&~1023);c+=1024){
+        u32 k=c<count?nemoKey(scores[c]):0;
+        if(c<count && k>edge) list[atomicAdd(&taken,1)]=c;
+        same[t]=c<count && k==edge;
+        int before=base;
+        __syncthreads();
+        if(before<left && same[t]){
+            int mine=before;
+            for(int i=0;i<t;i++) mine+=same[i];
+            if(mine<left) list[2047-mine]=c;
+            atomicAdd(&base,1);
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void nemoLook(const float* ask,const u16* cells,const int* list,int at,float* out){
+    __shared__ float score[2048],share[256];
+    int t=threadIdx.x,r=blockIdx.y,count=min(at+r+1,2048);
+    const float* q=ask+r*4096+blockIdx.x*256;
+    float peak=-1e30f;
+    for(int i=t;i<count;i+=256){
+        const u16* k=cells+(u64)(list?list[r*2048+i]:i)*512;
+        float dot=0;
+        for(int d=0;d<256;d++) dot+=q[d]*half(k[d]);
+        score[i]=dot/16;
+        peak=fmaxf(peak,score[i]);
+    }
+    share[t]=peak;
+    __syncthreads();
+    for(int n=128;n;n>>=1){
+        if(t<n) share[t]=fmaxf(share[t],share[t+n]);
+        __syncthreads();
+    }
+    peak=share[0];
+    __syncthreads();
+    float sum=0;
+    for(int i=t;i<count;i+=256){
+        score[i]=expf(score[i]-peak);
+        sum+=score[i];
+    }
+    float all=nemoSum(share,sum),v=0;
+    for(int i=0;i<count;i++) v+=score[i]*half(cells[(u64)(list?list[r*2048+i]:i)*512+256+t]);
+    out[r*4096+blockIdx.x*256+t]=v/all;
+}
+)";
+
+struct NemoRun {
+    static constexpr int BATCH = 64;
+    struct Matrix {
+        uint64_t at = 0, stride = 0;
+        int type = 0, rows = 0, cols = 0;
+    };
+    struct Trio { float x, y, z; };
+    struct Layer {
+        Matrix q, k, v, gate, alpha, beta, out, router, latentDown, latentUp, up, down, askMark, mark, lift;
+        uint64_t attnNorm, ffnNorm, moeNorm, routedNorm, bias, conv, a, dt, memoryNorm, markGain, markBias, askGain, askBias;
+        uint64_t memory = 0, past = 0, cells = 0, marks = 0;
+        Trio attnRead, attnPut, attnKeep, ffnRead, ffnPut, ffnKeep, moeRead;
+        bool remembers = false, dense = false, routed = false;
+        // expertos: donde esta cada uno en la tarjeta y cuando se uso
+        const TensorInfo *upHome = nullptr, *downHome = nullptr;
+        uint64_t upBytes = 0, downBytes = 0, slots = 0;
+        char* ram = nullptr;
+        int slotOf[512];
+        std::vector<int> owner;
+        std::vector<uint64_t> used;
+    };
+    std::vector<Layer> layers;
+    Matrix head;
+    Trio headRead;
+    uint64_t headNorm = 0;
+    int slotCount = 0;
+    uint64_t clock = 0;
+    uint64_t hits = 0, misses = 0;
+    double waitMs = 0;
+    int* idsHost = nullptr;
+    char* jobsHost = nullptr;
+    float* wordsHost = nullptr;
+    uint64_t words, lanes, x, z, q, k, v, gate, alpha, beta, mixed, answer, y, extra, latent, scores, ids, shares, parts, middle, jobs, marks, ask, lift, notes, list, packed, scales, sums, logits;
+};
+
 inline bool GpuModel::loadNemo(){
     nemo=true;
     foresee=streamPrefill=residual=false;
@@ -9,265 +400,409 @@ inline bool GpuModel::loadNemo(){
         problem="Unsupported NemoChonk layout";
         return false;
     }
-    contextLimit=std::min(contextLimit,2048);
-    std::string source=quantKernelSource;
-    source+=R"(
-extern "C" __global__ void nemoQ2(const u8* data,const float* x,float* out){
-    int row=blockIdx.x*8+threadIdx.y;
-    float acc=0;
-    for(int g=threadIdx.x;g<256;g+=32){
-        const u8* block=data+84*(row*16+g/16);
-        int part=g%16;
-        float mul=half(word(block+80))*(block[part]&15);
-        float bias=half(word(block+82))*(block[part]>>4);
-        const u8* codes=block+16+(part/8)*32+(part%2)*16;
-        for(int i=0;i<16;i++) acc+=x[g*16+i]*(mul*((codes[i]>>(2*((part/2)%4)))&3)-bias);
-    }
-    for(int n=16;n;n>>=1) acc+=__shfl_down_sync(0xffffffff,acc,n);
-    if(!threadIdx.x) out[row]=acc;
-}
-)";
-    if(!useCuda() || !buildModule(source,module)){
+    CudaLink& cu=cudaLink();
+    CudaQueue& queue=cudaQueue();
+    if(!useCuda() || !queue.ready || !buildModule(std::string(quantKernelSource)+(std::getenv("SNEO_NEMO_EXACT")?"\n#define NEMO_EXACT\n":"")+nemoSource,module)){
         problem="Nemo CUDA failed "+module.log;
         return false;
     }
-    for(const std::string& blockKey : file.paths) {
+    for(const std::string& path : file.paths){
         MappedFile mapped;
-        mapped.file = CreateFileA(blockKey.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-        if(mapped.file != INVALID_HANDLE_VALUE) mapped.mapping = CreateFileMappingA(mapped.file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if(mapped.mapping) mapped.base = (const uint8_t*)MapViewOfFile(mapped.mapping, FILE_MAP_READ, 0, 0, 0);
+        mapped.file=CreateFileA(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+        if(mapped.file!=INVALID_HANDLE_VALUE) mapped.mapping=CreateFileMappingA(mapped.file,nullptr,PAGE_READONLY,0,0,nullptr);
+        if(mapped.mapping) mapped.base=(const uint8_t*)MapViewOfFile(mapped.mapping,FILE_MAP_READ,0,0,0);
         maps.push_back(mapped);
-        if(!mapped.base) {
-            problem = "cannot map " + blockKey;
+        if(!mapped.base){
+            problem="cannot map "+path;
             return false;
         }
     }
-
-    auto grab = [&](uint64_t bytes) {
-        uint64_t ptr = 0;
-        if(cudaLink().alloc(&ptr, bytes)) {
-            problem = "Insufficient GPU memory for Nemo weights";
+    auto grab=[&](uint64_t bytes){
+        uint64_t ptr=0;
+        if(cu.alloc(&ptr,bytes)){
+            problem="Insufficient GPU memory for Nemo";
             return uint64_t(0);
         }
         allocations.push_back(ptr);
-        vramHeld += bytes;
+        vramHeld+=bytes;
         return ptr;
     };
+    auto pin=[&](uint64_t bytes){
+        void* p=nullptr;
+        if(cu.hostAlloc(&p,bytes,0)) return (char*)nullptr;
+        pinned.push_back(p);
+        return (char*)p;
+    };
     std::vector<uint8_t> blob(33936);
-    memcpy(blob.data(), grid2xxs, 2048);
-    memcpy(blob.data() + 2048, grid2xs, 4096);
-    memcpy(blob.data() + 6144, grid2s, 8192);
-    memcpy(blob.data() + 14336, grid3xxs, 1024);
-    memcpy(blob.data() + 15360, grid3s, 2048);
-    memcpy(blob.data() + 17408, signTable, 128);
-    memcpy(blob.data() + 17536, nonLinear4, 16);
-    memcpy(blob.data() + 17552, grid1s, 16384);
-    uint64_t table = grab(blob.size());
-    if(!table || cudaLink().copyUp(table, blob.data(), blob.size()) != 0) {
-        problem = "Cannot upload quantization tables";
+    memcpy(blob.data(),grid2xxs,2048);
+    memcpy(blob.data()+2048,grid2xs,4096);
+    memcpy(blob.data()+6144,grid2s,8192);
+    memcpy(blob.data()+14336,grid3xxs,1024);
+    memcpy(blob.data()+15360,grid3s,2048);
+    memcpy(blob.data()+17408,signTable,128);
+    memcpy(blob.data()+17536,nonLinear4,16);
+    memcpy(blob.data()+17552,grid1s,16384);
+    uint64_t table=grab(blob.size());
+    if(!table || cu.copyUp(table,blob.data(),blob.size())) return false;
+    tables={table,table+2048,table+6144,table+14336,table+15360,table+17408,table+17536,table+17552};
+
+    nemoRun=std::make_shared<NemoRun>();
+    NemoRun& run=*nemoRun;
+    run.layers.resize(40);
+    std::string wrong;
+    auto tensor=[&](const std::string& name,uint64_t cols,uint64_t rows,uint64_t many=1){
+        const TensorInfo* t=findTensor(file,name);
+        bool fits=t && t->dims[0]==cols && t->dims[1]==rows && t->dims[2]==many && t->dims[3]==1 && (knownType(t->type) || t->type==10) &&
+            kernelFunction(module,("nemoMul"+std::to_string(t->type)).c_str());
+        if(!fits && wrong.empty()) wrong=name;
+        return fits?t:nullptr;
+    };
+    auto matrix=[&](const std::string& name,int cols,int rows){
+        NemoRun::Matrix m;
+        const TensorInfo* t=tensor(name+".weight",cols,rows);
+        if(!t) return m;
+        m.at=grab(t->bytes);
+        m.type=t->type;
+        m.rows=rows;
+        m.cols=cols;
+        m.stride=t->bytes/rows;
+        if((!m.at || cu.copyUp(m.at,maps[t->file].base+t->offset,t->bytes)) && wrong.empty()) wrong=name;
+        return m;
+    };
+    auto numbers=[&](const std::string& name,uint64_t size){
+        std::vector<float> all(size);
+        const TensorInfo* t=findTensor(file,name);
+        if(t && t->type==0 && t->elements==size) memcpy(all.data(),maps[t->file].base+t->offset,size*4);
+        else if(wrong.empty()) wrong=name;
+        return all;
+    };
+    auto list=[&](const std::string& name,uint64_t size){
+        std::vector<float> all=numbers(name,size);
+        uint64_t ptr=grab(size*4);
+        if((!ptr || cu.copyUp(ptr,all.data(),size*4)) && wrong.empty()) wrong=name;
+        return ptr;
+    };
+    auto trio=[&](const std::string& name){
+        std::vector<float> a=numbers(name+".weight",3);
+        return NemoRun::Trio{a[0],a[1],a[2]};
+    };
+    auto keeps=[&](const std::string& name){
+        std::vector<float> a=numbers(name+".weight",9);
+        for(int i=0;i<9;i++) if(i%4 && a[i]!=0 && wrong.empty()) wrong=name;
+        return NemoRun::Trio{a[0],a[4],a[8]};
+    };
+    uint64_t each=0;
+    for(int i=0;i<40 && wrong.empty();i++){
+        NemoRun::Layer& L=run.layers[i];
+        std::string b="blk."+std::to_string(i)+".";
+        L.remembers=findTensor(file,b+"ssm_conv1d.weight")!=nullptr;
+        L.routed=findTensor(file,b+"hc_moe_read.weight")!=nullptr;
+        L.dense=findTensor(file,b+"ffn_norm.weight")!=nullptr;
+        L.attnNorm=list(b+"attn_norm.weight",3072);
+        L.attnRead=trio(b+"hc_attn_read");
+        L.attnPut=trio(b+"hc_attn_write");
+        L.attnKeep=keeps(b+"hc_attn_mix");
+        if(L.remembers){
+            L.q=matrix(b+"attn_q",3072,3072);
+            L.k=matrix(b+"attn_k",3072,9216);
+            L.v=matrix(b+"attn_v",3072,4608);
+            L.gate=matrix(b+"attn_gate",3072,1536);
+            L.alpha=matrix(b+"ssm_alpha",3072,24);
+            L.beta=matrix(b+"ssm_beta",3072,72);
+            L.out=matrix(b+"attn_output",1536,3072);
+            L.a=list(b+"ssm_a.weight",24);
+            L.dt=list(b+"ssm_dt.bias",24);
+            L.conv=list(b+"ssm_conv1d.weight",4*16896);
+            L.memoryNorm=list(b+"ssm_norm.weight",1536);
+            L.memory=grab(1536*128*4);
+            L.past=grab(16896*3*4);
+        }else{
+            L.q=matrix(b+"attn_q",3072,4096);
+            L.k=matrix(b+"attn_k",3072,256);
+            L.v=matrix(b+"attn_v",3072,256);
+            L.out=matrix(b+"attn_output",4096,3072);
+            L.mark=matrix(b+"indexer.attn_k",3072,128);
+            L.askMark=matrix(b+"indexer.attn_q_b",3072,512);
+            L.lift=matrix(b+"indexer.proj",3072,4);
+            L.markGain=list(b+"indexer.k_norm.weight",128);
+            L.markBias=list(b+"indexer.k_norm.bias",128);
+            L.askGain=list(b+"indexer.q_norm.weight",3072);
+            L.askBias=list(b+"indexer.q_norm.bias",3072);
+            L.cells=grab((uint64_t)contextLimit*1024);
+            L.marks=grab((uint64_t)contextLimit*256);
+        }
+        if(L.dense){
+            std::string tail=L.routed?"_shexp":"";
+            int wide=L.routed?4096:12288;
+            L.ffnNorm=list(b+"ffn_norm.weight",3072);
+            L.ffnRead=trio(b+"hc_ffn_read");
+            L.ffnPut=trio(b+"hc_ffn_write");
+            L.ffnKeep=keeps(b+"hc_ffn_mix");
+            L.up=matrix(b+"ffn_up"+tail,3072,wide);
+            L.down=matrix(b+"ffn_down"+tail,wide,3072);
+        }
+        if(L.routed){
+            L.moeNorm=list(b+"ffn_pre_exp_norm.weight",3072);
+            L.moeRead=trio(b+"hc_moe_read");
+            L.router=matrix(b+"ffn_gate_inp",3072,512);
+            L.bias=list(b+"exp_probs_b.bias",512);
+            L.latentDown=matrix(b+"ffn_latent_down",3072,768);
+            L.latentUp=matrix(b+"ffn_latent_up",768,3072);
+            L.routedNorm=list(b+"ffn_routed_norm.weight",768);
+            L.upHome=tensor(b+"ffn_up_exps.weight",768,4096,512);
+            L.downHome=tensor(b+"ffn_down_exps.weight",4096,768,512);
+            if(!wrong.empty()) break;
+            L.upBytes=L.upHome->bytes/512;
+            L.downBytes=L.downHome->bytes/512;
+            each+=L.upBytes+L.downBytes;
+        }
+        if(L.routed && !L.dense) wrong=b+"ffn_norm.weight";
+    }
+    if(wrong.empty()){
+        run.head=matrix("output",3072,262144);
+        run.headNorm=list("output_norm.weight",3072);
+        run.headRead=trio("hc_head_read");
+    }
+    const TensorInfo* emb=findTensor(file,"token_embd.weight");
+    if(wrong.empty() && (!emb || !knownType(emb->type) || emb->dims[1]!=262144 || emb->dims[0]!=3072)) wrong="token_embd.weight";
+    if(!wrong.empty()){
+        problem="Invalid Nemo tensor "+wrong+(problem.empty()?"":", "+problem);
         return false;
     }
-    tables = {table, table + 2048, table + 6144, table + 14336, table + 15360, table + 17408, table + 17536, table + 17552};
 
+    const uint64_t N=NemoRun::BATCH;
+    auto room=[&](std::initializer_list<std::pair<uint64_t*,uint64_t>> all){
+        for(auto& a : all) if(!(*a.first=grab(a.second*4))) return false;
+        return true;
+    };
+    if(!room({{&run.words,N*3072},{&run.lanes,N*9216},{&run.x,N*3072},{&run.z,N*3072},{&run.q,N*4096},{&run.k,N*9216},{&run.v,N*4608},
+              {&run.gate,N*12288},{&run.alpha,N*24},{&run.beta,N*72},{&run.mixed,N*16896},{&run.answer,N*4096},{&run.y,N*3072},{&run.extra,N*3072},
+              {&run.latent,N*768},{&run.scores,N*512},{&run.ids,N*10},{&run.shares,N*10},{&run.parts,N*10*768},{&run.middle,N*10*4096},
+              {&run.jobs,N*60*40},{&run.marks,N*3072},{&run.ask,N*512},{&run.lift,N*4},{&run.notes,N*contextLimit},{&run.list,N*2048},
+              {&run.packed,N*10*1024},{&run.scales,N*10*128},{&run.sums,N*10*128},{&run.logits,(uint64_t)std::max(1,verifyLimit)*262144}})) return false;
+    run.idsHost=(int*)pin(N*40);
+    run.jobsHost=pin(N*240*40);
+    run.wordsHost=(float*)pin(N*3072*4);
+    if(!run.idsHost || !run.jobsHost || !run.wordsHost || queue.streamCreate(&stream,0) || queue.streamCreate(&copyStream,0) ||
+       queue.eventCreate(&routed,0) || queue.eventCreate(&moved[0],0)){
+        problem="Nemo could not prepare the card";
+        return false;
+    }
 
-    nemoIn=grab(12288*4);
-    nemoOut=grab(262144*4);
-    nemoStage=grab(4096*768*4);
-    if(!nemoIn || !nemoOut || !nemoStage) return false;
-    for(auto& t:file.tensors){
-        if(t.name=="token_embd.weight" || t.expert) continue;
-        auto data=maps[t.file].base+t.offset;
-        if(t.type==0 && t.elements<=70000){
-            auto& w=nemoSmall[t.name];
-            w.resize(t.elements);
-            memcpy(w.data(),data,t.bytes);
-        }else{
-            auto ptr=grab(t.bytes);
-            if(!ptr || cudaLink().copyUp(ptr,data,t.bytes)){
-                problem="Nemo weight upload failed "+t.name;
-                return false;
-            }
-            nemoGpu[t.name]=ptr;
+    // el resto de la tarjeta es para los expertos, el mismo numero de puestos en cada capa
+    size_t freeNow=0,total=0;
+    cu.info(&freeNow,&total);
+    uint64_t spare=(uint64_t)700<<20;
+    run.slotCount=(int)std::min<uint64_t>(512,freeNow>spare?(freeNow-spare)/each:0);
+    if(run.slotCount<24){
+        problem="Insufficient GPU memory for the Nemo experts";
+        return false;
+    }
+    uint64_t held=0;
+    std::vector<std::thread> readers;
+    std::atomic<int> next{0};
+    std::vector<int> homes;
+    for(int i=0;i<40;i++){
+        NemoRun::Layer& L=run.layers[i];
+        if(!L.routed) continue;
+        uint64_t one=L.upBytes+L.downBytes;
+        if(!(L.slots=grab(one*run.slotCount))) return false;
+        std::fill(L.slotOf,L.slotOf+512,-1);
+        L.owner.assign(run.slotCount,-1);
+        L.used.assign(run.slotCount,0);
+        L.ram=pin(one*512);
+        if(L.ram){
+            held+=one*512;
+            homes.push_back(i);
         }
     }
-    auto emb=findTensor(file,"token_embd.weight");
-    if(!emb || emb->type!=13 || emb->dims[1]!=262144 || emb->dims[0]!=3072 || emb->dims[2]!=1 || emb->dims[3]!=1){
-        problem="Unsupported Nemo embeddings";
-        return false;
-    }
+    for(int n=0;n<6;n++) readers.emplace_back([&]{
+        for(int at;(at=next++)<(int)homes.size();){
+            NemoRun::Layer& L=run.layers[homes[at]];
+            const uint8_t* up=maps[L.upHome->file].base+L.upHome->offset;
+            const uint8_t* down=maps[L.downHome->file].base+L.downHome->offset;
+            for(uint64_t e=0;e<512;e++){
+                char* to=L.ram+e*(L.upBytes+L.downBytes);
+                memcpy(to,up+e*L.upBytes,L.upBytes);
+                memcpy(to+L.upBytes,down+e*L.downBytes,L.downBytes);
+            }
+        }
+    });
+    for(auto& r : readers) r.join();
+    std::cout<<"nemo: "<<run.slotCount<<" of 512 experts per layer on the card, "<<(held>>20)<<" MB of experts in pinned ram"<<std::endl;
     ready=true;
+    nemoClear();
     return true;
 }
 
+inline void GpuModel::nemoClear(){
+    if(!nemoRun || !useCuda()) return;
+    cudaQueue().streamSync(stream);
+    for(NemoRun::Layer& L : nemoRun->layers) if(L.remembers){
+        cudaLink().memset(L.memory,0,1536*128*4);
+        cudaLink().memset(L.past,0,16896*3*4);
+    }
+}
+
 inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,const std::vector<int>& positions){
-    using V=std::vector<float>;
     if(!ready || ids.empty() || ids.size()!=positions.size() || !useCuda()) return {};
-    auto emb=findTensor(file,"token_embd.weight");
-    auto weight=[&](std::string key,size_t size)->const V&{
-        auto it=nemoSmall.find(key);
-        if(it==nemoSmall.end() || it->second.size()!=size) throw std::runtime_error("Invalid "+key);
-        return it->second;
-    };
-    auto mul=[&](std::string name,const V& x,int rows,int expert=-1){
-        name+=".weight";
-        auto t=findTensor(file,name);
-        if(!t || t->dims[0]!=x.size() || t->dims[1]!=rows || t->dims[2]!=(expert<0?1:512) || t->dims[3]!=1 ||
-           expert>=512 || !(knownType(t->type) || (t->type==10 && x.size()==4096 && rows==768)) ||
-           x.size()%typeInfo(t->type).blockElements) throw std::runtime_error("Invalid "+name);
-        uint64_t bytes=t->bytes/t->dims[2],ptr=nemoStage;
-        auto start=std::chrono::steady_clock::now();
-        if(expert>=0){
-            if(bytes>4096*768*4 || cudaLink().copyUp(ptr,maps[t->file].base+t->offset+bytes*expert,bytes)) throw std::runtime_error("Expert upload failed");
-            nemoUploadMs+=since(start);
-            start=std::chrono::steady_clock::now();
-        }else ptr=nemoGpu.at(name);
-        V y(rows);
-        if(cudaLink().copyUp(nemoIn,x.data(),x.size()*4)) throw std::runtime_error("Input upload failed");
-        if(t->type==10){
-            void* args[]={&ptr,&nemoIn,&nemoOut};
-            if(!launchKernel(kernelFunction(module,"nemoQ2"),96,1,32,8,0,args)) throw std::runtime_error("Q2_K failed");
-        }else if(!launchRows(module,t->type,ptr,bytes/rows,nemoIn,nemoOut,rows,(int)x.size(),tables)) throw std::runtime_error("Nemo projection failed "+name);
-        if(cudaLink().copyDown(y.data(),nemoOut,rows*4)) throw std::runtime_error("Nemo CUDA read failed");
-        (expert>=0?nemoExpertMs:nemoDenseMs)+=since(start);
-        return y;
-    };
-    auto sig=[](float x){return 1.f/(1.f+expf(-x));};
-    auto norm=[&](V x,std::string key,int width){
-        auto& gains=weight(key+".weight",x.size());
-        for(size_t i=0;i<x.size();i+=width){
-            float ss=0;
-            for(int j=0;j<width;j++) ss+=x[i+j]*x[i+j];
-            float r=1/sqrtf(ss/width+1e-5f);
-            for(int j=0;j<width;j++) x[i+j]*=r*gains[i+j];
-        }
-        return x;
-    };
-    auto activate=[](V x){
-        for(float& v:x){v=16*tanhf(std::max(0.f,v)/16);v*=v;}
-        return x;
-    };
-    try{
-        V hidden;
-        for(size_t n=0;n<ids.size();n++){
-            if(ids[n]<0 || ids[n]>=262144 || positions[n]!=tokens.size() || positions[n]>=contextLimit) throw std::runtime_error("Nemo requires consecutive positions within 2048 tokens");
-            V streams[3];
-            streams[0].resize(3072);
-            dequantRow(emb->type,maps[emb->file].base+emb->offset+ids[n]*(emb->bytes/262144),streams[0].data(),3072);
-            streams[1]=streams[2]=streams[0];
-            auto read=[&](std::string key,std::string gain){
-                auto& w=weight(key+".weight",3);
-                V x(3072);
-                for(int h=0;h<3;h++) for(int j=0;j<3072;j++) x[j]+=w[h]*streams[h][j];
-                return norm(std::move(x),gain,3072);
-            };
-            auto write=[&](std::string key,const V& y){
-                auto& w=weight(key+"_write.weight",3);
-                auto& keep=weight(key+"_mix.weight",9);
-                for(int h=0;h<3;h++) for(int j=0;j<3072;j++) streams[h][j]=keep[h*4]*streams[h][j]+w[h]*y[j];
-            };
-            for(int i=0;i<40;i++){
-                if(stopGenerating) throw std::runtime_error("Generation cancelled");
-                auto b="blk."+std::to_string(i)+".";
-                auto x=read(b+"hc_attn_read",b+"attn_norm");
-                auto& state=nemoState[i];
-                V routed;
-                if(findTensor(file,b+"hc_moe_read.weight")){
-                    auto z=read(b+"hc_moe_read",b+"ffn_pre_exp_norm");
-                    auto scores=mul(b+"ffn_gate_inp",z,512);
-                    auto& bias=weight(b+"exp_probs_b.bias",512);
-                    for(float& v:scores) v=sig(v);
-                    int order[512];
-                    std::iota(order,order+512,0);
-                    std::partial_sort(order,order+10,order+512,[&](int a,int c){return scores[a]+bias[a]>scores[c]+bias[c];});
-                    auto latent=mul(b+"ffn_latent_down",z,768);
-                    V sum(768);
-                    float total=0;
-                    for(int j=0;j<10;j++){
-                        int e=order[j];
-                        auto y=mul(b+"ffn_down_exps",activate(mul(b+"ffn_up_exps",latent,4096,e)),768,e);
-                        total+=scores[e];
-                        for(int k=0;k<768;k++) sum[k]+=scores[e]*y[k];
-                    }
-                    for(float& v:sum) v*=3.16f/std::max(total,1e-10f);
-                    routed=mul(b+"ffn_latent_up",norm(sum,b+"ffn_routed_norm",768),3072);
-                }
-                V mixed;
-                auto dot=[](const float* p,const float* q,int len){
-                    float v=0;
-                    for(int j=0;j<len;j++) v+=p[j]*q[j];
-                    return v;
-                };
-                if(findTensor(file,b+"ssm_conv1d.weight")){
-                    auto z=mul(b+"attn_q",x,3072);
-                    auto k=mul(b+"attn_k",x,9216),v=mul(b+"attn_v",x,4608);
-                    z.insert(z.end(),k.begin(),k.end());
-                    z.insert(z.end(),v.begin(),v.end());
-                    auto gate=mul(b+"attn_gate",x,1536);
-                    auto alpha=mul(b+"ssm_alpha",x,24),beta=mul(b+"ssm_beta",x,72);
-                    auto& a=weight(b+"ssm_a.weight",24);
-                    auto& dt=weight(b+"ssm_dt.bias",24);
-                    auto& conv=weight(b+"ssm_conv1d.weight",4*z.size());
-                    auto& history=nemoHistory[i];
-                    history.resize(z.size()*3);
-                    for(int j=0;j<16896;j++){
-                        auto p=history.data()+3*j;
-                        float t=dot(p,&conv[4*j],3)+z[j]*conv[4*j+3];
-                        p[0]=p[1];p[1]=p[2];p[2]=z[j];
-                        z[j]=t*sig(t);
-                    }
-                    state.resize(1536*128);
-                    for(int j=0;j<12288;j+=128){
-                        float scale=1/sqrtf(dot(&z[j],&z[j],128)+1e-6f);
-                        for(int d=0;d<128;d++) z[j+d]*=scale;
-                    }
-                    for(int h=0;h<24;h++){
-                        float t=alpha[h]+dt[h];
-                        float decay=expf(a[h]*(std::max(t,0.f)+log1pf(expf(-fabsf(t)))));
-                        for(int j=0;j<64;j++){
-                            int row=h*64+j;
-                            auto p=&state[row*128];
-                            for(int d=0;d<128;d++) p[d]*=decay;
-                            for(int step=0;step<3;step++){
-                                int r=step*24+h;
-                                auto key=&z[3072+r*128];
-                                float delta=sig(beta[r])*(z[12288+r*64+j]-dot(p,key,128));
-                                for(int d=0;d<128;d++) p[d]+=delta*key[d];
-                            }
-                            gate[row]*=sig(gate[row])*dot(p,&z[h*128],128)/sqrtf(128);
-                        }
-                    }
-                    mixed=norm(std::move(gate),b+"ssm_norm",64);
-                }else{
-                    auto q=mul(b+"attn_q",x,4096);
-                    auto k=mul(b+"attn_k",x,256),v=mul(b+"attn_v",x,256);
-                    state.insert(state.end(),k.begin(),k.end());
-                    state.insert(state.end(),v.begin(),v.end());
-                    V scores(state.size()/512);
-                    mixed.resize(4096);
-                    for(int h=0;h<4096;h+=256){
-                        for(size_t j=0;j<scores.size();j++) scores[j]=dot(&q[h],&state[j*512],256)/16;
-                        float peak=*std::max_element(scores.begin(),scores.end()),sum=0;
-                        for(auto& s:scores) sum+=(s=expf(s-peak));
-                        for(size_t j=0;j<scores.size();j++)
-                            for(int d=0;d<256;d++) mixed[h+d]+=scores[j]/sum*state[j*512+256+d];
-                    }
-                }
-                write(b+"hc_attn",mul(b+"attn_output",mixed,3072));
-                if(findTensor(file,b+"ffn_norm.weight")){
-                    auto z=read(b+"hc_ffn_read",b+"ffn_norm");
-                    std::string suffix=routed.empty()?"":"_shexp";
-                    auto y=mul(b+"ffn_down"+suffix,activate(mul(b+"ffn_up"+suffix,z,routed.empty()?12288:4096)),3072);
-                    for(size_t j=0;j<routed.size();j++) y[j]+=routed[j];
-                    write(b+"hc_ffn",y);
-                }
-            }
-            if(n+1==ids.size()) hidden=read("hc_head_read","output_norm");
-            tokens.push_back(ids[n]);
-        }
-        return mul("output",hidden,262144);
-    }catch(const std::exception& e){
-        reset();
-        problem=e.what();
+    for(size_t i=0;i<ids.size();i++) if(ids[i]<0 || ids[i]>=262144 || positions[i]!=(int)(tokens.size()+i) || positions[i]>=contextLimit){
+        problem="Nemo requires consecutive positions within "+std::to_string(contextLimit)+" tokens";
         return {};
     }
+    NemoRun& run=*nemoRun;
+    CudaQueue& queue=cudaQueue();
+    const TensorInfo* emb=findTensor(file,"token_embd.weight");
+    std::string broken;
+    std::vector<float> result;
+    int n=0;
+    auto go=[&](const char* name,int gridX,int gridY,int blockX,int blockY,auto... values){
+        void* args[]={(void*)&values...};
+        void* fn=kernelFunction(module,name);
+        if((!fn || cudaLink().launch(fn,gridX,gridY,1,blockX,blockY,1,0,stream,args,nullptr)) && broken.empty()) broken=name;
+    };
+    auto pack=[&](uint64_t from,int width,int many){
+        go("quantizeInput",width*many/256,1,32,8,from,width*many,run.packed,run.scales,run.sums);
+    };
+    auto mul=[&](const NemoRun::Matrix& m,uint64_t from,uint64_t to,bool bend=false){
+        go(("nemoMul"+std::to_string(m.type)).c_str(),(m.rows+7)/8,n,32,8,m.at,m.stride,from,run.packed,run.scales,run.sums,to,m.rows,m.cols,(int)bend,tables);
+    };
+    auto read=[&](const NemoRun::Trio& w,uint64_t gain,uint64_t to){
+        go("nemoRead",n,1,256,1,run.lanes,w.x,w.y,w.z,gain,to);
+    };
+    auto write=[&](const NemoRun::Trio& keep,const NemoRun::Trio& put,uint64_t extra){
+        go("nemoWrite",12,n,256,1,run.lanes,run.y,extra,keep,put);
+    };
+    for(size_t from=0;from<ids.size();from+=n){
+        n=(int)std::min<size_t>(NemoRun::BATCH,ids.size()-from);
+        int at=(int)tokens.size();
+        if(stopGenerating) broken="generation cancelled";
+        queue.streamSync(stream);
+        for(int r=0;r<n;r++) dequantRow(emb->type,maps[emb->file].base+emb->offset+ids[from+r]*(emb->bytes/262144),run.wordsHost+r*3072,3072);
+        queue.copyUp(run.words,run.wordsHost,n*3072*4,stream);
+        go("nemoEnter",12,n,256,1,run.words,run.lanes);
+        for(int i=0;i<40 && broken.empty();i++){
+            NemoRun::Layer& L=run.layers[i];
+            // primero se decide que expertos hacen falta, y se traen mientras corre la atencion
+            if(L.routed){
+                read(L.moeRead,L.moeNorm,run.z);
+                mul(L.router,run.z,run.scores);
+                go("nemoRoute",n,1,512,1,run.scores,L.bias,run.ids,run.shares);
+                queue.copyDown(run.idsHost,run.ids,n*40,stream);
+                queue.eventRecord(routed,stream);
+                pack(run.z,3072,n);
+                mul(L.latentDown,run.z,run.latent);
+            }
+            read(L.attnRead,L.attnNorm,run.x);
+            pack(run.x,3072,n);
+            mul(L.q,run.x,run.q);
+            mul(L.k,run.x,run.k);
+            mul(L.v,run.x,run.v);
+            if(L.remembers){
+                mul(L.gate,run.x,run.gate);
+                mul(L.alpha,run.x,run.alpha);
+                mul(L.beta,run.x,run.beta);
+                go("nemoConv",66,1,256,1,run.q,run.k,run.v,L.conv,L.past,run.mixed,n);
+                go("nemoUnit",12,n,32,8,run.mixed);
+                go("nemoRemember",192,1,32,8,L.memory,run.mixed,run.alpha,run.beta,L.a,L.dt,run.answer,n);
+                go("nemoGate",6,n,32,4,run.gate,run.answer,L.memoryNorm);
+            }else{
+                uint64_t none=0;
+                mul(L.mark,run.x,run.marks);
+                go("nemoCenter",n,1,256,1,run.marks,L.markGain,L.markBias,128,none,L.marks,at);
+                go("nemoStore",n,1,256,1,run.k,run.v,L.cells,at);
+                bool choose=at+n>2048;
+                if(choose){
+                    int span=at+n;
+                    mul(L.lift,run.x,run.lift);
+                    go("nemoCenter",n,1,256,1,run.x,L.askGain,L.askBias,3072,run.marks,none,0);
+                    pack(run.marks,3072,n);
+                    mul(L.askMark,run.marks,run.ask);
+                    go("nemoScan",(span+255)/256,n,256,1,run.ask,run.lift,L.marks,at,run.notes,span);
+                    go("nemoPick",n,1,1024,1,run.notes,at,span,run.list);
+                }
+                go("nemoLook",16,n,256,1,run.q,L.cells,choose?run.list:none,at,run.answer);
+            }
+            pack(run.answer,L.out.cols,n);
+            mul(L.out,run.answer,run.y);
+            write(L.attnKeep,L.attnPut,0);
+            if(L.routed && broken.empty()){
+                auto began=std::chrono::steady_clock::now();
+                queue.eventSync(routed);
+                run.waitMs+=since(began);
+                struct Job{uint64_t up,down;int row,at;};
+                Job* jobs=(Job*)run.jobsHost+(size_t)i*0;
+                pack(run.latent,768,n);
+                // si no caben todos los que piden estas palabras se hace en varias tandas
+                for(int done=0;done<n*10 && broken.empty();){
+                    run.clock++;
+                    if(done){
+                        queue.streamSync(stream);
+                        pack(run.latent,768,n);
+                    }
+                    int first=done,sent=0;
+                    for(;done<n*10;done++){
+                        int e=run.idsHost[done],slot=L.slotOf[e];
+                        if(slot<0){
+                            slot=int(std::min_element(L.used.begin(),L.used.end())-L.used.begin());
+                            if(L.used[slot]==run.clock) break;
+                            if(L.owner[slot]>=0) L.slotOf[L.owner[slot]]=-1;
+                            L.owner[slot]=e;
+                            L.slotOf[e]=slot;
+                            uint64_t one=L.upBytes+L.downBytes,to=L.slots+slot*one;
+                            if(L.ram) queue.copyUp(to,L.ram+e*one,one,copyStream);
+                            else{
+                                cudaLink().copyUp(to,maps[L.upHome->file].base+L.upHome->offset+e*L.upBytes,L.upBytes);
+                                cudaLink().copyUp(to+L.upBytes,maps[L.downHome->file].base+L.downHome->offset+e*L.downBytes,L.downBytes);
+                            }
+                            sent++;
+                            run.misses++;
+                        }else run.hits++;
+                        L.used[slot]=run.clock;
+                        uint64_t home=L.slots+slot*(L.upBytes+L.downBytes);
+                        jobs[done]={home,home+L.upBytes,done/10,done};
+                    }
+                    int count=done-first;
+                    queue.copyUp(run.jobs+first*sizeof(Job),jobs+first,count*sizeof(Job),copyStream);
+                    queue.eventRecord(moved[0],copyStream);
+                    queue.streamWait(stream,moved[0],0);
+                    uint64_t mine=run.jobs+first*sizeof(Job);
+                    go(("nemoExpert"+std::to_string(L.upHome->type)).c_str(),512,count,32,8,mine,0,L.upBytes/4096,run.latent,run.packed,run.scales,run.sums,run.middle,4096,768,tables);
+                    pack(run.middle,4096,count);
+                    go(("nemoExpert"+std::to_string(L.downHome->type)).c_str(),96,count,32,8,mine,1,L.downBytes/768,run.middle,run.packed,run.scales,run.sums,run.parts,768,4096,tables);
+                }
+                go("nemoGather",n,1,256,1,run.parts,run.shares,L.routedNorm,run.latent);
+                pack(run.latent,768,n);
+                mul(L.latentUp,run.latent,run.extra);
+            }
+            if(L.dense){
+                read(L.ffnRead,L.ffnNorm,run.x);
+                pack(run.x,3072,n);
+                mul(L.up,run.x,run.gate,true);
+                pack(run.gate,L.up.rows,n);
+                mul(L.down,run.gate,run.y);
+                write(L.ffnKeep,L.ffnPut,L.routed?run.extra:0);
+            }
+        }
+        bool last=from+n==ids.size();
+        if(broken.empty() && (everyRow || last)){
+            read(run.headRead,run.headNorm,run.x);
+            int skip=everyRow?0:n-1,many=n-skip;
+            pack(run.x+(uint64_t)skip*3072*4,3072,many);
+            int all=n;
+            n=many;
+            mul(run.head,run.x+(uint64_t)skip*3072*4,run.logits);
+            n=all;
+            size_t old=result.size();
+            result.resize(old+(size_t)many*262144);
+            if(queue.streamSync(stream) || cudaLink().copyDown(result.data()+old,run.logits,(size_t)many*262144*4)) broken="the card stopped";
+        }
+        if(!broken.empty()){
+            reset();
+            problem="Nemo failed: "+broken;
+            return {};
+        }
+        tokens.insert(tokens.end(),ids.begin()+from,ids.begin()+from+n);
+    }
+    return result;
 }

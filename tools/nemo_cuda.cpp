@@ -15,7 +15,8 @@ int main(int argc,char** argv){
     auto run=[&](std::string prompt,int limit){
         gpu->reset();
         auto ids=tok.encode("<s>[INST]"+prompt+"[/INST][THINK][/THINK]");
-        gpu->nemoUploadMs=gpu->nemoExpertMs=gpu->nemoDenseMs=0;
+        auto& nemo=*gpu->nemoRun;
+        nemo.hits=nemo.misses=0;nemo.waitMs=0;
         std::string answer;
         std::cout<<std::endl;
         auto start=Clock::now(),first=start;
@@ -32,7 +33,7 @@ int main(int argc,char** argv){
             answer+=tok.decode(ids);
         }
         double ms=gpu->since(start);
-        std::cout<<answer<<" ms "<<ms<<" upload "<<gpu->nemoUploadMs<<" experts "<<gpu->nemoExpertMs<<" dense "<<gpu->nemoDenseMs<<" in "<<input<<" out "<<count<<" prefill "<<input/std::chrono::duration<double>(first-start).count()<<" decode "<<std::min(count,limit-1)/std::chrono::duration<double>(Clock::now()-first).count()<<std::endl;
+        std::cout<<answer<<" ms "<<ms<<" traidos "<<nemo.misses<<" ya estaban "<<nemo.hits<<" espera "<<nemo.waitMs<<" in "<<input<<" out "<<count<<" prefill "<<input/std::chrono::duration<double>(first-start).count()<<" decode "<<std::min(count,limit-1)/std::chrono::duration<double>(Clock::now()-first).count()<<std::endl;
         return answer;
     };
     auto start=Clock::now();

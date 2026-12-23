@@ -323,9 +323,51 @@ router.put('/settings/model', async (req, res) => {
   }
 });
 
+// los ultimos mensajes de un chat, y cuantos quedan antes sin mandar
+const lastMessages = (chat, last, before) => {
+  const all = Array.isArray(chat.messages) ? chat.messages : [];
+  const end = before === undefined ? all.length : Math.min(all.length, Math.max(0, Number(before) || 0));
+  const older = Math.max(0, end - Math.max(1, Number(last) || 30));
+  // lo gastado en los que no se mandan, para que el total del chat siga completo
+  const used = {sent: 0, received: 0, cached: 0};
+
+  for(const item of all.slice(0, older)){
+    if(item.role !== 'assistant' || !item.usage) continue;
+    used.sent += Number(item.usage.inputTokens || 0);
+    used.received += Number(item.usage.outputTokens || 0);
+    used.cached += Number(item.usage.cachedTokens || 0);
+  }
+
+  return {...chat, messages: all.slice(older, end), older, olderUsage: used};
+};
+
+// los mensajes que la app no tiene cargados se quedan como estan
+const olderOf = (chat, older) => (chat?.messages || []).slice(0, Math.max(0, Number(older) || 0));
+
 router.get('/chats', async (req, res) => {
   try {
-    return res.status(200).json(await readChats());
+    const data = await readChats();
+
+    // con last va la lista sin mensajes, menos el primer chat que es el que se abre
+    if(req.query.last){
+      data.chats = data.chats.map((chat, index) => index ? {...chat, messages: undefined, memo: undefined} : lastMessages(chat, req.query.last));
+    }
+
+    return res.status(200).json(data);
+  } catch(err) {
+    return res.status(500).json({message: err.message});
+  }
+});
+
+router.get('/chats/:id', async (req, res) => {
+  try {
+    const chat = (await readChats()).chats.find(item => item.id === req.params.id);
+
+    if(!chat){
+      return res.status(404).json({message: 'Chat no existe'});
+    }
+
+    return res.status(200).json({chat: lastMessages(chat, req.query.last, req.query.before)});
   } catch(err) {
     return res.status(500).json({message: err.message});
   }
@@ -358,7 +400,7 @@ router.post('/chats', async (req, res) => {
 });
 
 router.put('/chats/:id', async (req, res) => {
-  const {title, project, messages, thinkDepth, thinkCap, accessMode} = req.body ?? {};
+  const {title, project, messages, older, thinkDepth, thinkCap, accessMode} = req.body ?? {};
 
   try {
     const chat = await updateChats(data => {
@@ -370,7 +412,7 @@ router.put('/chats/:id', async (req, res) => {
 
       if(title !== undefined) found.title = cleanText(title) || found.title;
       if(project !== undefined) found.project = cleanText(project);
-      if(Array.isArray(messages)) found.messages = messages;
+      if(Array.isArray(messages)) found.messages = [...olderOf(found, older), ...messages];
       if(['off', 'light', 'normal', 'deep', 'full'].includes(thinkDepth)) found.thinkDepth = thinkDepth;
       if(thinkCap !== undefined && [0, 2048, 8192, 32768].includes(Number(thinkCap))) found.thinkCap = Number(thinkCap);
       if([...accessModes, 'ask', 'full'].includes(accessMode)) found.accessMode = normalizeMode(accessMode);
@@ -383,7 +425,7 @@ router.put('/chats/:id', async (req, res) => {
       return res.status(404).json({message: 'Chat no existe'});
     }
 
-    return res.status(200).json({chat});
+    return res.status(200).json({chat: {...chat, messages: undefined}});
   } catch(err) {
     return res.status(500).json({message: err.message});
   }
@@ -888,7 +930,7 @@ const cancelControl = (control) => {
 };
 
 const runChat = async ({body, control, onEvent}) => {
-  const {message, history, chatId, project, image, reverseTool, thinkDepth, thinkCap, accessMode} = body;
+  const {message, history, older, chatId, project, image, reverseTool, thinkDepth, thinkCap, accessMode} = body;
   const cleanMessage = cleanText(message);
   const cleanHistory = Array.isArray(history) ? history : [];
   const settings = await readSettings();
@@ -909,7 +951,7 @@ const runChat = async ({body, control, onEvent}) => {
 
   const agent = await runStore.run(run, () => getAgentAnswer({
     message: cleanMessage,
-    history: cleanHistory,
+    history: [...olderOf(chat, older).filter(item => !item.partial).map(item => ({role: item.role, content: item.content})), ...cleanHistory],
     project: cleanText(project),
     reverseTool: cleanText(reverseTool),
     onEvent,
@@ -938,7 +980,7 @@ const runChat = async ({body, control, onEvent}) => {
         return null;
       }
 
-      found.messages = nextMessages;
+      found.messages = [...olderOf(found, older), ...nextMessages];
       found.project = cleanText(project);
       found.title = found.title === 'New chat' || found.title === 'Nuevo chat' ? cleanMessage.slice(0, 40) : found.title;
       found.ratio = agent.ratio;

@@ -791,6 +791,12 @@ function App(){
   const bottomRef = useRef(null);
   const {count: shownCount, stuck: chatStuck, onScroll: onChatScroll, more: showEarlier} = useChatScroll(activeChatId);
   const messagesRef = useRef([]);
+  // cuantos mensajes del chat quedan antes sin cargar
+  const [older, setOlder] = useState(0);
+  const [olderUsage, setOlderUsage] = useState({sent: 0, received: 0, cached: 0});
+  const olderRef = useRef(0);
+  const pickedChat = useRef('');
+  const bringing = useRef(false);
   const frozenSteps = useRef(0);
   const thoughtSkip = useRef(0);
   const thoughtShown = useRef(0);
@@ -872,7 +878,7 @@ function App(){
     sent: sum.sent + Number(item.inputTokens || 0),
     received: sum.received + Number(item.outputTokens || 0),
     cached: sum.cached + Number(item.cachedTokens || 0)
-  }), {sent: 0, received: 0, cached: 0});
+  }), older ? olderUsage : {sent: 0, received: 0, cached: 0});
   const windowSize = Number(lastUsage.contextLimit || 0) || 131072;
   const windowUsed = Number(lastUsage.lastPromptTokens || 0);
   const windowPercent = Math.min(100, windowUsed / windowSize * 100);
@@ -1053,7 +1059,8 @@ function App(){
 
   useEffect(() => {
     messagesRef.current = messages;
-  }, [messages]);
+    olderRef.current = older;
+  }, [messages, older]);
 
 
   useEffect(() => {
@@ -1073,13 +1080,14 @@ function App(){
   }, [project, projects]);
 
   const startApp = async () => {
+    // los chats no esperan al motor, que al abrir puede estar buscando los modelos
+    loadChats();
+    loadProjects();
+    loadPending();
     await loadSettings();
-    await checkServer();
-    await loadModels();
-    await loadEngineFiles();
-    await loadProjects();
-    await loadChats();
-    await loadPending();
+    loadEngineFiles();
+    checkServer();
+    loadModels();
   };
 
   useEffect(() => {
@@ -1608,7 +1616,7 @@ function App(){
 
   const loadChats = async () => {
     try {
-      const req = await fetch(`${apiUrl}/api/chats`);
+      const req = await fetch(`${apiUrl}/api/chats?last=30`);
       const res = await req.json();
 
       if(!req.ok){
@@ -1620,7 +1628,7 @@ function App(){
         return;
       }
 
-      setChats(prev => res.chats.map(chat => {
+      setChats(prev => res.chats.map(({messages: heavy, ...chat}) => {
         const old = prev.find(item => item.id === chat.id);
 
         if(!old || chat.thinkDepth || !old.thinkDepth){
@@ -1630,7 +1638,7 @@ function App(){
         return {...chat, thinkDepth: old.thinkDepth, thinkCap: old.thinkCap};
       }));
       const keep = activeChatIdRef.current && res.chats.some(c => c.id === activeChatIdRef.current);
-      if(!keep) selectChat(res.chats[0]);
+      if(!keep) showChat(res.chats[0]);
 
     } catch(e) {
       await uiAlert(e.message);
@@ -1734,8 +1742,8 @@ function App(){
         throw new Error(res.message);
       }
 
-      setChats(prev => [res.chat, ...prev]);
-      selectChat(res.chat);
+      setChats(prev => [{...res.chat, messages: undefined}, ...prev]);
+      showChat(res.chat);
 
     } catch(e) {
       await uiAlert(e.message);
@@ -1768,9 +1776,60 @@ function App(){
     }
   };
 
-  const selectChat = (chat) => {
+  const readChat = async (id, before) => {
+    const req = await fetch(`${apiUrl}/api/chats/${encodeURIComponent(id)}?last=30${before === undefined ? '' : `&before=${before}`}`);
+    const res = await req.json();
+
+    if(!req.ok){
+      throw new Error(res.message);
+    }
+
+    return res.chat;
+  };
+
+  // se cambia de chat cuando ya llegaron sus mensajes, si no lo que se escriba caeria en uno vacio
+  const selectChat = async (chat) => {
+    pickedChat.current = chat.id;
+
+    try {
+      const full = await readChat(chat.id);
+      if(pickedChat.current === chat.id) showChat(full);
+    } catch(e) {
+      await uiAlert(e.message);
+    }
+  };
+
+  const bringOlder = async () => {
+    if(bringing.current || !olderRef.current) return;
+    bringing.current = true;
+    const id = activeChatId;
+    const from = olderRef.current;
+
+    try {
+      const chat = await readChat(id, from);
+
+      if(activeChatIdRef.current === id && olderRef.current === from){
+        setMessages(prev => [...chat.messages, ...prev]);
+        setOlder(chat.older);
+        setOlderUsage(chat.olderUsage);
+      }
+    } catch(e) {
+      console.log(e.message);
+    } finally {
+      bringing.current = false;
+    }
+  };
+
+  useEffect(() => {
+    if(older && shownCount > messages.length) bringOlder();
+  }, [shownCount, older, messages.length]);
+
+  const showChat = (chat) => {
+    pickedChat.current = chat.id;
     setActiveChatId(chat.id);
     setMessages(Array.isArray(chat.messages) ? chat.messages : []);
+    setOlder(chat.older || 0);
+    if(chat.olderUsage) setOlderUsage(chat.olderUsage);
     setProject(chat.project || '');
     setOpenFile('');
     setFileContent('');
@@ -1783,6 +1842,7 @@ function App(){
       if(id === activeChatId){
         setActiveChatId(null);
         setMessages([]);
+        setOlder(0);
       }
 
       await loadChats();
@@ -1791,7 +1851,7 @@ function App(){
     }
   };
 
-  const saveChatLocal = async (nextMessages, nextProject = project) => {
+  const saveChatLocal = async (nextMessages, nextProject = project, before = older) => {
     if(!activeChatId){
       return;
     }
@@ -1803,6 +1863,7 @@ function App(){
       },
       body: JSON.stringify({
         messages: nextMessages,
+        older: before,
         project: nextProject
       })
     });
@@ -2189,12 +2250,13 @@ function App(){
   // lo que se escribe mientras trabaja tambien lleva la foto adjunta y puede ser solo la foto
   // una respuesta pedida desde el celular se ve tambien aqui
   const remoteRun = useLiveRun(apiUrl, activeChatId, loading, async id => {
-    const res = await fetch(`${apiUrl}/api/chats`).then(answer => answer.json()).catch(() => null);
-    const found = res?.chats?.find(item => item.id === id);
+    const found = await readChat(id).catch(() => null);
 
     if(found && activeChatIdRef.current === id){
-      setChats(res.chats);
-      setMessages(Array.isArray(found.messages) ? found.messages : []);
+      setMessages(found.messages);
+      setOlder(found.older);
+      setOlderUsage(found.olderUsage);
+      loadChats();
     }
   });
 
@@ -2275,6 +2337,10 @@ function App(){
     };
 
     const nextMessages = [...messages, userMessage];
+    // lo que hay en pantalla, si sigue abierto este mismo chat
+    const shownNow = () => activeChatIdRef.current === activeChatId && messagesRef.current.length >= nextMessages.length
+      ? [messagesRef.current, olderRef.current]
+      : [nextMessages, older];
 
     setMessages(nextMessages);
 
@@ -2310,6 +2376,7 @@ function App(){
           chatId: activeChatId,
           message: cleanText,
           history: messages.filter(item => !item.partial).map(item => ({role: item.role, content: item.content})),
+          older,
           project,
           reverseTool: settings.reverseTool,
           image: sentImage,
@@ -2480,7 +2547,7 @@ function App(){
       }
 
       const allSteps = final.steps || [];
-      const shownBefore = messagesRef.current.length >= nextMessages.length ? messagesRef.current : nextMessages;
+      const [shownBefore, before] = shownNow();
       const finalMessages = [
         ...shownBefore,
         {
@@ -2498,8 +2565,8 @@ function App(){
         }
       ];
 
-      setMessages(finalMessages);
-      await saveChatLocal(finalMessages);
+      if(activeChatIdRef.current === activeChatId) setMessages(finalMessages);
+      await saveChatLocal(finalMessages, project, before);
       await loadChats();
       await loadPending();
 
@@ -2508,16 +2575,17 @@ function App(){
       }
 
     } catch(e) {
+      const [shownBefore, before] = shownNow();
       const errorMessages = [
-        ...(messagesRef.current.length >= nextMessages.length ? messagesRef.current : nextMessages),
+        ...shownBefore,
         {
           role: 'assistant',
           content: e.message || tr('Could not send the message')
         }
       ];
 
-      setMessages(errorMessages);
-      await saveChatLocal(errorMessages);
+      if(activeChatIdRef.current === activeChatId) setMessages(errorMessages);
+      await saveChatLocal(errorMessages, project, before);
     } finally {
       setLoading(false);
       setLiveSteps([]);
@@ -2688,20 +2756,20 @@ function App(){
         }}
       >
         <div className="chat-column">
-        {messages.length > shownCount && (
+        {older + messages.length > shownCount && (
           <button type="button" className="show-earlier" onClick={showEarlier}>
-            {tr('Show earlier messages ({0})', messages.length - shownCount)}
+            {tr('Show earlier messages ({0})', older + messages.length - shownCount)}
           </button>
         )}
 
         {(Array.isArray(messages) ? messages : []).slice(-shownCount).map((item, offset) => {
-          const index = Math.max(0, messages.length - shownCount) + offset;
+          const index = older + Math.max(0, messages.length - shownCount) + offset;
           return (
             <ChatMessage
               key={`${item.role}-${index}`}
               item={item}
               onOpenFile={handleOpenProjectFile}
-              canRunPlan={!loading && index === messages.length - 1}
+              canRunPlan={!loading && index === older + messages.length - 1}
               onRunPlan={handleRunPlan}
             />
           );

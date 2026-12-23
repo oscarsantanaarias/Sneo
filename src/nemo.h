@@ -534,6 +534,8 @@ inline bool GpuModel::loadNemo(){
         problem="Unsupported NemoChonk layout";
         return false;
     }
+    // cada palabra ocupa 10 KB en la tarjeta, 128 mil son 1.3 GB menos para los expertos
+    contextLimit=std::min(contextLimit,131072);
     CudaLink& cu=cudaLink();
     CudaQueue& queue=cudaQueue();
     if(!useCuda() || !queue.ready || !buildModule(std::string(quantKernelSource)+(std::getenv("SNEO_NEMO_EXACT")?"\n#define NEMO_EXACT\n":"")+nemoSource,module)){
@@ -804,6 +806,17 @@ inline bool GpuModel::loadNemo(){
     ready=true;
     nemoClear();
     return true;
+}
+
+inline void GpuModel::nemoClose(){
+    if(!nemoRun) return;
+    CudaQueue& queue=cudaQueue();
+    for(auto& g : nemoRun->graphs) if(g.second) queue.execDestroy(g.second);
+    for(auto& c : nemoRun->clocks){
+        queue.eventDestroy(c.first);
+        queue.eventDestroy(c.second);
+    }
+    nemoRun.reset();
 }
 
 inline void GpuModel::nemoClear(){

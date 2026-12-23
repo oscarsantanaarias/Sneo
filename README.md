@@ -111,7 +111,7 @@ Windows, one RTX 3090 24 GB, vision off, temperature 1, up to 700 tokens per ans
 | Model | Current status |
 |---|---|
 | Muse Glimmer 1.5 | CUDA text generation with INT4 Tensor Cores for uniform `Q4_K` files and tree drafts with DFlash 2: **225 tok/s** on average over eight tasks at temperature 1 with `INT4-Q4_K`. Other quantizations run on the standard path. |
-| Mistral 5 Nano / NemoChonk Nano 95B-A7B Preview | Experimental text generation with the tested UD-IQ3_XXS layout, including Q2_K expert projections. Limited to 2,048 tokens total, without tools or MTP. Performance work continues on batching and expert transfers. |
+| Mistral 5 Nano / NemoChonk Nano 95B-A7B Preview | Text generation on one card with the most used experts in video memory and the rest in pinned RAM: **56 to 58 tok/s** at temperature 1 with the 41.4 GB UD-IQ3_XXS file on an RTX 3090 24 GB with 96 GB of RAM. Context up to 131,072 tokens, tried with prompts of up to 6,318. No tools, reasoning display or draft yet, and long prompts still read slowly (about 145 tok/s). |
 | DeepSeek V4.1 Flash | GGUF inspection and shard validation. Native inference and performance work are still in progress. No generation benchmark yet. |
 | ERNIE 5.5 Flash | GGUF inspection and shard validation only. Generation is pending. |
 

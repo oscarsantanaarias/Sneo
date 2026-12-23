@@ -919,7 +919,10 @@ const runChat = async ({body, control, onEvent}) => {
     image: typeof image === 'string' && image ? image.replace(/^data:image\/[a-z]+;base64,/, '') : null,
     ratio: chat?.ratio,
     memo: chat?.memo
-  }));
+  })).finally(() => {
+    // desde aqui ya nadie lee mensajes nuevos de esta respuesta
+    control.closed = true;
+  });
 
   const nextMessages = [
     ...cleanHistory,
@@ -992,13 +995,17 @@ router.post('/chat/steer', async (req, res) => {
   const text = cleanText(req.body?.message);
   const image = typeof req.body?.image === 'string' && req.body.image ? req.body.image.replace(/^data:image\/[a-z]+;base64,/, '') : '';
 
-  if(!control){
+  if(!control || control.closed || control.cancelled){
     return res.status(200).json({active: false});
   }
 
   if(text || image){
     control.steer.push({text, image});
     control.live?.steers.push(text);
+    // el agente principal espera a los otros: se paran para que lea el mensaje ahora
+    for(const sub of control.run?.subagents?.values() || []){
+      sub.abort.abort();
+    }
   }
 
   return res.status(200).json({active: true, queued: true});
@@ -1025,6 +1032,7 @@ router.post('/chat/subagent/steer', async (req, res) => {
 
   if(text){
     sub.steer.push(text);
+    sub.noted?.();
   }
 
   return res.status(200).json({active: true, queued: true});
@@ -1321,7 +1329,7 @@ router.post('/chat/stream', async (req, res) => {
     sendEvent({type: 'started'});
 
     const agent = await runChat({body: {...body, chatId}, control, onEvent: sendEvent});
-    sendEvent({type: 'done', message: agent.answer, tools: agent.tools, thoughts: agent.thoughts, steps: agent.steps, usage: agent.usage, mode: agent.mode, stopped: !!agent.stopped});
+    sendEvent({type: 'done', message: agent.answer, tools: agent.tools, thoughts: agent.thoughts, steps: agent.steps, usage: agent.usage, mode: agent.mode, stopped: !!agent.stopped, unread: control.steer.map(item => item.text).filter(Boolean)});
   } catch(err) {
     if(control.cancelled){
       sendEvent({type: 'done', message: leave ? 'Stopped by you.' : 'Stopped before it started.', tools: [], steps: [], stopped: true});

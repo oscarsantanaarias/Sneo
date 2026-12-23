@@ -210,3 +210,64 @@ test('a second request for a chat that is already working is refused', async () 
   release();
   await running.until('done');
 });
+
+const post = async (url, body) => await (await fetch(`${base}/api${url}`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})).json();
+const text = (body) => JSON.stringify(body.messages || []);
+
+test('a message written during the last answer is read before finishing', async () => {
+  let release = null;
+  const hold = new Promise(resolve => { release = resolve; });
+  model.reset([(body, index) => index === 0 ? {content: 'The first answer.', wait: hold} : {content: 'I read the second message.'}]);
+
+  const run = openStream({chatId: 'late', message: 'hello'});
+  assert.ok(await waitFor(() => model.state.requests.length === 1));
+  assert.equal((await post('/chat/steer', {chatId: 'late', message: 'one more thing'})).queued, true);
+  release();
+
+  const done = await run.until('done');
+  assert.ok(model.state.requests.length >= 2);
+  assert.match(text(model.state.requests[1]), /one more thing/);
+  assert.match(done.message, /The first answer\.[\s\S]*I read the second message\./);
+  assert.deepEqual(done.unread, []);
+  await run.reading;
+  assert.equal((await post('/chat/steer', {chatId: 'late', message: 'too late'})).active, false);
+});
+
+const startTeam = async (chatId) => {
+  const never = new Promise(() => {});
+  const plan = JSON.stringify(['One', 'Two', 'Three', 'Four'].map(role => ({role, goal: `goal of ${role}`})));
+  model.reset([(body) => {
+    const all = text(body);
+    if(all.includes('You are the planner')) return {content: plan};
+    if(all.includes('You are subagent')) return all.includes('[User message]') ? {content: 'Read it.'} : {wait: never};
+    if(/The user wrote a new message|The user stopped the agents/.test(all)) return {content: 'Stopped the team.'};
+    return {calls: [{name: 'orchestrate', args: {project: 'site', task: 'big work', mode: 'research'}}]};
+  }]);
+  const run = openStream({chatId, message: 'do the big work with agents'});
+  const working = () => [...new Map(run.events.filter(item => item.type === 'subagent').map(item => [item.subagent.id, item.subagent])).values()];
+  assert.ok(await waitFor(() => working().filter(item => item.step === 'Thinking...').length === 3));
+  return {run, working};
+};
+
+test('stopping every agent stops them and does not start others', async () => {
+  const {run, working} = await startTeam('team-stop');
+
+  for(const item of working()){
+    assert.equal((await post('/chat/subagent/stop', {chatId: 'team-stop', subagentId: item.id})).stopped, true);
+  }
+
+  const done = await run.until('done');
+  assert.equal(done.message, 'Stopped the team.');
+  assert.deepEqual(working().map(item => item.status), ['stopped', 'stopped', 'stopped']);
+  assert.equal(model.state.requests.some(item => text(item).includes('You are subagent') && text(item).includes('goal of Four')), false);
+});
+
+test('a chat message stops the agents and the main one reads it', async () => {
+  const {run, working} = await startTeam('team-steer');
+  assert.equal((await post('/chat/steer', {chatId: 'team-steer', message: 'Do it yourself'})).queued, true);
+
+  const done = await run.until('done');
+  assert.equal(done.message, 'Stopped the team.');
+  assert.equal(working().every(item => item.status === 'stopped'), true);
+  assert.match(text(model.state.requests.at(-1)), /Do it yourself/);
+});

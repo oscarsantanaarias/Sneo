@@ -634,6 +634,13 @@ Deliver clear findings, risks and the next step.
     ? (run?.signal ? AbortSignal.any([run.signal, subControl.abort.signal]) : subControl.abort.signal)
     : run?.signal;
   const subRun = run ? {...run, signal: subSignal, onEvent: null} : null;
+  // cada agente lleva sus propios comandos, asi pararlo no toca los de los demas. Lo otro lo hereda, tambien si cambia el modo
+  const own = Object.create(live, {
+    signal: {value: subSignal, writable: true, enumerable: true},
+    children: {value: new Set(), writable: true, enumerable: true}
+  });
+  subSignal?.addEventListener('abort', () => stopChildren(own), {once: true});
+  const useTool = (name, args) => runStore.run(own, () => canEdit ? runTool(name, args) : runSubTool(name, args));
   const emitSub = liveId
     ? (patch) => run.onEvent?.({type: 'subagent', subagent: {id: liveId, name, role, ...patch}})
     : null;
@@ -651,6 +658,9 @@ Deliver clear findings, risks and the next step.
     emitSub?.({status: 'running', step: 'Received user message...'});
     return true;
   };
+  if(subControl){
+    subControl.noted = () => emitSub({status: 'running', step: 'Message received, reading it after this step...'});
+  }
   emitSub?.({status: 'running', step: 'Starting...'});
 
   const repeats = new Map();
@@ -719,9 +729,7 @@ Deliver clear findings, risks and the next step.
           try {
             result = repeated(toolName, callArgs)
               ? {error: 'You already ran this exact call twice. Use what it returned or try something different.'}
-              : canEdit
-                ? await runTool(toolName, callArgs)
-                : await runSubTool(toolName, callArgs);
+              : await useTool(toolName, callArgs);
           } catch(e) {
             result = {error: String(e.message || e)};
           }
@@ -777,9 +785,7 @@ Deliver clear findings, risks and the next step.
       try {
         result = repeated(call.tool, callArgs)
           ? {error: 'You already ran this exact call twice. Use what it returned or try something different.'}
-          : canEdit
-            ? await runTool(call.tool, callArgs)
-            : await runSubTool(call.tool, callArgs);
+          : await useTool(call.tool, callArgs);
       } catch(e) {
         result = {error: String(e.message || e)};
       }
@@ -892,9 +898,10 @@ export const orchestrate = async ({project, task, mode, maxAgents, onEvent, run}
   onEvent?.({type: 'tool', tool: `orchestrator: ${plan.length} workers (${workerModel}), waves of ${wave}`});
 
   const results = [];
+  let halted = false;
 
   for(let i = 0; i < plan.length; i += wave){
-    if(run?.signal?.aborted) break;
+    if(run?.signal?.aborted || run?.steered?.()) break;
     const batch = plan.slice(i, i + wave);
     onEvent?.({type: 'tool', tool: `orchestrator: wave ${Math.floor(i / wave) + 1}/${Math.ceil(plan.length / wave)} (${batch.map(item => item.role).join(', ')})`});
 
@@ -912,6 +919,24 @@ export const orchestrate = async ({project, task, mode, maxAgents, onEvent, run}
     }).catch(e => ({name: item.role, role: item.role, answer: `error: ${e.message || e}`, tools: []}))));
 
     results.push(...batchResults);
+
+    // si el usuario paro a todos los de esta tanda no se arrancan otros
+    if(batchResults.every(item => item.stopped)){
+      halted = true;
+      break;
+    }
+  }
+
+  if(!run?.signal?.aborted && (halted || run?.steered?.())){
+    return {
+      mode: kind,
+      plan,
+      agents: results.map(item => ({role: item.role, answer: item.answer})),
+      judge: null,
+      answer: run?.steered?.()
+        ? 'The user wrote a new message, so the agents were stopped. Read that message and do what it says. Do not start agents again unless the user asks for them.'
+        : 'The user stopped the agents. Do not start them again. Tell the user what was finished and ask how to continue.'
+    };
   }
 
   let judge = null;
@@ -1145,6 +1170,9 @@ export const getAgentAnswer = async (options = {}) => {
   const run = {
     signal: control?.abort?.signal,
     onEvent,
+    // la misma lista que miran los botones de parar y escribir a cada agente
+    subagents: live.subagents ??= new Map(),
+    steered: () => control?.steer?.length > 0,
     thinkDepth: ['off', 'light', 'normal', 'deep', 'full'].includes(thinkDepth) ? thinkDepth : null,
     thinkCap: Number(thinkCap) > 0 ? Number(thinkCap) : 0,
     usage: {
@@ -1691,10 +1719,12 @@ Do not delete files unless the user clearly asks.
     return {shown: shown.join('\n\n')};
   };
 
+  // respuestas que ya estaban escritas cuando llego otro mensaje, van delante de la ultima
+  const earlier = [];
   const endRun = (text, extra = {}) => ({
     answer: (fileWarning ? (settings.language === 'es'
       ? '**Sneo detectó posibles instrucciones, texto oculto o datos codificados en el contenido leído.**\n\n'
-      : '**Sneo detected possible instructions, hidden text or encoded data in the content read.**\n\n') : '') + finishAnswer(String(text || '').trim() || silentNote(toolResults.length > 0), toolResults),
+      : '**Sneo detected possible instructions, hidden text or encoded data in the content read.**\n\n') : '') + finishAnswer([...earlier, String(text || '').trim()].filter(Boolean).join('\n\n') || silentNote(toolResults.length > 0), toolResults),
     tools: toolResults,
     thoughts: thoughts.join('\n\n'),
     steps,
@@ -1841,6 +1871,29 @@ Do not delete files unless the user clearly asks.
     return `${text}${report}${failed.length ? `\n\nCould not write: ${failed.join('; ')}` : ''}`;
   };
 
+  // lo que el usuario escribe mientras el agente trabaja
+  const readSteers = async () => {
+    if(!control?.steer?.length){
+      return;
+    }
+
+    const steers = control.steer.splice(0).map(item => typeof item === 'string' ? {text: item, image: ''} : item);
+    // una foto mandada mientras trabaja entra como la del primer mensaje: si el motor ve imagenes va adjunta y si no se avisa
+    const blind = secure ? 'File protection' : steers.some(item => item.image) ? blindReason(await readEngine()) : '';
+    const seeing = !blind;
+
+    for(const item of steers){
+      const unread = item.image && !seeing ? `\n[the user attached a picture but it could not be read: ${blind}]` : '';
+      messages.push({
+        role: 'user',
+        content: `[NEW MESSAGE FROM THE USER, while you work - take it into account now]: ${item.text || '(a picture with no text)'}${unread}`,
+        ...(item.image && seeing ? {images: [`data:image/png;base64,${item.image}`]} : {})
+      });
+    }
+
+    onEvent?.({type: 'tool', tool: `steer: ${(steers[0].text || 'picture').slice(0, 50)}`});
+  };
+
   for(let i = 0; i < maxToolLoops; i++){
     if(control?.cancelled){
       return endRun('Stopped by you. ⏹', {stopped: true});
@@ -1848,23 +1901,7 @@ Do not delete files unless the user clearly asks.
 
     mode = live.mode;
 
-    if(control?.steer?.length){
-      const steers = control.steer.splice(0).map(item => typeof item === 'string' ? {text: item, image: ''} : item);
-      // una foto mandada mientras trabaja entra como la del primer mensaje: si el motor ve imagenes va adjunta y si no se avisa
-      const blind = secure ? 'File protection' : steers.some(item => item.image) ? blindReason(await readEngine()) : '';
-      const seeing = !blind;
-
-      for(const item of steers){
-        const unread = item.image && !seeing ? `\n[the user attached a picture but it could not be read: ${blind}]` : '';
-        messages.push({
-          role: 'user',
-          content: `[NEW MESSAGE FROM THE USER, while you work - take it into account now]: ${item.text || '(a picture with no text)'}${unread}`,
-          ...(item.image && seeing ? {images: [`data:image/png;base64,${item.image}`]} : {})
-        });
-      }
-
-      onEvent?.({type: 'tool', tool: `steer: ${(steers[0].text || 'picture').slice(0, 50)}`});
-    }
+    await readSteers();
 
     if(directIntent && toolResults.length === 0){
       const callArgs = normalizeToolArgs(directIntent.tool, directIntent.args, projectRoot);
@@ -1949,6 +1986,16 @@ Do not delete files unless the user clearly asks.
 
     if(planVerdict?.stop){
       return endRun(`${answer}\n\n${planVerdict.note}`, {guard: planVerdict.stop});
+    }
+
+    // escribio mientras salia la respuesta: antes de terminar se lee su mensaje
+    if(control?.steer?.length && !nativeCalls.length && !parseToolCall(answer)){
+      if(answer){
+        earlier.push(answer);
+        messages.push({role: 'assistant', content: answer});
+      }
+
+      continue;
     }
 
     if(reply.cut === 'repeating' && !nativeCalls.length){
@@ -2168,6 +2215,8 @@ Do not delete files unless the user clearly asks.
   if(control?.cancelled){
     return endRun('Stopped by you. ⏹', {stopped: true});
   }
+
+  await readSteers();
 
   if(toolResults.length && stopReason !== 'context'){
     onEvent?.({type: 'tool', tool: stopReason ? `stopped (${stopReason}), writing what was found` : 'final synthesis: concluding with what was investigated'});

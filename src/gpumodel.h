@@ -375,6 +375,7 @@ struct GpuModel {
     std::vector<uint64_t> museCache;
     uint64_t musePos=0,museWork[5]={},musePacked=0,museScalePtr=0,museSumPtr=0;
     std::map<std::string,uint64_t> museMatrix;
+    bool museSlabs=false;
     bool loadMuse(int threads);
     std::vector<float> forwardMuse(const std::vector<int>& ids, const std::vector<int>& positions,std::vector<int>* proposal=nullptr);
     bool lfm = false;

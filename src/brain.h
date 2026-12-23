@@ -178,9 +178,20 @@ struct Brain {
                 // SNEO_BLOCK_DRAFT=0 deja el borrador de un token por paso para comparar
                 const char* asked = std::getenv("SNEO_BLOCK_DRAFT");
                 if(!blob && !(asked && *asked == '0')) next->draftBlock = findOwnDraft(path, "dflash");
-                // muse solo usa el borrador que se llama igual que el modelo: dflash-Muse-X.gguf para Muse-X.gguf
+                // muse usa el borrador que se llama igual que el modelo, y si no hay el de otro peso del mismo modelo
                 std::filesystem::path own = std::filesystem::path(path).parent_path() / ("dflash-" + std::filesystem::path(path).filename().string());
                 std::string ownName = std::filesystem::path(path).filename().string();
+                size_t size = ownName.find("B-");
+                if(ownName.rfind("Muse", 0) == 0 && size != std::string::npos && !std::filesystem::exists(own)){
+                    std::string start = "dflash-" + ownName.substr(0, size + 2);
+                    std::error_code code;
+                    std::vector<std::string> others;
+                    for(const auto& entry : std::filesystem::directory_iterator(own.parent_path(), code)){
+                        std::string name = entry.path().filename().string();
+                        if(name.rfind(start, 0) == 0 && entry.path().extension() == ".gguf") others.push_back(name);
+                    }
+                    if(others.size()) own = own.parent_path() / *std::min_element(others.begin(), others.end());
+                }
                 if(museDraft && next->draftBlock.size() && ownName.rfind("Muse", 0) == 0 && std::filesystem::exists(own)){
                     next->draftPath = own.string();
                     next->museFlash = true;

@@ -2349,8 +2349,9 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
                 if(brain.tokens().size() + 32 > (size_t)brain.gpu->contextLimit) return false;
                 uint64_t asked = nowMicros();
                 bool ok = brain.gpu->museLattice(token);
-                static const std::array<float, 3> grow = []{
-                    std::array<float, 3> g = {0.01f, 0.03f, 0.05f};
+                const std::array<float, 3> grow = [&]{
+                    // en losas pasar de 16 filas cuesta mas
+                    std::array<float, 3> g = brain.gpu->museSlabs ? std::array<float, 3>{0.02f, 0.1f, 0.3f} : std::array<float, 3>{0.01f, 0.03f, 0.05f};
                     if(const char* text = std::getenv("SNEO_TREE_GROW")) sscanf(text, "%f,%f,%f", &g[0], &g[1], &g[2]);
                     return g;
                 }();

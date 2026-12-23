@@ -1373,6 +1373,11 @@ inline bool GpuModel::loadNemo(int threads){
         }
     });
     for(auto& r : readers) r.join();
+    // los expertos ya tienen su copia: la parte del archivo que se leyo se suelta y windows la puede dar a otros
+    for(int i : homes){
+        NemoRun::Layer& L=run.layers[i];
+        for(const TensorInfo* t : {L.upHome,L.downHome}) VirtualUnlock((LPVOID)(maps[t->file].base+t->offset),(SIZE_T)t->bytes);
+    }
     // la tarjeta empieza llena con los expertos mas pedidos otras veces
     if(!heatSave.empty()){
         run.heatFile=std::filesystem::path(heatSave).replace_extension(".nemoheat").string();

@@ -38,6 +38,8 @@ template<int T> __device__ float nemoWhole(const u8* block,int g,const float* x,
 #endif
 
 // las matrices de 6 y 8 bits se reordenan al cargar: primero todos los numeros de la fila y al final sus escalas
+// 113: mitad baja, bit alto, escala y minimo de cada 32 y sus dos factores de cada 256
+// 118: ocho codigos y sus signos por cada 32 y factor de cada 256
 // 114: mitad baja, dos bits altos, escala de cada 16 y factor de cada 256. 108: numeros y factor de cada 32
 template<int T> __device__ __forceinline__ float nemoSmooth(const u8* line,int cols,const float* x,const i8* packed,const float* scales){
     const u32* low=(const u32*)line;
@@ -90,7 +92,67 @@ template<int T> __device__ __forceinline__ float nemoSmooth(const u8* line,int c
     return sum;
 }
 
+__device__ __forceinline__ float nemoFive(const u8* line,int cols,const float* x,const i8* packed,const float* scales,const int* sums){
+    const uint4* low=(const uint4*)line;
+    const u32* high=(const u32*)(line+cols/2);
+    const u8* step=line+cols/2+cols/8;
+    const u16* factor=(const u16*)(step+cols/16);
+    float sum=0;
+    for(int u=threadIdx.x;u<cols/32;u+=32){
+        float d=half(factor[u/8*2])*step[2*u],m=half(factor[u/8*2+1])*step[2*u+1];
+        uint4 w=low[u];
+        u32 lows[4]={w.x,w.y,w.z,w.w},top=high[u];
+#ifdef NEMO_EXACT
+        for(int i=0;i<32;i++) sum+=x[32*u+i]*(d*(((lows[i/8]>>(4*(i/4%2)+8*(i%4)))&15)|(((top>>(i/4+8*(i%4)))&1)<<4))-m);
+        continue;
+#endif
+        const int4* q=(const int4*)(packed+32*u);
+        int4 a=q[0],b=q[1];
+        int from[8]={a.x,a.y,a.z,a.w,b.x,b.y,b.z,b.w},dot=0;
+        #pragma unroll
+        for(int i=0;i<8;i++) dot=__dp4a((int)(((lows[i/2]>>(4*(i%2)))&0x0F0F0F0Fu)|(((top>>i)&0x01010101u)<<4)),from[i],dot);
+        sum+=scales[u]*(d*dot-m*sums[u]);
+    }
+    for(int n=16;n;n>>=1) sum+=__shfl_down_sync(0xffffffff,sum,n);
+    return sum;
+}
+
+__device__ __forceinline__ float nemoThree(const u8* line,int cols,const float* x,const i8* packed,const float* scales,const GridTables& t){
+    const uint2* codes=(const uint2*)line;
+    const u32* marks=(const u32*)(line+cols/4);
+    const u16* factor=(const u16*)(line+cols/4+cols/8);
+    float sum=0;
+    for(int u=threadIdx.x;u<cols/32;u+=32){
+        uint2 code=codes[u];
+        u32 mark=marks[u];
+        float d=half(factor[u/8])*(0.5f+(mark>>28))*0.5f;
+        const int4* q=(const int4*)(packed+32*u);
+        int4 a=q[0],b=q[1];
+        int from[8]={a.x,a.y,a.z,a.w,b.x,b.y,b.z,b.w},dot=0;
+        float whole=0;
+        #pragma unroll
+        for(int i=0;i<8;i++){
+            u32 c=((i<4?code.x:code.y)>>(8*(i%4)))&255;
+            int v=signed4(t.iq3xxs[c],(u32)t.signs[(mark>>(7*(i/2)))&127]>>(4*(i%2)));
+#ifdef NEMO_EXACT
+            for(int k=0;k<4;k++) whole+=x[32*u+4*i+k]*(i8)(v>>(8*k));
+#else
+            dot=__dp4a(v,from[i],dot);
+#endif
+        }
+#ifdef NEMO_EXACT
+        sum+=d*whole;
+#else
+        sum+=d*scales[u]*dot;
+#endif
+    }
+    for(int n=16;n;n>>=1) sum+=__shfl_down_sync(0xffffffff,sum,n);
+    return sum;
+}
+
 template<int T> __device__ __forceinline__ float nemoLine(const u8* line,int cols,const float* x,const i8* packed,const float* scales,const int* sums,const GridTables& t){
+    if(T==113) return nemoFive(line,cols,x,packed,scales,sums);
+    if(T==118) return nemoThree(line,cols,x,packed,scales,t);
     if(T>100) return nemoSmooth<T>(line,cols,x,packed,scales);
     if(T==0 || T==30){
         float sum=0;
@@ -149,6 +211,8 @@ extern "C" __global__ void nemoMul##T(const u8* w,u64 s,const float* x,const i8*
 extern "C" __global__ void nemoExpert##T(const NemoJob* j,int d,u64 s,const float* x,const i8* p,const float* c,const int* m,float* o,int r,int n,GridTables t){nemoExpert<T>(j,d,s,x,p,c,m,o,r,n,t);}
 NEMO_TYPE(0) NEMO_TYPE(8) NEMO_TYPE(10) NEMO_TYPE(11) NEMO_TYPE(12) NEMO_TYPE(13) NEMO_TYPE(14) NEMO_TYPE(16) NEMO_TYPE(17) NEMO_TYPE(18) NEMO_TYPE(20) NEMO_TYPE(21) NEMO_TYPE(22) NEMO_TYPE(23) NEMO_TYPE(30) NEMO_TYPE(39)
 extern "C" __global__ void nemoMul108(const u8* w,u64 s,const float* x,const i8* p,const float* c,const int* m,float* o,int r,int n,int b,GridTables t){nemoMul<108>(w,s,x,p,c,m,o,r,n,b,t);}
+extern "C" __global__ void nemoMul113(const u8* w,u64 s,const float* x,const i8* p,const float* c,const int* m,float* o,int r,int n,int b,GridTables t){nemoMul<113>(w,s,x,p,c,m,o,r,n,b,t);}
+extern "C" __global__ void nemoExpert118(const NemoJob* j,int d,u64 s,const float* x,const i8* p,const float* c,const int* m,float* o,int r,int n,GridTables t){nemoExpert<118>(j,d,s,x,p,c,m,o,r,n,t);}
 extern "C" __global__ void nemoMul114(const u8* w,u64 s,const float* x,const i8* p,const float* c,const int* m,float* o,int r,int n,int b,GridTables t){nemoMul<114>(w,s,x,p,c,m,o,r,n,b,t);}
 
 __device__ __forceinline__ float nemoSum(float* share,float v){
@@ -513,6 +577,7 @@ struct NemoRun {
         // expertos: donde esta cada uno en la tarjeta y cuando se uso
         const TensorInfo *upHome = nullptr, *downHome = nullptr;
         uint64_t upBytes = 0, downBytes = 0, slots = 0;
+        int upType = 0, downType = 0;
         char* ram = nullptr;
         int slotOf[512];
         std::vector<int> owner;
@@ -547,6 +612,33 @@ inline void nemoReorder(int type,const uint8_t* from,int cols,uint8_t* to){
         }
         return;
     }
+    if(type==18){
+        for(int b=0;b<cols/256;b++){
+            const uint8_t* block=from+98*b;
+            memcpy(to+cols/4+cols/8+2*b,block,2);
+            memcpy(to+64*b,block+2,64);
+            memcpy(to+cols/4+32*b,block+66,32);
+        }
+        return;
+    }
+    if(type==13){
+        memset(to,0,cols/2+cols/8);
+        uint8_t *high=to+cols/2,*step=high+cols/8,*factor=step+cols/16;
+        for(int b=0;b<cols/256;b++){
+            const uint8_t *block=from+176*b,*s=block+4;
+            memcpy(factor+4*b,block,4);
+            for(int g=0;g<8;g++){
+                step[16*b+2*g]=g<4?s[g]&63:(s[g+4]&15)|((s[g-4]>>6)<<4);
+                step[16*b+2*g+1]=g<4?s[g+4]&63:(s[g+4]>>4)|((s[g]>>6)<<4);
+                for(int i=0;i<32;i++){
+                    int low=(block[48+32*(g/2)+i]>>(4*(g%2)))&15,top=(block[16+i]>>g)&1;
+                    to[128*b+16*g+i/8*4+i%4]|=low<<(4*(i/4%2));
+                    high[32*b+4*g+i%4]|=top<<(i/4);
+                }
+            }
+        }
+        return;
+    }
     memset(to,0,cols/2+cols/4);
     uint8_t *high=to+cols/2,*mark=high+cols/4,*factor=mark+cols/16;
     for(int b=0;b<cols/256;b++){
@@ -562,6 +654,13 @@ inline void nemoReorder(int type,const uint8_t* from,int cols,uint8_t* to){
             high[(at/32)*8+m/4*4+k]|=(v>>4)<<(2*(m%4));
         }
     }
+}
+
+// saca un experto del archivo como lo quiere la tarjeta
+inline void nemoFetch(const TensorInfo* t,int type,const uint8_t* from,uint64_t e,uint64_t bytes,int rows,int cols,char* to){
+    uint64_t each=t->bytes/512;
+    if(type<100) memcpy(to,from+e*each,each);
+    else for(int r=0;r<rows;r++) nemoReorder(t->type,from+e*each+r*(each/rows),cols,(uint8_t*)to+r*(bytes/rows));
 }
 
 inline bool GpuModel::loadNemo(){
@@ -640,8 +739,8 @@ inline bool GpuModel::loadNemo(){
         m.rows=rows;
         m.cols=cols;
         m.stride=t->bytes/rows;
-        uint64_t line=(m.stride+15)&~15ULL;
-        if(t->type==8 || (t->type==14 && cols%1024==0) || (t->type==14 && cols==1536)){
+        uint64_t line=t->type==13?(cols/2+cols/8+cols/16+cols/64+15)&~15:(m.stride+15)&~15ULL;
+        if(t->type==8 || t->type==13 || (t->type==14 && cols%1024==0) || (t->type==14 && cols==1536)){
             cu.release(m.at);
             allocations.pop_back();
             vramHeld-=t->bytes;
@@ -744,8 +843,18 @@ inline bool GpuModel::loadNemo(){
             L.upHome=tensor(b+"ffn_up_exps.weight",768,4096,512);
             L.downHome=tensor(b+"ffn_down_exps.weight",4096,768,512);
             if(!wrong.empty()) break;
+            L.upType=L.upHome->type;
+            L.downType=L.downHome->type;
             L.upBytes=L.upHome->bytes/512;
             L.downBytes=L.downHome->bytes/512;
+            if(L.upType==18){
+                L.upType=118;
+                L.upBytes=(294+15)/16*16*4096;
+            }
+            if(L.downType==18){
+                L.downType=118;
+                L.downBytes=(1568+15)/16*16*768;
+            }
             each+=L.upBytes+L.downBytes;
         }
         if(L.routed && !L.dense) wrong=b+"ffn_norm.weight";
@@ -839,9 +948,8 @@ inline bool GpuModel::loadNemo(){
             const uint8_t* up=maps[L.upHome->file].base+L.upHome->offset;
             const uint8_t* down=maps[L.downHome->file].base+L.downHome->offset;
             for(uint64_t e=0;e<512;e++){
-                char* to=L.ram+e*(L.upBytes+L.downBytes);
-                memcpy(to,up+e*L.upBytes,L.upBytes);
-                memcpy(to+L.upBytes,down+e*L.downBytes,L.downBytes);
+                nemoFetch(L.upHome,L.upType,up,e,L.upBytes,4096,768,L.ram+e*(L.upBytes+L.downBytes));
+                nemoFetch(L.downHome,L.downType,down,e,L.downBytes,768,4096,L.ram+e*(L.upBytes+L.downBytes)+L.upBytes);
             }
         }
     });
@@ -976,9 +1084,9 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
             uint64_t mine=run.jobs+first*sizeof(Job);
             uint64_t told=run.jobsSeen+(i*NemoRun::BATCH*10+first)*sizeof(Job);
             go("nemoCall",std::max((n*768+255)/256,(count+255)/256),1,256,1,told,mine,count,run.latent,n*24,run.packed,run.scales,run.sums);
-            go(("nemoExpert"+std::to_string(L.upHome->type)).c_str(),512,count,32,8,mine,0,L.upBytes/4096,run.latent,run.packed,run.scales,run.sums,run.middle,4096,768,tables);
+            go(("nemoExpert"+std::to_string(L.upType)).c_str(),512,count,32,8,mine,0,L.upBytes/4096,run.latent,run.packed,run.scales,run.sums,run.middle,4096,768,tables);
             pack(run.middle,4096,count);
-            go(("nemoExpert"+std::to_string(L.downHome->type)).c_str(),96,count,32,8,mine,1,L.downBytes/768,run.middle,run.packed,run.scales,run.sums,run.parts,768,4096,tables);
+            go(("nemoExpert"+std::to_string(L.downType)).c_str(),96,count,32,8,mine,1,L.downBytes/768,run.middle,run.packed,run.scales,run.sums,run.parts,768,4096,tables);
         };
         auto after=[&](int i){
             NemoRun::Layer& L=run.layers[i];
@@ -1077,8 +1185,10 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
                         uint64_t one=L.upBytes+L.downBytes,to=L.slots+slot*one;
                         if(L.ram) queue.copyUp(to,L.ram+e*one,one,copyStream);
                         else{
-                            cudaLink().copyUp(to,maps[L.upHome->file].base+L.upHome->offset+e*L.upBytes,L.upBytes);
-                            cudaLink().copyUp(to+L.upBytes,maps[L.downHome->file].base+L.downHome->offset+e*L.downBytes,L.downBytes);
+                            std::vector<char> made(one);
+                            nemoFetch(L.upHome,L.upType,maps[L.upHome->file].base+L.upHome->offset,e,L.upBytes,4096,768,made.data());
+                            nemoFetch(L.downHome,L.downType,maps[L.downHome->file].base+L.downHome->offset,e,L.downBytes,768,4096,made.data()+L.upBytes);
+                            cudaLink().copyUp(to,made.data(),one);
                         }
                         sent++;
                         run.misses++;

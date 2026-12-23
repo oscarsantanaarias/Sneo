@@ -40,7 +40,8 @@ int main(int argc,char** argv){
     };
     if(argc>2){
         std::ifstream in(argv[2],std::ios::binary);
-        run(std::string(std::istreambuf_iterator<char>(in),{}),120);
+        std::string text(std::istreambuf_iterator<char>(in),{});
+        for(int again=argc>3?atoi(argv[3]):1;again>0;again--) run(text,120);
         return 0;
     }
     auto start=Clock::now();

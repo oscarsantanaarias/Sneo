@@ -37,7 +37,55 @@ template<int T> __device__ float nemoWhole(const u8* block,int g,const float* x,
 }
 #endif
 
+// las matrices de 6 y 8 bits se reordenan al cargar: primero todos los numeros de la fila y al final sus escalas
+// 114: mitad baja, dos bits altos, escala de cada 16 y factor de cada 256. 108: numeros y factor de cada 32
+template<int T> __device__ __forceinline__ float nemoSmooth(const u8* line,int cols,const float* x,const i8* packed,const float* scales){
+    const u32* low=(const u32*)line;
+    const u32* high=(const u32*)(line+cols/2);
+    const i8* mark=(const i8*)(line+cols/2+cols/4);
+    const u16* factor=(const u16*)(T==114?line+cols/2+cols/4+cols/16:line+cols);
+    float sum=0;
+    for(int u=threadIdx.x;u<cols/32;u+=32){
+#ifdef NEMO_EXACT
+        for(int i=0;i<32;i++){
+            int m=i/4,k=8*(i%4);
+            if(T==108) sum+=x[32*u+i]*((i8)(low[8*u+m]>>k))*half(factor[u]);
+            else sum+=x[32*u+i]*(int)((((low[4*u+m/2]>>(4*(m%2)+k))&15)|(((high[2*u+m/4]>>(2*(m%4)+k))&3)<<4))-32)*mark[2*u+i/16]*half(factor[u/8]);
+        }
+        continue;
+#endif
+        const int* q=(const int*)(packed+32*u);
+        if(T==108){
+            int dot=0;
+            #pragma unroll
+            for(int i=0;i<8;i++) dot=__dp4a((int)low[8*u+i],q[i],dot);
+            sum+=scales[u]*half(factor[u])*dot;
+            continue;
+        }
+        int both=0;
+        #pragma unroll
+        for(int side=0;side<2;side++){
+            int dot=0;
+            u32 top=high[2*u+side];
+            #pragma unroll
+            for(int i=0;i<2;i++){
+                u32 w=low[4*u+2*side+i];
+                int a=q[4*side+2*i],b=q[4*side+2*i+1];
+                dot=__dp4a((int)((w&0x0F0F0F0Fu)|((top>>(4*i))&0x03030303u)<<4),a,dot);
+                dot=__dp4a((int)(((w>>4)&0x0F0F0F0Fu)|((top>>(4*i+2))&0x03030303u)<<4),b,dot);
+                dot=__dp4a((int)0xE0E0E0E0u,a,dot);
+                dot=__dp4a((int)0xE0E0E0E0u,b,dot);
+            }
+            both+=dot*mark[2*u+side];
+        }
+        sum+=scales[u]*half(factor[u/8])*both;
+    }
+    for(int n=16;n;n>>=1) sum+=__shfl_down_sync(0xffffffff,sum,n);
+    return sum;
+}
+
 template<int T> __device__ __forceinline__ float nemoLine(const u8* line,int cols,const float* x,const i8* packed,const float* scales,const int* sums,const GridTables& t){
+    if(T>100) return nemoSmooth<T>(line,cols,x,packed,scales);
     const int per=T==10?8:groupsPerBlock(T),bytes=T==10?84:blockBytes(T);
     float sum=0;
     for(int u=threadIdx.x;u<cols/32;u+=32){
@@ -88,6 +136,8 @@ template<int T> __device__ __forceinline__ void nemoExpert(const NemoJob* jobs,i
 extern "C" __global__ void nemoMul##T(const u8* w,u64 s,const float* x,const i8* p,const float* c,const int* m,float* o,int r,int n,int b,GridTables t){nemoMul<T>(w,s,x,p,c,m,o,r,n,b,t);} \
 extern "C" __global__ void nemoExpert##T(const NemoJob* j,int d,u64 s,const float* x,const i8* p,const float* c,const int* m,float* o,int r,int n,GridTables t){nemoExpert<T>(j,d,s,x,p,c,m,o,r,n,t);}
 NEMO_TYPE(0) NEMO_TYPE(8) NEMO_TYPE(10) NEMO_TYPE(11) NEMO_TYPE(12) NEMO_TYPE(13) NEMO_TYPE(14) NEMO_TYPE(16) NEMO_TYPE(17) NEMO_TYPE(18) NEMO_TYPE(20) NEMO_TYPE(21) NEMO_TYPE(22) NEMO_TYPE(23) NEMO_TYPE(30) NEMO_TYPE(39)
+extern "C" __global__ void nemoMul108(const u8* w,u64 s,const float* x,const i8* p,const float* c,const int* m,float* o,int r,int n,int b,GridTables t){nemoMul<108>(w,s,x,p,c,m,o,r,n,b,t);}
+extern "C" __global__ void nemoMul114(const u8* w,u64 s,const float* x,const i8* p,const float* c,const int* m,float* o,int r,int n,int b,GridTables t){nemoMul<114>(w,s,x,p,c,m,o,r,n,b,t);}
 
 __device__ __forceinline__ float nemoSum(float* share,float v){
     share[threadIdx.x]=v;
@@ -391,7 +441,9 @@ struct NemoRun {
     uint64_t clock = 0;
     uint64_t hits = 0, misses = 0;
     double waitMs = 0;
-    std::map<std::string, std::pair<double, int>> spent;   // SNEO_NEMO_PROFILE: tiempo de cada pieza, esperando a la tarjeta despues de cada una
+    std::map<std::string, std::pair<double, int>> spent;   // SNEO_NEMO_PROFILE: tiempo de cada pieza con el reloj de la tarjeta
+    std::vector<std::pair<void*, void*>> clocks;
+    std::vector<std::string> timed;
     int* idsHost = nullptr;
     char* jobsHost = nullptr;
     float* wordsHost = nullptr;
@@ -399,6 +451,32 @@ struct NemoRun {
     int* placeHost = nullptr;
     std::map<int, void*> graphs;   // lo grabado para una palabra: modo * 64 + tramo
 };
+
+// reordena una fila de 6 bits (bloques de 210) o de 8 bits (bloques de 34) sin cambiar ningun valor
+inline void nemoReorder(int type,const uint8_t* from,int cols,uint8_t* to){
+    if(type==8){
+        for(int b=0;b<cols/32;b++){
+            memcpy(to+cols+2*b,from+34*b,2);
+            memcpy(to+32*b,from+34*b+2,32);
+        }
+        return;
+    }
+    memset(to,0,cols/2+cols/4);
+    uint8_t *high=to+cols/2,*mark=high+cols/4,*factor=mark+cols/16;
+    for(int b=0;b<cols/256;b++){
+        const uint8_t* block=from+210*b;
+        memcpy(mark+16*b,block+192,16);
+        memcpy(factor+2*b,block+208,2);
+        for(int i=0;i<256;i++){
+            int piece=i/128,row=(i%128)/32,l=i%32;
+            uint8_t a=block[piece*64+(row%2)*32+l],h=block[128+piece*32+l];
+            int v=((a>>(row/2*4))&15)|(((h>>(2*row))&3)<<4);
+            int at=256*b+i,m=(at%32)/4,k=at%4;
+            to[(at/32)*16+m/2*4+k]|=(v&15)<<(4*(m%2));
+            high[(at/32)*8+m/4*4+k]|=(v>>4)<<(2*(m%4));
+        }
+    }
+}
 
 inline bool GpuModel::loadNemo(){
     nemo=true;
@@ -474,6 +552,18 @@ inline bool GpuModel::loadNemo(){
         m.rows=rows;
         m.cols=cols;
         m.stride=t->bytes/rows;
+        if(t->type==8 || (t->type==14 && cols%1024==0) || (t->type==14 && cols==1536)){
+            std::vector<uint8_t> even(t->bytes);
+            const uint8_t* home=maps[t->file].base+t->offset;
+            std::vector<std::thread> hands;
+            for(int h=0;h<8;h++) hands.emplace_back([&,h]{
+                for(int r=h;r<rows;r+=8) nemoReorder(t->type,home+r*m.stride,cols,even.data()+r*m.stride);
+            });
+            for(auto& h : hands) h.join();
+            m.type=100+t->type;
+            if((!m.at || cu.copyUp(m.at,even.data(),even.size())) && wrong.empty()) wrong=name;
+            return m;
+        }
         if((!m.at || cu.copyUp(m.at,maps[t->file].base+t->offset,t->bytes)) && wrong.empty()) wrong=name;
         return m;
     };
@@ -669,14 +759,18 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
     auto go=[&](const char* name,int gridX,int gridY,int blockX,int blockY,auto... values){
         void* args[]={(void*)&values...};
         void* fn=kernelFunction(module,name);
-        auto began=std::chrono::steady_clock::now();
-        if(measure) queue.streamSync(stream), began=std::chrono::steady_clock::now();
+        if(measure){
+            if(run.timed.size()==run.clocks.size()){
+                run.clocks.push_back({});
+                queue.eventCreate(&run.clocks.back().first,0);
+                queue.eventCreate(&run.clocks.back().second,0);
+            }
+            queue.eventRecord(run.clocks[run.timed.size()].first,stream);
+        }
         if((!fn || cudaLink().launch(fn,gridX,gridY,1,blockX,blockY,1,0,stream,args,nullptr)) && broken.empty()) broken=name;
         if(measure){
-            queue.streamSync(stream);
-            auto& s=run.spent[std::string(name)+" "+std::to_string(gridX)];
-            s.first+=since(began);
-            s.second++;
+            queue.eventRecord(run.clocks[run.timed.size()].second,stream);
+            run.timed.push_back(std::string(name)+" "+std::to_string(gridX));
         }
     };
     auto pack=[&](uint64_t from,int width,int many){
@@ -871,6 +965,17 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
                 }
                 if(!replay) experts(stop,first,done-first);
             }
+        }
+        if(measure){
+            queue.streamSync(stream);
+            for(size_t i=0;i<run.timed.size();i++){
+                float ms=0;
+                queue.eventElapsed(&ms,run.clocks[i].first,run.clocks[i].second);
+                auto& s=run.spent[run.timed[i]];
+                s.first+=ms;
+                s.second++;
+            }
+            run.timed.clear();
         }
         if(broken.empty() && speak){
             size_t old=result.size();

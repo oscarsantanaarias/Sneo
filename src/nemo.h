@@ -226,6 +226,8 @@ extern "C" __global__ void nemoMany##T(const u8* w,u64 s,const float* x,const i8
 extern "C" __global__ void nemoExpert##T(const NemoJob* j,int d,u64 s,const float* x,const i8* p,const float* c,const int* m,float* o,int r,int n,GridTables t){nemoExpert<T>(j,d,s,x,p,c,m,o,r,n,t);}
 NEMO_TYPE(0) NEMO_TYPE(8) NEMO_TYPE(10) NEMO_TYPE(11) NEMO_TYPE(12) NEMO_TYPE(13) NEMO_TYPE(14) NEMO_TYPE(16) NEMO_TYPE(17) NEMO_TYPE(18) NEMO_TYPE(20) NEMO_TYPE(21) NEMO_TYPE(22) NEMO_TYPE(23) NEMO_TYPE(30) NEMO_TYPE(39)
 NEMO_MUL(108) NEMO_MUL(113) NEMO_MUL(114)
+#define NEMO_FOUR(T) extern "C" __global__ void nemoFour##T(const u8* w,u64 s,const float* x,const i8* p,const float* c,const int* m,float* o,int r,int n,int b,int k,GridTables t){nemoMul<T,4>(w,s,x,p,c,m,o,r,n,b,k,t);}
+NEMO_FOUR(108) NEMO_FOUR(113) NEMO_FOUR(114)
 extern "C" __global__ void nemoExpert118(const NemoJob* j,int d,u64 s,const float* x,const i8* p,const float* c,const int* m,float* o,int r,int n,GridTables t){nemoExpert<118>(j,d,s,x,p,c,m,o,r,n,t);}
 
 __device__ __forceinline__ float nemoSum(float* share,float v){
@@ -259,6 +261,8 @@ template<int R> __device__ __forceinline__ void nemoAll(const NemoLeaf* leaves,c
 }
 extern "C" __global__ void nemoFan(const NemoLeaf* l,const float* x,const i8* p,const float* c,const int* m,int n,int k,GridTables t){nemoAll<1>(l,x,p,c,m,n,k,t);}
 extern "C" __global__ void nemoFans(const NemoLeaf* l,const float* x,const i8* p,const float* c,const int* m,int n,int k,GridTables t){nemoAll<8>(l,x,p,c,m,n,k,t);}
+
+extern "C" __global__ void nemoFew(const NemoLeaf* l,const float* x,const i8* p,const float* c,const int* m,int n,int k,GridTables t){nemoAll<4>(l,x,p,c,m,n,k,t);}
 
 // deja listos en 8 bits los 32 numeros que tiene este grupo de hilos, at es el lugar del primero
 __device__ __forceinline__ void nemoTight(float v,u64 at,i8* packed,float* scales,int* sums){
@@ -518,7 +522,7 @@ __device__ __forceinline__ int nemoBefore(int in,int* count){
 // las 2048 mejores: busca la nota de corte por partes y entre iguales gana la mas antigua
 extern "C" __global__ void nemoPick(const float* scores,const int* place,int room,int* list){
     int at=*place;
-    __shared__ int bins[2048],left;
+    __shared__ int bins[2048],piles[32],left;
     __shared__ u32 cut;
     int t=threadIdx.x,r=blockIdx.x,count=at+r+1;
     scores+=(u64)r*room;
@@ -539,8 +543,17 @@ extern "C" __global__ void nemoPick(const float* scores,const int* place,int roo
             if(!step || (k>>(shift+bits))==front) atomicAdd(&bins[(k>>shift)&((1<<bits)-1)],1);
         }
         __syncthreads();
+        // primero de 64 en 64, uno por uno se iba la mitad del tiempo
+        if(t<32){
+            int all=0;
+            for(int i=0;i<64;i++) all+=bins[t*64+i];
+            piles[t]=all;
+        }
+        __syncthreads();
         if(!t){
-            int b=(1<<bits)-1;
+            int p=31;
+            while(p>0 && piles[p]<left) left-=piles[p--];
+            int b=p*64+63;
             while(b>0 && bins[b]<left) left-=bins[b--];
             cut=(cut<<bits)|b;
         }
@@ -908,7 +921,7 @@ struct NemoRun {
     float* wordsHost = nullptr;
     uint64_t words, lanes, x, z, q, k, v, gate, alpha, beta, mixed, answer, y, extra, latent, scores, shares, parts, middle, jobs, marks, ask, lift, notes, list, glance, packed, scales, sums, logits, place;
     int* placeHost = nullptr;
-    std::map<int, void*> graphs;   // lo grabado para una palabra: modo * 64 + tramo
+    std::map<int, void*> graphs;   // lo grabado para pocas palabras: modo * 64 + tramo
 };
 
 // reordena una fila de 6 bits (bloques de 210) o de 8 bits (bloques de 34) sin cambiar ningun valor
@@ -1412,7 +1425,7 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
             tile(m,to,bend);
             return;
         }
-        go(((n>1?"nemoMany":"nemoMul")+std::to_string(m.type)).c_str(),(m.rows+7)/8,n>1?(n+7)/8:1,32,8,m.at,m.stride,from,run.packed,run.scales,run.sums,to,m.rows,m.cols,(int)bend,n,tables);
+        go(((n==1?"nemoMul":n<=4 && m.type>100?"nemoFour":"nemoMany")+std::to_string(m.type)).c_str(),(m.rows+7)/8,n>1?(n+7)/8:1,32,8,m.at,m.stride,from,run.packed,run.scales,run.sums,to,m.rows,m.cols,(int)bend,n,tables);
     };
     auto fan=[&](const NemoRun::Fan& f,uint64_t from){
         if(big()){
@@ -1420,7 +1433,7 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
             for(auto& a : f.all) tile(*a.first,a.second,0);
             return;
         }
-        go(n>1?"nemoFans":"nemoFan",f.blocks,n>1?(n+7)/8:1,32,8,f.leaves,from,run.packed,run.scales,run.sums,3072,n,tables);
+        go(n==1?"nemoFan":n<=4?"nemoFew":"nemoFans",f.blocks,n>1?(n+7)/8:1,32,8,f.leaves,from,run.packed,run.scales,run.sums,3072,n,tables);
     };
     // lo que falta por escribir en los canales, se une con la lectura que viene
     bool owed=false;
@@ -1451,6 +1464,9 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
         bool last=from+n==ids.size(),speak=everyRow || last;
         uint64_t trail=run.marked && run.marked==n?run.trail:0;
         int skip=everyRow?0:n-1,many=n-skip;
+        // con pocas palabras los pasos son siempre los mismos: se graban una vez y se repiten
+        const bool replay=n<=8 && speak && !measure && run.slotCount>=n*10;
+        int mode=((at+n>2048?1+(at+n-1)/4096:0)*4+(everyRow?2:0)+(trail?1:0))*8+n-1,part=0;
         struct Job{uint64_t up,down;int row,at;};
         auto route=[&](int i){
             NemoRun::Layer& L=run.layers[i];
@@ -1484,7 +1500,7 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
                     uint64_t skip=(uint64_t)s*NemoRun::SMALL*4,place=run.place+s*4;
                     int some=std::min(NemoRun::SMALL,n-s*NemoRun::SMALL),end=at+s*NemoRun::SMALL+some;
                     if(choose){
-                        int span=n==1?std::min(contextLimit,(at/4096+1)*4096):end;
+                        int span=replay?std::min(contextLimit,((at+n-1)/4096+1)*4096):end;
                         go("nemoScan",(span+255)/256,some,256,1,run.ask+skip*512,run.lift+skip*4,L.marks,place,run.notes,span);
                         go("nemoPick",some,1,1024,1,run.notes,place,span,run.list);
                     }
@@ -1530,9 +1546,6 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
             mul(run.head,run.x+(uint64_t)skip*3072*4,run.logits);
             n=all;
         };
-        // con una sola palabra los pasos son siempre los mismos: se graban una vez y se repiten
-        bool replay=n==1 && speak && !measure;
-        int mode=at+n>2048?1+at/4096:0,part=0;
         auto play=[&](auto steps){
             if(!replay){
                 steps();
@@ -1690,7 +1703,7 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
             play([&]{
                 if(!i) enter();
                 if(waiting>=0){
-                    if(replay) experts(waiting,0,10);
+                    if(replay) experts(waiting,0,n*10);
                     after(waiting);
                 }
                 for(int l=i;l<=std::min(stop,39);l++){

@@ -2220,11 +2220,18 @@ function App(){
     setLiveThoughts('');
 
     try {
-      await fetch(`${apiUrl}/api/chat/steer`, {
+      const res = await fetch(`${apiUrl}/api/chat/steer`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({chatId: activeChatId, message: cleanText, image: sentImage})
-      });
+      }).then(answer => answer.json());
+
+      // la respuesta ya habia terminado: el mensaje vuelve al cuadro para mandarlo normal
+      if(!res.active){
+        setMessages(prev => prev.filter(item => !(item.steer && item.content === cleanText && item === prev.findLast(other => other.steer))));
+        setText(prev => prev || cleanText);
+        setImage(prev => prev || sentImage);
+      }
     } catch(e) {
       console.log(e.message);
     }
@@ -2452,6 +2459,10 @@ function App(){
 
           if(event.type === 'done'){
             final = event;
+
+            if(event.unread?.length){
+              setText(prev => prev || event.unread.join('\n'));
+            }
 
             if(event.usage){
               usage = event.usage;

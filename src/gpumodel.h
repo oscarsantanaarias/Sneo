@@ -187,6 +187,8 @@ struct Lifter {
     std::vector<HANDLE> files;
 };
 
+struct NemoRun;
+
 struct GpuModel {
     ModelFile file;
     std::vector<MappedFile> maps;
@@ -347,11 +349,8 @@ struct GpuModel {
     bool museLattice(int anchor);
     bool museKeep(const std::vector<int>& path);
     bool nemo=false;
-    double nemoUploadMs=0,nemoExpertMs=0,nemoDenseMs=0;
-    uint64_t nemoIn=0,nemoOut=0,nemoStage=0;
-    std::map<std::string,uint64_t> nemoGpu;
-    std::map<std::string,std::vector<float>> nemoSmall;
-    std::vector<float> nemoState[40],nemoHistory[40];
+    std::shared_ptr<NemoRun> nemoRun;
+    void nemoClear();
     bool loadNemo();
     std::vector<float> forwardNemo(const std::vector<int>& ids,const std::vector<int>& positions);
     int museHeads = 0, museGroups = 0, museDim = 0, museWindow = 0;
@@ -3224,8 +3223,7 @@ struct GpuModel {
             return;
         }
         if(nemo){
-            for(auto& x:nemoState) x.clear();
-            for(auto& x:nemoHistory) x.clear();
+            nemoClear();
             return;
         }
         if(muse) return;

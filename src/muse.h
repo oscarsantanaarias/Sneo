@@ -1,479 +1,254 @@
 #pragma once
+#include "draftlean.h"
 const char* museSource = R"(
 __device__ float museSum(float x){
     for(int k=16;k;k>>=1) x+=__shfl_xor_sync(0xffffffff,x,k);
     return x;
 }
-struct MuseP4Act {
-    int4 q[3][2][32];
-    float4 s[4];
+// un ladrillo son 32 filas por 256 columnas: 4096 bytes de pesos y detras, para cada fila, su escala y su suma fija
+// asi ocupa 33 lineas justas de la cache de la tarjeta y se lee en dos mitades de 16 filas
+#define BRICK 4224
+// la entrada va en rebanadas de 256 valores por 8 palabras, cada valor en 3 cifras de base 16 con signo (de -8 a 7)
+struct MuseSlice {
+    int4 digits[2][3][32];
+    float2 size[8];
 };
-__device__ __forceinline__ int4 museLoadCg(const int4* p){
-    int4 v;
-    asm volatile("ld.global.cg.v4.b32 {%0,%1,%2,%3}, [%4];":"=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w):"l"(p));
-    return v;
+// 8 valores seguidos por hilo, el sitio de cada hilo lo fija la instruccion que multiplica
+__device__ __forceinline__ int museSpot(){
+    int lane=threadIdx.x&31;
+    return (lane&24)*8+(lane&4)*8+(lane&3)*8;
 }
-template<bool SGN>
-__device__ __forceinline__ void museMma64(int* c,const int4& a,int b0,int b1){
+// 8 valores en dos lecturas de 16 bytes
+__device__ __forceinline__ void museEight(float* v,const float* from){
+    *(float4*)v=((const float4*)from)[0];
+    *(float4*)(v+4)=((const float4*)from)[1];
+}
+__device__ __forceinline__ void museCarve(const float* v,MuseSlice& slice,int word){
+    int lane=threadIdx.x&31,total=0;
+    float top=0.f;
+    #pragma unroll
+    for(int i=0;i<8;i++) top=fmaxf(top,fabsf(v[i]));
+    for(int k=16;k;k>>=1) top=fmaxf(top,__shfl_xor_sync(0xffffffff,top,k));
+    float step=top/1911.f,back=top>0.f?1911.f/top:0.f;
+    u32 low=0,mid=0,high=0;
+    #pragma unroll
+    for(int i=0;i<8;i++){
+        int whole=__float2int_rn(v[i]*back);
+        total+=whole;
+        // sumar 2184 (888 en base 16) deja cada cifra en su sitio sin arrastrar el signo
+        u32 code=(u32)(whole+2184)^0x888u;
+        low|=(code&15u)<<(4*i);
+        mid|=((code>>4)&15u)<<(4*i);
+        high|=((code>>8)&15u)<<(4*i);
+    }
+    for(int k=16;k;k>>=1) total+=__shfl_xor_sync(0xffffffff,total,k);
+    int half=lane>>4,at=((lane>>3)&1)*2+((lane>>2)&1),to=word*4+(lane&3);
+    ((u32*)&slice.digits[half][0][to])[at]=low;
+    ((u32*)&slice.digits[half][1][to])[at]=mid;
+    ((u32*)&slice.digits[half][2][to])[at]=high;
+    if(!lane) slice.size[word]=make_float2(step,step*(float)total);
+}
+extern "C" __global__ void __launch_bounds__(256) museSliceRows(const float* x,MuseSlice* slices,int units,int count){
+    int row=blockIdx.y*8+threadIdx.y,at=museSpot();
+    const float* from=x+((u64)min(row,count-1)*units+blockIdx.x)*256+at;
+    float v[8];
+    museEight(v,from);
+    museCarve(v,slices[(u64)blockIdx.y*units+blockIdx.x],threadIdx.y);
+}
+// raiz inversa del cuadrado medio de toda la fila, cada grupo de 32 hilos trae sus 256 valores
+__device__ __forceinline__ float museLevel(const float* v,float* room,int units,float eps){
+    float own=0.f;
+    #pragma unroll
+    for(int i=0;i<8;i++) own+=v[i]*v[i];
+    own=museSum(own);
+    if(!threadIdx.x) room[threadIdx.y]=own;
+    __syncthreads();
+    own=threadIdx.x<units?room[threadIdx.x]:0.f;
+    return rsqrtf(museSum(own)/(units*256)+eps);
+}
+// normaliza la fila y la deja en rebanadas, y en keep tal cual si alguien mas la usa; con ADD primero la suma a residual con su propia norma
+template<bool ADD>
+__device__ __forceinline__ void museLeave(const float* x,const float* after,float* residual,const float* before,MuseSlice* slices,int units,float eps,float* keep=0){
+    __shared__ float room[32];
+    int row=blockIdx.x,at=threadIdx.y*256+museSpot();
+    u64 from=(u64)row*units*256+at;
+    float v[8],old[8],first[8],second[8];
+    museEight(v,x+from);
+    museEight(second,before+at);
+    if(ADD){
+        museEight(old,residual+from);
+        museEight(first,after+at);
+    }
+    if(ADD){
+        float level=museLevel(v,room,units,1e-8f);
+        #pragma unroll
+        for(int i=0;i<8;i++) v[i]=v[i]*level*first[i]+old[i];
+        *(float4*)(residual+from)=*(float4*)v;
+        *(float4*)(residual+from+4)=*(float4*)(v+4);
+        __syncthreads();
+    }
+    float level=museLevel(v,room,units,eps);
+    #pragma unroll
+    for(int i=0;i<8;i++) v[i]*=level*second[i];
+    if(keep){
+        *(float4*)(keep+from)=*(float4*)v;
+        *(float4*)(keep+from+4)=*(float4*)(v+4);
+    }
+    museCarve(v,slices[(u64)(row>>3)*units+threadIdx.y],row&7);
+}
+extern "C" __global__ void __launch_bounds__(1024) museSliceNorm(const float* x,const float* before,MuseSlice* slices,int units,float eps,float* keep){museLeave<false>(x,0,0,before,slices,units,eps,keep);}
+extern "C" __global__ void __launch_bounds__(1024) museSliceAdd(const float* x,const float* after,float* residual,const float* before,MuseSlice* slices,int units,float eps){museLeave<true>(x,after,residual,before,slices,units,eps);}
+// las matrices que leen la misma entrada van en fila, until dice en que bloque acaba cada una
+struct MuseWall {
+    const u8* bricks[4];
+    float* out[4];
+    int rows[4];
+    int until[4];
+    const u16* lean;
+    const float* aim;
+};
+// el borrador solo lee las primeras 12 partes de la salida, las otras 14 se estiman
+#define READ 12
+#define SKIP 14
+__constant__ int musePart[READ+SKIP]={)" DRAFT_PARTS R"(};
+// lo que se espera que sumen las partes sin leer para una palabra: la media y 6 direcciones
+__device__ __forceinline__ float museGuess(const u16* lean,const float* aim){
+    float4 a=*(const float4*)aim,b=*(const float4*)(aim+4);
+    int4 w=*(const int4*)lean;
+    return half((u16)w.x)*a.x+half((u16)(w.x>>16))*a.y+half((u16)w.y)*a.z+half((u16)(w.y>>16))*a.w
+          +half((u16)w.z)*b.x+half((u16)(w.z>>16))*b.y+half((u16)w.w)*b.z;
+}
+struct MuseLoad {
+    int4 part[4];
+    float2 step,fixed;
+};
+__device__ __forceinline__ MuseLoad museLift(const u8* brick,int side){
+    MuseLoad load;
+    int lane=threadIdx.x;
+    #pragma unroll
+    for(int i=0;i<4;i++){
+        const u8* p=brick+side*2048+i*512+lane*16;
+        asm volatile("ld.global.cg.v4.b32 {%0,%1,%2,%3}, [%4];":"=r"(load.part[i].x),"=r"(load.part[i].y),"=r"(load.part[i].z),"=r"(load.part[i].w):"l"(p));
+    }
+    const u32* tail=(const u32*)(brick+4096)+side*16+(lane>>2);
+    u32 a=tail[0],b=tail[8];
+    load.step=make_float2(half((u16)a),half((u16)b));
+    load.fixed=make_float2(half((u16)(a>>16)),half((u16)(b>>16)));
+    return load;
+}
+// suma en s las 16 filas de un ladrillo por las 8 palabras de una rebanada
+__device__ __forceinline__ void museMeet(float* s,const MuseLoad& load,const int4 (&digits)[2][3],float2 a,float2 b){
+    int c[4]={0,0,0,0};
+    #pragma unroll
+    for(int d=2;d>=0;d--){
+        #pragma unroll
+        for(int i=0;i<4;i++) c[i]*=16;
+        #pragma unroll
+        for(int i=0;i<4;i++){
+            const int4& w=load.part[i];
+            const int4& pack=digits[i>>1][d];
+            int x=i&1?pack.z:pack.x,y=i&1?pack.w:pack.y;
 #if __CUDA_ARCH__ >= 800
-    if(SGN){
-        asm("mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-            :"+r"(c[0]),"+r"(c[1]),"+r"(c[2]),"+r"(c[3]):"r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(b0),"r"(b1));
-    } else {
-        asm("mma.sync.aligned.m16n8k64.row.col.s32.s4.u4.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-            :"+r"(c[0]),"+r"(c[1]),"+r"(c[2]),"+r"(c[3]):"r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(b0),"r"(b1));
-    }
+            asm("mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                :"+r"(c[0]),"+r"(c[1]),"+r"(c[2]),"+r"(c[3]):"r"(w.x),"r"(w.y),"r"(w.z),"r"(w.w),"r"(x),"r"(y));
 #endif
+        }
+    }
+    s[0]+=load.step.x*(a.x*c[0])+load.fixed.x*a.y;
+    s[1]+=load.step.x*(b.x*c[1])+load.fixed.x*b.y;
+    s[2]+=load.step.y*(a.x*c[2])+load.fixed.y*a.y;
+    s[3]+=load.step.y*(b.x*c[3])+load.fixed.y*b.y;
 }
-__device__ __forceinline__ void museP4PackLane(const float (&v)[8],MuseP4Act* act,int u,int col,int nu,int ncg,int lane){
-    int j=lane>>3,w=(lane>>2)&1,t=lane&3;
-    float peak=0.f;
+// cada bloque saca dos ladrillos seguidos (64 filas) para SLICES rebanadas y sus CREW grupos de hilos se reparten las columnas
+// con uno solo se iba mas tiempo en leer las rebanadas que en leer los pesos
+// GATED: lee a la vez la compuerta y la subida, sale ya su producto
+// TWIN: la misma matriz en dos capas de 4 bits, la segunda lleva lo que le falta a la primera
+// LEAN: lee solo unas partes y pone la estimacion del resto
+// FLAT: un solo ladrillo, con pocas filas va mejor si hay varias matrices o muchas columnas
+template<int SLICES,int CREW,bool GATED,bool TWIN=false,bool LEAN=false,bool FLAT=false>
+__device__ __forceinline__ void museBuild(const MuseWall& wall,const MuseSlice* slices,int units,int count){
+    const bool TALL=!GATED&&!TWIN&&!FLAT;
+    const int LOADS=FLAT?2:4,SUMS=LOADS*SLICES;
+    __shared__ float room[CREW][SUMS][128];
+    int lane=threadIdx.x,mate=threadIdx.y,which=0;
+    while(!GATED&&blockIdx.y>=wall.until[which]) which++;
+    int wide=wall.rows[which],start=blockIdx.y-(which?wall.until[which-1]:0),groups=(count+7)>>3;
+    const u8* at[2];
+    const MuseSlice* feed[SLICES];
+    float s[SUMS][4];
     #pragma unroll
-    for(int i=0;i<8;i++) peak=fmaxf(peak,fabsf(v[i]));
-    for(int o=16;o>0;o>>=1) peak=fmaxf(peak,__shfl_xor_sync(0xffffffff,peak,o));
-    float s=peak/2047.f,inv=peak>0.f?2047.f/peak:0.f;
-    int q[8],total=0;
+    for(int m=0;m<LOADS/2;m++) at[m]=wall.bricks[which+(TALL?0:m)]+((u64)(TALL?2*start+m:start)*units+mate)*BRICK;
     #pragma unroll
-    for(int i=0;i<8;i++){q[i]=(int)rintf(v[i]*inv);total+=q[i];}
-    for(int o=16;o>0;o>>=1) total+=__shfl_xor_sync(0xffffffff,total,o);
-    int cg=col>>3,slot=col&7;
-    MuseP4Act& dst=act[((u64)(cg/ncg)*nu+u)*ncg+cg%ncg];
+    for(int c=0;c<SLICES;c++) feed[c]=slices+(u64)min(blockIdx.x*SLICES+c,groups-1)*units+mate;
     #pragma unroll
-    for(int p=0;p<3;p++){
-        u32 packedWord=0;
+    for(int i=0;i<SUMS;i++){s[i][0]=0.f;s[i][1]=0.f;s[i][2]=0.f;s[i][3]=0.f;}
+    for(int part=mate;part<(LEAN?READ:units);part+=CREW){
+        int u=LEAN?musePart[part]:part;
+        MuseLoad load[LOADS];
         #pragma unroll
-        for(int i=0;i<8;i++) packedWord|=((u32)(q[i]>>(4*p))&15u)<<(4*i);
-        ((u32*)&dst.q[p][j>>1][slot*4+t])[2*(j&1)+w]=packedWord;
-    }
-    if(!lane){
-        float* sp=(float*)&dst.s[slot>>1]+(slot&1);
-        sp[0]=s;
-        sp[2]=s*(float)total;
-    }
-}
-extern "C" __global__ void __launch_bounds__(256) museP4RmsQuant(const float* in,const float* scale,MuseP4Act* act,int width,int nu,int ncg,int ncol,float eps){
-    extern __shared__ float cached[];
-    __shared__ float sumsBlock[8];
-    int tid=threadIdx.x,lane=tid&31,warp=tid>>5,col=blockIdx.x;
-    float vSum=0.f;
-    if(col<ncol){
-        const float* x=in+(u64)col*width;
-        for(int j=tid;j<width;j+=256){
-            float y=x[j];
-            cached[j]=y;
-            vSum+=y*y;
-        }
-    }
-    vSum=museSum(vSum);
-    if(!lane) sumsBlock[warp]=vSum;
-    __syncthreads();
-    float r=rsqrtf(museSum(lane<8?sumsBlock[lane]:0.f)/width+eps);
-    int jL=lane>>3,wL=(lane>>2)&1,tL=lane&3;
-    int off=(jL<<6)+(wL<<5)+(tL<<3);
-    for(int u=warp;u<nu;u+=8){
-        float v[8]={0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
-        if(col<ncol){
-            int base=(u<<8)+off;
-            #pragma unroll
-            for(int i=0;i<8;i++) v[i]=cached[base+i]*r*scale[base+i];
-        }
-        museP4PackLane(v,act,u,col,nu,ncg,lane);
-    }
-}
-extern "C" __global__ void __launch_bounds__(256) museP4PostRmsQuant(const float* in,const float* postScale,float* residual,const float* nextScale,MuseP4Act* act,int width,int nu,int ncg,int ncol,float eps){
-    extern __shared__ float cached[];
-    __shared__ float sumsBlock[8];
-    __shared__ float sumsBlock2[8];
-    int tid=threadIdx.x,lane=tid&31,warp=tid>>5,col=blockIdx.x;
-    float vSum=0.f;
-    if(col<ncol){
-        const float* x=in+(u64)col*width;
-        for(int j=tid;j<width;j+=256) vSum+=x[j]*x[j];
-    }
-    vSum=museSum(vSum);
-    if(!lane) sumsBlock[warp]=vSum;
-    __syncthreads();
-    float r1=rsqrtf(museSum(lane<8?sumsBlock[lane]:0.f)/width+1e-8f);
-    float v2=0.f;
-    if(col<ncol){
-        const float* x=in+(u64)col*width;
-        float* res=residual+(u64)col*width;
-        for(int j=tid;j<width;j+=256){
-            float y=res[j]+x[j]*r1*postScale[j];
-            res[j]=y;
-            cached[j]=y;
-            v2+=y*y;
-        }
-    }
-    v2=museSum(v2);
-    if(!lane) sumsBlock2[warp]=v2;
-    __syncthreads();
-    float r2=rsqrtf(museSum(lane<8?sumsBlock2[lane]:0.f)/width+eps);
-    int jL=lane>>3,wL=(lane>>2)&1,tL=lane&3;
-    int off=(jL<<6)+(wL<<5)+(tL<<3);
-    for(int u=warp;u<nu;u+=8){
-        float v[8]={0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
-        if(col<ncol){
-            int base=(u<<8)+off;
-            #pragma unroll
-            for(int i=0;i<8;i++) v[i]=cached[base+i]*r2*nextScale[base+i];
-        }
-        museP4PackLane(v,act,u,col,nu,ncg,lane);
-    }
-}
-extern "C" __global__ void __launch_bounds__(256) museP4SwigluQuant(const float* up,const float* gate,int stride,MuseP4Act* act,int nu,int ncg,int ncol){
-    int u=blockIdx.x,col=blockIdx.y*8+threadIdx.y,lane=threadIdx.x;
-    int jL=lane>>3,wL=(lane>>2)&1,tL=lane&3;
-    int off=(jL<<6)+(wL<<5)+(tL<<3);
-    float v[8]={0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
-    if(col<ncol){
-        u64 base=(u64)col*stride+(u<<8)+off;
-        float4 ua=__ldg((const float4*)(up+base));
-        float4 ub=__ldg((const float4*)(up+base+4));
-        float4 ga=__ldg((const float4*)(gate+base));
-        float4 gb=__ldg((const float4*)(gate+base+4));
-        v[0]=ua.x*(ga.x/(1.f+expf(-ga.x)));
-        v[1]=ua.y*(ga.y/(1.f+expf(-ga.y)));
-        v[2]=ua.z*(ga.z/(1.f+expf(-ga.z)));
-        v[3]=ua.w*(ga.w/(1.f+expf(-ga.w)));
-        v[4]=ub.x*(gb.x/(1.f+expf(-gb.x)));
-        v[5]=ub.y*(gb.y/(1.f+expf(-gb.y)));
-        v[6]=ub.z*(gb.z/(1.f+expf(-gb.z)));
-        v[7]=ub.w*(gb.w/(1.f+expf(-gb.w)));
-    }
-    museP4PackLane(v,act,u,col,nu,ncg,lane);
-}
-extern "C" __global__ void __launch_bounds__(256) museP4Quant(const float* x,int stride,MuseP4Act* act,int nu,int ncg,int ncol){
-    int u=blockIdx.x,col=blockIdx.y*8+threadIdx.y,lane=threadIdx.x;
-    int j=lane>>3,w=(lane>>2)&1,t=lane&3;
-    int off=(j<<6)+(w<<5)+(t<<3);
-    float v[8]={0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
-    if(col<ncol){
-        const float* p=x+(u64)col*stride+(u<<8)+off;
-        float4 a=__ldg((const float4*)p);
-        float4 b=__ldg((const float4*)(p+4));
-        v[0]=a.x;v[1]=a.y;v[2]=a.z;v[3]=a.w;
-        v[4]=b.x;v[5]=b.y;v[6]=b.z;v[7]=b.w;
-    }
-    float peak=0.f;
-    #pragma unroll
-    for(int i=0;i<8;i++) peak=fmaxf(peak,fabsf(v[i]));
-    for(int o=16;o>0;o>>=1) peak=fmaxf(peak,__shfl_xor_sync(0xffffffff,peak,o));
-    float s=peak/2047.f,inv=peak>0.f?2047.f/peak:0.f;
-    int q[8],total=0;
-    #pragma unroll
-    for(int i=0;i<8;i++){q[i]=(int)rintf(v[i]*inv);total+=q[i];}
-    for(int o=16;o>0;o>>=1) total+=__shfl_xor_sync(0xffffffff,total,o);
-    int cg=col>>3,slot=col&7;
-    MuseP4Act& dst=act[((u64)(cg/ncg)*nu+u)*ncg+cg%ncg];
-    #pragma unroll
-    for(int p=0;p<3;p++){
-        u32 packedWord=0;
+        for(int k=0;k<LOADS;k++) load[k]=museLift(at[k>>1]+(u64)(u-mate)*BRICK,k&1);
         #pragma unroll
-        for(int i=0;i<8;i++) packedWord|=((u32)(q[i]>>(4*p))&15u)<<(4*i);
-        ((u32*)&dst.q[p][j>>1][slot*4+t])[2*(j&1)+w]=packedWord;
-    }
-    if(!lane){
-        float* sp=(float*)&dst.s[slot>>1]+(slot&1);
-        sp[0]=s;
-        sp[2]=s*(float)total;
-    }
-}
-template<int NCG,int NW,int NV>
-__device__ __forceinline__ void museP4MulCore(const u8* qs,const u32* dm,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
-    __shared__ float shared[NV][NW][NCG][128];
-    int lane=threadIdx.x,g=lane>>2,t=lane&3,iw=threadIdx.y%NW,iv=threadIdx.y/NW;
-    int tile=blockIdx.y*NV+iv;
-    int tiles=(rows+15)>>4;
-    if(tile>=tiles) return;
-    int cgBase=blockIdx.x*NCG;
-    const MuseP4Act* actSet=act+(u64)blockIdx.x*nu*NCG;
-    const int4* xq=(const int4*)qs+(u64)tile*nu*128+lane;
-    const u32* xd=dm+(u64)tile*nu*16+g;
-    float sum[NCG][4];
-    #pragma unroll
-    for(int c=0;c<NCG;c++){sum[c][0]=0.f;sum[c][1]=0.f;sum[c][2]=0.f;sum[c][3]=0.f;}
-    for(int u=iw;u<nu;u+=NW){
-        int4 a0=museLoadCg(xq+(u64)u*128);
-        int4 a1=museLoadCg(xq+(u64)u*128+32);
-        int4 a2=museLoadCg(xq+(u64)u*128+64);
-        int4 a3=museLoadCg(xq+(u64)u*128+96);
-        u32 p0=__ldg(xd+(u64)u*16);
-        u32 p1=__ldg(xd+(u64)u*16+8);
-        float2 dm0=make_float2(half((u16)(p0&0xFFFFu)),half((u16)(p0>>16)));
-        float2 dm1=make_float2(half((u16)(p1&0xFFFFu)),half((u16)(p1>>16)));
-        #pragma unroll
-        for(int c=0;c<NCG;c++){
-            const MuseP4Act& y=actSet[(u64)u*NCG+c];
-            int q[4]={0,0,0,0};
+        for(int c=0;c<SLICES;c++){
+            const MuseSlice& slice=feed[c][u-mate];
+            int4 digits[2][3];
             #pragma unroll
-            for(int p=2;p>=0;p--){
-                q[0]<<=4;q[1]<<=4;q[2]<<=4;q[3]<<=4;
-                int4 b0=y.q[p][0][lane];
-                int4 b1=y.q[p][1][lane];
-                if(p==2){
-                    museMma64<true>(q,a0,b0.x,b0.y);
-                    museMma64<true>(q,a1,b0.z,b0.w);
-                    museMma64<true>(q,a2,b1.x,b1.y);
-                    museMma64<true>(q,a3,b1.z,b1.w);
-                } else {
-                    museMma64<false>(q,a0,b0.x,b0.y);
-                    museMma64<false>(q,a1,b0.z,b0.w);
-                    museMma64<false>(q,a2,b1.x,b1.y);
-                    museMma64<false>(q,a3,b1.z,b1.w);
-                }
+            for(int i=0;i<6;i++) digits[i/3][i%3]=slice.digits[i/3][i%3][lane];
+            float2 a=slice.size[(lane&3)*2],b=slice.size[(lane&3)*2+1];
+            #pragma unroll
+            for(int k=0;k<LOADS;k++) museMeet(s[k*SLICES+c],load[k],digits,a,b);
+        }
+    }
+    #pragma unroll
+    for(int i=0;i<SUMS;i++) *(float4*)&room[mate][i][lane*4]=make_float4(s[i][0],s[i][1],s[i][2],s[i][3]);
+    __syncthreads();
+    // cada grupo de hilos termina su parte de las sumas
+    for(int i=mate;i<(TALL?4:2)*SLICES;i+=CREW){
+        int k=i/SLICES,group=blockIdx.x*SLICES+i%SLICES;
+        if(group>=groups) continue;
+        float4 sum=make_float4(0.f,0.f,0.f,0.f),up=sum;
+        #pragma unroll
+        for(int m=0;m<CREW;m++){
+            float4 x=*(const float4*)&room[m][i][lane*4];
+            sum.x+=x.x;sum.y+=x.y;sum.z+=x.z;sum.w+=x.w;
+            if(GATED||TWIN){
+                x=*(const float4*)&room[m][i+2*SLICES][lane*4];
+                up.x+=x.x;up.y+=x.y;up.z+=x.z;up.w+=x.w;
             }
-            float4 s=y.s[t];
-            sum[c][0]+=dm0.x*s.x*(float)q[0]+dm0.y*s.z;
-            sum[c][1]+=dm0.x*s.y*(float)q[1]+dm0.y*s.w;
-            sum[c][2]+=dm1.x*s.x*(float)q[2]+dm1.y*s.z;
-            sum[c][3]+=dm1.x*s.y*(float)q[3]+dm1.y*s.w;
         }
-    }
-    #pragma unroll
-    for(int c=0;c<NCG;c++){
-        shared[iv][iw][c][lane*4]=sum[c][0];
-        shared[iv][iw][c][lane*4+1]=sum[c][1];
-        shared[iv][iw][c][lane*4+2]=sum[c][2];
-        shared[iv][iw][c][lane*4+3]=sum[c][3];
-    }
-    __syncthreads();
-    if(iw) return;
-    int r0=tile*16+g,r1=r0+8;
-    bool h0=r0<rows,h1=r1<rows;
-    #pragma unroll
-    for(int c=0;c<NCG;c++){
-        float tot[4]={0.f,0.f,0.f,0.f};
-        #pragma unroll
-        for(int w=0;w<NW;w++){
-            tot[0]+=shared[iv][w][c][lane*4];
-            tot[1]+=shared[iv][w][c][lane*4+1];
-            tot[2]+=shared[iv][w][c][lane*4+2];
-            tot[3]+=shared[iv][w][c][lane*4+3];
+        if(GATED){
+            sum.x*=up.x/(1.f+expf(-sum.x));
+            sum.y*=up.y/(1.f+expf(-sum.y));
+            sum.z*=up.z/(1.f+expf(-sum.z));
+            sum.w*=up.w/(1.f+expf(-sum.w));
         }
-        int col0=(cgBase+c)*8+t*2,col1=col0+1;
-        if(h0&&col0<ncol) out[(u64)col0*rows+r0]=tot[0];
-        if(h0&&col1<ncol) out[(u64)col1*rows+r0]=tot[1];
-        if(h1&&col0<ncol) out[(u64)col0*rows+r1]=tot[2];
-        if(h1&&col1<ncol) out[(u64)col1*rows+r1]=tot[3];
-    }
-}
-extern "C" __global__ void __launch_bounds__(256) museP4Mul1(const u8* qs,const u32* dm,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
-    museP4MulCore<1,4,2>(qs,dm,act,out,rows,nu,ncol);
-}
-extern "C" __global__ void __launch_bounds__(256) museP4Mul2(const u8* qs,const u32* dm,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
-    museP4MulCore<2,4,2>(qs,dm,act,out,rows,nu,ncol);
-}
-extern "C" __global__ void __launch_bounds__(256) museP4Mul2s(const u8* qs,const u32* dm,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
-    museP4MulCore<2,8,1>(qs,dm,act,out,rows,nu,ncol);
-}
-template<int NCG,int NW,int NV>
-__device__ __forceinline__ void museP4QkvgCore(
-    const u8* qQ,const u32* dQ,float* oQ,int rQ,
-    const u8* qK,const u32* dK,float* oK,int rK,
-    const u8* qV,const u32* dV,float* oV,int rV,
-    const u8* qG,const u32* dG,float* oG,int rG,
-    const MuseP4Act* act,int nu,int ncol){
-    int bQ=((rQ+15)>>4)/NV;
-    int bK=((rK+15)>>4)/NV;
-    int bV=((rV+15)>>4)/NV;
-    int by=blockIdx.y;
-    const u8* qs;
-    const u32* dm;
-    float* out;
-    int rows,localBy;
-    if(by<bQ){qs=qQ;dm=dQ;out=oQ;rows=rQ;localBy=by;}
-    else if(by<bQ+bK){qs=qK;dm=dK;out=oK;rows=rK;localBy=by-bQ;}
-    else if(by<bQ+bK+bV){qs=qV;dm=dV;out=oV;rows=rV;localBy=by-bQ-bK;}
-    else{qs=qG;dm=dG;out=oG;rows=rG;localBy=by-bQ-bK-bV;}
-    __shared__ float shared[NV][NW][NCG][128];
-    int lane=threadIdx.x,g=lane>>2,t=lane&3,iw=threadIdx.y%NW,iv=threadIdx.y/NW;
-    int tile=localBy*NV+iv;
-    int tiles=(rows+15)>>4;
-    if(tile>=tiles) return;
-    int cgBase=blockIdx.x*NCG;
-    const MuseP4Act* actSet=act+(u64)blockIdx.x*nu*NCG;
-    const int4* xq=(const int4*)qs+(u64)tile*nu*128+lane;
-    const u32* xd=dm+(u64)tile*nu*16+g;
-    float sum[NCG][4];
-    #pragma unroll
-    for(int c=0;c<NCG;c++){sum[c][0]=0.f;sum[c][1]=0.f;sum[c][2]=0.f;sum[c][3]=0.f;}
-    for(int u=iw;u<nu;u+=NW){
-        int4 a0=museLoadCg(xq+(u64)u*128);
-        int4 a1=museLoadCg(xq+(u64)u*128+32);
-        int4 a2=museLoadCg(xq+(u64)u*128+64);
-        int4 a3=museLoadCg(xq+(u64)u*128+96);
-        u32 p0=__ldg(xd+(u64)u*16);
-        u32 p1=__ldg(xd+(u64)u*16+8);
-        float2 dm0=make_float2(half((u16)(p0&0xFFFFu)),half((u16)(p0>>16)));
-        float2 dm1=make_float2(half((u16)(p1&0xFFFFu)),half((u16)(p1>>16)));
-        #pragma unroll
-        for(int c=0;c<NCG;c++){
-            const MuseP4Act& y=actSet[(u64)u*NCG+c];
-            int q[4]={0,0,0,0};
-            #pragma unroll
-            for(int p=2;p>=0;p--){
-                q[0]<<=4;q[1]<<=4;q[2]<<=4;q[3]<<=4;
-                int4 b0=y.q[p][0][lane];
-                int4 b1=y.q[p][1][lane];
-                if(p==2){
-                    museMma64<true>(q,a0,b0.x,b0.y);
-                    museMma64<true>(q,a1,b0.z,b0.w);
-                    museMma64<true>(q,a2,b1.x,b1.y);
-                    museMma64<true>(q,a3,b1.z,b1.w);
-                } else {
-                    museMma64<false>(q,a0,b0.x,b0.y);
-                    museMma64<false>(q,a1,b0.z,b0.w);
-                    museMma64<false>(q,a2,b1.x,b1.y);
-                    museMma64<false>(q,a3,b1.z,b1.w);
-                }
-            }
-            float4 s=y.s[t];
-            sum[c][0]+=dm0.x*s.x*(float)q[0]+dm0.y*s.z;
-            sum[c][1]+=dm0.x*s.y*(float)q[1]+dm0.y*s.w;
-            sum[c][2]+=dm1.x*s.x*(float)q[2]+dm1.y*s.z;
-            sum[c][3]+=dm1.x*s.y*(float)q[3]+dm1.y*s.w;
+        if(TWIN){sum.x+=up.x;sum.y+=up.y;sum.z+=up.z;sum.w+=up.w;}
+        int word=group*8+(lane&3)*2;
+        int row=start*(TALL?64:32)+k*16+(lane>>2);
+        if(LEAN){
+            const u16* lean=wall.lean+row*8;
+            const float* aim=wall.aim+word*8;
+            sum.x+=museGuess(lean,aim);sum.y+=museGuess(lean,aim+8);
+            sum.z+=museGuess(lean+64,aim);sum.w+=museGuess(lean+64,aim+8);
         }
-    }
-    #pragma unroll
-    for(int c=0;c<NCG;c++){
-        shared[iv][iw][c][lane*4]=sum[c][0];
-        shared[iv][iw][c][lane*4+1]=sum[c][1];
-        shared[iv][iw][c][lane*4+2]=sum[c][2];
-        shared[iv][iw][c][lane*4+3]=sum[c][3];
-    }
-    __syncthreads();
-    if(iw) return;
-    int r0=tile*16+g,r1=r0+8;
-    bool h0=r0<rows,h1=r1<rows;
-    #pragma unroll
-    for(int c=0;c<NCG;c++){
-        float tot[4]={0.f,0.f,0.f,0.f};
-        #pragma unroll
-        for(int w=0;w<NW;w++){
-            tot[0]+=shared[iv][w][c][lane*4];
-            tot[1]+=shared[iv][w][c][lane*4+1];
-            tot[2]+=shared[iv][w][c][lane*4+2];
-            tot[3]+=shared[iv][w][c][lane*4+3];
-        }
-        int col0=(cgBase+c)*8+t*2,col1=col0+1;
-        if(h0&&col0<ncol) out[(u64)col0*rows+r0]=tot[0];
-        if(h0&&col1<ncol) out[(u64)col1*rows+r0]=tot[1];
-        if(h1&&col0<ncol) out[(u64)col0*rows+r1]=tot[2];
-        if(h1&&col1<ncol) out[(u64)col1*rows+r1]=tot[3];
+        float* out=wall.out[which]+(u64)word*wide+row;
+        if(word<count){out[0]=sum.x;out[8]=sum.z;}
+        if(word+1<count){out[wide]=sum.y;out[wide+8]=sum.w;}
     }
 }
-extern "C" __global__ void __launch_bounds__(256) museP4Qkvg1(
-    const u8* qQ,const u32* dQ,float* oQ,int rQ,
-    const u8* qK,const u32* dK,float* oK,int rK,
-    const u8* qV,const u32* dV,float* oV,int rV,
-    const u8* qG,const u32* dG,float* oG,int rG,
-    const MuseP4Act* act,int nu,int ncol){
-    museP4QkvgCore<1,4,2>(qQ,dQ,oQ,rQ,qK,dK,oK,rK,qV,dV,oV,rV,qG,dG,oG,rG,act,nu,ncol);
-}
-extern "C" __global__ void __launch_bounds__(256) museP4Qkvg2(
-    const u8* qQ,const u32* dQ,float* oQ,int rQ,
-    const u8* qK,const u32* dK,float* oK,int rK,
-    const u8* qV,const u32* dV,float* oV,int rV,
-    const u8* qG,const u32* dG,float* oG,int rG,
-    const MuseP4Act* act,int nu,int ncol){
-    museP4QkvgCore<2,4,2>(qQ,dQ,oQ,rQ,qK,dK,oK,rK,qV,dV,oV,rV,qG,dG,oG,rG,act,nu,ncol);
-}
-template<int NCG,int NW>
-__device__ __forceinline__ void museP4UpGateCore(
-    const u8* qU,const u32* dU,
-    const u8* qG,const u32* dG,
-    const MuseP4Act* act,float* out,int rows,int nu,int ncol){
-    __shared__ float shared[2][NW][NCG][128];
-    int lane=threadIdx.x,g=lane>>2,t=lane&3,iw=threadIdx.y%NW,iv=threadIdx.y/NW;
-    int tile=blockIdx.y;
-    int tiles=(rows+15)>>4;
-    if(tile>=tiles) return;
-    int cgBase=blockIdx.x*NCG;
-    const MuseP4Act* actSet=act+(u64)blockIdx.x*nu*NCG;
-    const u8* qs=iv?qG:qU;
-    const u32* dm=iv?dG:dU;
-    const int4* xq=(const int4*)qs+(u64)tile*nu*128+lane;
-    const u32* xd=dm+(u64)tile*nu*16+g;
-    float sum[NCG][4];
-    #pragma unroll
-    for(int c=0;c<NCG;c++){sum[c][0]=0.f;sum[c][1]=0.f;sum[c][2]=0.f;sum[c][3]=0.f;}
-    for(int u=iw;u<nu;u+=NW){
-        int4 a0=museLoadCg(xq+(u64)u*128);
-        int4 a1=museLoadCg(xq+(u64)u*128+32);
-        int4 a2=museLoadCg(xq+(u64)u*128+64);
-        int4 a3=museLoadCg(xq+(u64)u*128+96);
-        u32 p0=__ldg(xd+(u64)u*16);
-        u32 p1=__ldg(xd+(u64)u*16+8);
-        float2 dm0=make_float2(half((u16)(p0&0xFFFFu)),half((u16)(p0>>16)));
-        float2 dm1=make_float2(half((u16)(p1&0xFFFFu)),half((u16)(p1>>16)));
-        #pragma unroll
-        for(int c=0;c<NCG;c++){
-            const MuseP4Act& y=actSet[(u64)u*NCG+c];
-            int q[4]={0,0,0,0};
-            #pragma unroll
-            for(int p=2;p>=0;p--){
-                q[0]<<=4;q[1]<<=4;q[2]<<=4;q[3]<<=4;
-                int4 b0=y.q[p][0][lane];
-                int4 b1=y.q[p][1][lane];
-                if(p==2){
-                    museMma64<true>(q,a0,b0.x,b0.y);
-                    museMma64<true>(q,a1,b0.z,b0.w);
-                    museMma64<true>(q,a2,b1.x,b1.y);
-                    museMma64<true>(q,a3,b1.z,b1.w);
-                } else {
-                    museMma64<false>(q,a0,b0.x,b0.y);
-                    museMma64<false>(q,a1,b0.z,b0.w);
-                    museMma64<false>(q,a2,b1.x,b1.y);
-                    museMma64<false>(q,a3,b1.z,b1.w);
-                }
-            }
-            float4 s=y.s[t];
-            sum[c][0]+=dm0.x*s.x*(float)q[0]+dm0.y*s.z;
-            sum[c][1]+=dm0.x*s.y*(float)q[1]+dm0.y*s.w;
-            sum[c][2]+=dm1.x*s.x*(float)q[2]+dm1.y*s.z;
-            sum[c][3]+=dm1.x*s.y*(float)q[3]+dm1.y*s.w;
-        }
-    }
-    #pragma unroll
-    for(int c=0;c<NCG;c++){
-        shared[iv][iw][c][lane*4]=sum[c][0];
-        shared[iv][iw][c][lane*4+1]=sum[c][1];
-        shared[iv][iw][c][lane*4+2]=sum[c][2];
-        shared[iv][iw][c][lane*4+3]=sum[c][3];
-    }
-    __syncthreads();
-    if(iv||iw) return;
-    int r0=tile*16+g,r1=r0+8;
-    bool h0=r0<rows,h1=r1<rows;
-    #pragma unroll
-    for(int c=0;c<NCG;c++){
-        float u0=0.f,u1=0.f,u2=0.f,u3=0.f;
-        float g0=0.f,g1=0.f,g2=0.f,g3=0.f;
-        #pragma unroll
-        for(int w=0;w<NW;w++){
-            u0+=shared[0][w][c][lane*4];
-            u1+=shared[0][w][c][lane*4+1];
-            u2+=shared[0][w][c][lane*4+2];
-            u3+=shared[0][w][c][lane*4+3];
-            g0+=shared[1][w][c][lane*4];
-            g1+=shared[1][w][c][lane*4+1];
-            g2+=shared[1][w][c][lane*4+2];
-            g3+=shared[1][w][c][lane*4+3];
-        }
-        int col0=(cgBase+c)*8+t*2,col1=col0+1;
-        if(h0&&col0<ncol) out[(u64)col0*rows+r0]=u0*(g0/(1.f+expf(-g0)));
-        if(h0&&col1<ncol) out[(u64)col1*rows+r0]=u1*(g1/(1.f+expf(-g1)));
-        if(h1&&col0<ncol) out[(u64)col0*rows+r1]=u2*(g2/(1.f+expf(-g2)));
-        if(h1&&col1<ncol) out[(u64)col1*rows+r1]=u3*(g3/(1.f+expf(-g3)));
-    }
-}
-extern "C" __global__ void __launch_bounds__(256) museP4UpGate1(const u8* qU,const u32* dU,const u8* qG,const u32* dG,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
-    museP4UpGateCore<1,4>(qU,dU,qG,dG,act,out,rows,nu,ncol);
-}
-extern "C" __global__ void __launch_bounds__(256) museP4UpGate2(const u8* qU,const u32* dU,const u8* qG,const u32* dG,const MuseP4Act* act,float* out,int rows,int nu,int ncol){
-    museP4UpGateCore<2,4>(qU,dU,qG,dG,act,out,rows,nu,ncol);
-}
+extern "C" __global__ void __launch_bounds__(96) museBuild1(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<1,3,false>(wall,slices,units,count);}
+extern "C" __global__ void __launch_bounds__(64) museBuild2(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<2,2,false>(wall,slices,units,count);}
+extern "C" __global__ void __launch_bounds__(128) museBuild3(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<3,4,false>(wall,slices,units,count);}
+extern "C" __global__ void __launch_bounds__(128) museBuild4(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<4,4,false>(wall,slices,units,count);}
+extern "C" __global__ void __launch_bounds__(64) museBuild6(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<6,2,false>(wall,slices,units,count);}
+extern "C" __global__ void __launch_bounds__(96) museFlat1(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<1,3,false,false,false,true>(wall,slices,units,count);}
+extern "C" __global__ void __launch_bounds__(64) museFlat2(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<2,2,false,false,false,true>(wall,slices,units,count);}
+extern "C" __global__ void __launch_bounds__(96) museTwin2(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<2,3,false,true>(wall,slices,units,count);}
+extern "C" __global__ void __launch_bounds__(96) museLean2(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<2,3,false,false,true>(wall,slices,units,count);}
+extern "C" __global__ void __launch_bounds__(96) museGated1(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<1,3,true>(wall,slices,units,count);}
+extern "C" __global__ void __launch_bounds__(96) museGated2(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<2,3,true>(wall,slices,units,count);}
+extern "C" __global__ void __launch_bounds__(32) museGated3(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<3,1,true>(wall,slices,units,count);}
+extern "C" __global__ void __launch_bounds__(64) museGated4(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<4,2,true>(wall,slices,units,count);}
+extern "C" __global__ void __launch_bounds__(64) museGated6(const MuseWall wall,const MuseSlice* slices,int units,int count){museBuild<6,2,true>(wall,slices,units,count);}
 extern "C" __global__ void __launch_bounds__(256) museArgmax(const float* logits,int vocab,int* winners){
     int row=blockIdx.x,t=threadIdx.x;
     const float* p=logits+(u64)row*vocab;
@@ -1022,6 +797,250 @@ extern "C" __global__ void museRms(const float* in,const float* scale,float* out
         out[base+j]=residual?residual[base+j]+y:y;
     }
 }
+__device__ __forceinline__ u32 museHalves(float a,float b){
+    u32 r;
+    asm("{.reg .b16 l, h; cvt.rn.f16.f32 l, %1; cvt.rn.f16.f32 h, %2; mov.b32 %0, {l, h};}":"=r"(r):"f"(a),"f"(b));
+    return r;
+}
+__device__ __forceinline__ u16 museHalf(float x){return (u16)museHalves(x,0.f);}
+// normaliza y gira las preguntas de cada fila y en la misma pasada guarda sus claves y valores en 16 bits
+// los bloques que pasan de heads llevan las claves, depths viene vacio cuando se lee una sola linea
+extern "C" __global__ void museReady(float* query,const float* queryNorm,const float* key,const float* keyNorm,const float* value,u16* cache,const int* pos,const int* depths,int heads,int groups,int span,float theta,float eps){
+    __shared__ float pair[2];
+    int t=threadIdx.x,row=blockIdx.y,group=blockIdx.x-heads,place=*pos+(depths?depths[row]:row);
+    bool asks=group<0;
+    int at=(asks?row*heads+blockIdx.x:row*groups+group)*128+2*t;
+    // el borrador gira cada numero con el que esta 64 mas alla, aqui se guardan juntos
+    int one=theta<0.f?t:2*t,two=theta<0.f?t+64:2*t+1;
+    const float* from=(asks?query:key)+at-2*t;
+    const float* norm=asks?queryNorm:keyNorm;
+    float u=from[one],v=from[two],sum=museSum(u*u+v*v),s=0.f,c=1.f;
+    if(!(t&31)) pair[t>>5]=sum;
+    __syncthreads();
+    float level=rsqrtf((pair[0]+pair[1])/128.f+eps);
+    u*=level*norm[one];
+    v*=level*norm[two];
+    if(theta!=0.f) sincosf(place*powf(fabsf(theta),-t/64.f),&s,&c);
+    float2 turned=make_float2(u*c-v*s,u*s+v*c);
+    if(asks){
+        *(float2*)(query+at)=turned;
+        return;
+    }
+    u32* to=(u32*)(cache+(u64)((*pos+row)%span)*groups*256+group*128)+t;
+    to[0]=museHalves(turned.x,turned.y);
+    to[groups*64]=museHalves(value[at],value[at+1]);
+}
+// una pagina son 64 palabras del contexto; con 8 filas por pagina el contexto se lee 8 veces menos
+#define PAGE 64
+#define WIDE 136
+__device__ __forceinline__ void museOpen(const u16* cache,int begin,int span,int side,int groups,u16* keys,u16* values){
+    int spot=threadIdx.x&15,line=threadIdx.x>>4;
+    int4 k[4],v[4];
+    #pragma unroll
+    for(int i=0;i<4;i++){
+        const int4* from=(const int4*)(cache+(u64)((begin+line+16*i)%span)*groups*256)+side*16+spot;
+        k[i]=from[0];
+        v[i]=from[groups*16];
+    }
+    __syncthreads();
+    #pragma unroll
+    for(int i=0;i<4;i++){
+        ((int4*)(keys+(line+16*i)*WIDE))[spot]=k[i];
+        ((int4*)(values+(line+16*i)*WIDE))[spot]=v[i];
+    }
+    __syncthreads();
+}
+// producto de 16 filas por 16 columnas, right se recoge de memoria compartida (turned lo gira)
+__device__ __forceinline__ void museCross(float* near,float* far,const u32* left,const u16* right,bool turned){
+#if __CUDA_ARCH__ >= 800
+    u32 at=(u32)__cvta_generic_to_shared(right),b[4];
+    if(turned) asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];":"=r"(b[0]),"=r"(b[1]),"=r"(b[2]),"=r"(b[3]):"r"(at));
+    else asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];":"=r"(b[0]),"=r"(b[1]),"=r"(b[2]),"=r"(b[3]):"r"(at));
+    #pragma unroll
+    for(int i=0;i<2;i++){
+        float* c=i?far:near;
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+            :"+f"(c[0]),"+f"(c[1]),"+f"(c[2]),"+f"(c[3]):"r"(left[0]),"r"(left[1]),"r"(left[2]),"r"(left[3]),"r"(b[2*i]),"r"(b[2*i+1]));
+    }
+#endif
+}
+// cada 32 hilos llevan una fila con las 16 cabezas de su lado, y cada bloque un trozo del contexto
+// depths y masks vienen vacios al leer en linea, en el arbol masks dice que filas son sus ancestros
+extern "C" __global__ void __launch_bounds__(256) museLook(const float* query,const u16* cache,const int* pos,const int* depths,const u32* masks,float* sums,float2* tops,int rows,int span,int window){
+    __shared__ __align__(16) u16 keys[PAGE*WIDE];
+    __shared__ __align__(16) u16 values[PAGE*WIDE];
+    int lane=threadIdx.x&31,head=lane>>2,pair=(lane&3)*2,side=blockIdx.z,base=*pos;
+    int first=blockIdx.y*8,row=first+(threadIdx.x>>5),own=min(row,rows-1);
+    int oldest=max(0,base+(depths?depths[own]:own)+1-window),newest=masks?base+rows-1:base+own;
+    u32 family=masks?masks[own]:0xffffffffu;
+    // de la primera pagina que ve la fila de arriba a la ultima que ve la de abajo
+    int page=max(0,base+(depths?depths[first]:first)+1-window)/PAGE,end=(masks?base+rows:base+min(first+8,rows))+PAGE-1;
+    int pages=end/PAGE-page,stop=page+(int)((u64)pages*(blockIdx.x+1)/gridDim.x);
+    page+=(int)((u64)pages*blockIdx.x/gridDim.x);
+    float mix[16][4]={},top[2]={-1.e30f,-1.e30f},mass[2]={0.f,0.f};
+    u32 ask[8][4];
+    if(page<stop){
+        const float* from=query+((u64)own*32+side*16+head)*128+pair;
+        #pragma unroll
+        for(int i=0;i<32;i++){
+            float2 x=*(const float2*)(from+(i&1)*1024+(i>>1)*8);
+            ask[i>>2][i&3]=museHalves(x.x,x.y);
+        }
+    }
+    for(;page<stop;page++){
+        museOpen(cache,page*PAGE,span,side,2,keys,values);
+        float match[8][4]={};
+        #pragma unroll
+        for(int i=0;i<32;i++){
+            int up=i&3,part=i>>2;
+            museCross(match[2*up],match[2*up+1],ask[part],keys+(16*up+(lane>>4)*8+(lane&7))*WIDE+part*16+(lane&8),false);
+        }
+        u32 share[4][4];
+        #pragma unroll
+        for(int h=0;h<2;h++){
+            float best=top[h];
+            #pragma unroll
+            for(int i=0;i<16;i++){
+                int where=page*PAGE+(i>>1)*8+pair+(i&1);
+                bool seen=where>=oldest&&where<=newest&&(where<base||!masks||(family>>((where-base)&31)&1u));
+                float& m=match[i>>1][2*h+(i&1)];
+                m=seen?m*0.12751743f:-1.e30f;
+                best=fmaxf(best,m);
+            }
+            best=fmaxf(best,__shfl_xor_sync(0xffffffff,best,1));
+            best=fmaxf(best,__shfl_xor_sync(0xffffffff,best,2));
+            float fade=exp2f(top[h]-best);
+            top[h]=best;
+            mass[h]*=fade;
+            #pragma unroll
+            for(int i=0;i<32;i++) mix[i>>1][2*h+(i&1)]*=fade;
+            #pragma unroll
+            for(int i=0;i<8;i++){
+                float a=exp2f(match[i][2*h]-best),b=exp2f(match[i][2*h+1]-best);
+                mass[h]+=a+b;
+                share[i>>1][(i&1)*2+h]=museHalves(a,b);
+            }
+        }
+        #pragma unroll
+        for(int i=0;i<32;i++){
+            int part=i>>2,up=i&3;
+            museCross(mix[2*part],mix[2*part+1],share[up],values+(16*up+(lane&15))*WIDE+part*16+(lane>>4)*8,true);
+        }
+    }
+    if(row>=rows) return;
+    #pragma unroll
+    for(int h=0;h<2;h++){
+        u64 to=((u64)blockIdx.x*rows+row)*32+side*16+head+8*h;
+        float all=mass[h]+__shfl_xor_sync(0xffffffff,mass[h],1);
+        all+=__shfl_xor_sync(0xffffffff,all,2);
+        if(!pair) tops[to]=make_float2(top[h],all);
+        #pragma unroll
+        for(int i=0;i<16;i++) *(float2*)(sums+to*128+i*8+pair)=make_float2(mix[i][2*h],mix[i][2*h+1]);
+    }
+}
+// el borrador mira el contexto con sus 16 filas a la vez y sin orden entre ellas
+// un bloque lleva un trozo para las 4 cabezas de un grupo, y 32 hilos hacen una cabeza con media pagina
+extern "C" __global__ void __launch_bounds__(256) museGlance(const float* query,const u16* cache,const int* pos,float* sums,float2* tops,int span,int window){
+    __shared__ __align__(16) u16 keys[PAGE*WIDE];
+    __shared__ __align__(16) u16 values[PAGE*WIDE];
+    int lane=threadIdx.x&31,row=lane>>2,pair=(lane&3)*2,mate=threadIdx.x>>5,head=blockIdx.y*4+(mate&3),half=mate>>2,base=*pos;
+    int page=max(0,base+1-window)/PAGE,pages=(base+16+PAGE-1)/PAGE-page,stop=page+pages*(int)(blockIdx.x+1)/(int)gridDim.x;
+    page+=pages*(int)blockIdx.x/(int)gridDim.x;
+    float mix[16][4]={},top[2]={-1.e30f,-1.e30f},mass[2]={0.f,0.f};
+    u32 ask[8][4];
+    #pragma unroll
+    for(int i=0;i<32;i++){
+        float2 x=*(const float2*)(query+((row+(i&1)*8)*32+head)*128+pair+(i>>1)*8);
+        ask[i>>2][i&3]=museHalves(x.x,x.y);
+    }
+    for(;page<stop;page++){
+        museOpen(cache,page*PAGE,span,blockIdx.y,8,keys,values);
+        float match[4][4]={};
+        #pragma unroll
+        for(int i=0;i<16;i++){
+            int up=i&1,part=i>>1;
+            museCross(match[2*up],match[2*up+1],ask[part],keys+(32*half+16*up+(lane>>4)*8+(lane&7))*WIDE+part*16+(lane&8),false);
+        }
+        u32 share[2][4];
+        #pragma unroll
+        for(int h=0;h<2;h++){
+            float best=top[h];
+            int oldest=base+row+8*h+1-window;
+            #pragma unroll
+            for(int i=0;i<8;i++){
+                int where=page*PAGE+32*half+(i>>1)*8+pair+(i&1);
+                float& m=match[i>>1][2*h+(i&1)];
+                m=where>=oldest&&where<base+16?m*0.12751743f:-1.e30f;
+                best=fmaxf(best,m);
+            }
+            best=fmaxf(best,__shfl_xor_sync(0xffffffff,best,1));
+            best=fmaxf(best,__shfl_xor_sync(0xffffffff,best,2));
+            float fade=exp2f(top[h]-best);
+            top[h]=best;
+            mass[h]*=fade;
+            #pragma unroll
+            for(int i=0;i<32;i++) mix[i>>1][2*h+(i&1)]*=fade;
+            #pragma unroll
+            for(int i=0;i<4;i++){
+                float a=exp2f(match[i][2*h]-best),b=exp2f(match[i][2*h+1]-best);
+                mass[h]+=a+b;
+                share[i>>1][(i&1)*2+h]=museHalves(a,b);
+            }
+        }
+        #pragma unroll
+        for(int i=0;i<16;i++){
+            int part=i>>1,up=i&1;
+            museCross(mix[2*part],mix[2*part+1],share[up],values+(32*half+16*up+(lane&15))*WIDE+part*16+(lane>>4)*8,true);
+        }
+    }
+    #pragma unroll
+    for(int h=0;h<2;h++){
+        u64 to=((blockIdx.x*2+half)*16+row+8*h)*32+head;
+        float all=mass[h]+__shfl_xor_sync(0xffffffff,mass[h],1);
+        all+=__shfl_xor_sync(0xffffffff,all,2);
+        // si no vio ninguna palabra todas las cuentas salen con el mismo tope, no valen
+        if(!pair) tops[to]=make_float2(top[h],top[h]>-1.e29f?all:0.f);
+        #pragma unroll
+        for(int i=0;i<16;i++) *(float2*)(sums+to*128+i*8+pair)=make_float2(mix[i][2*h],mix[i][2*h+1]);
+    }
+}
+// suma los trozos del contexto de cada cabeza, aplica la compuerta y rebana la fila; un bloque lleva 16 cabezas
+extern "C" __global__ void __launch_bounds__(256) museGather(const float* sums,const float2* tops,const float* gate,MuseSlice* slices,int rows,int pieces){
+    int row=blockIdx.x>>1,unit=(blockIdx.x&1)*8+threadIdx.y,at=museSpot();
+    u64 head=(u64)row*32+unit*2+(at>>7);
+    float top=-1.e30f,mass=0.f,v[8]={};
+    // de 4 en 4, uno por uno se esperaba cada lectura
+    for(int p=0;p<pieces;p+=4){
+        float2 piece[4];
+        #pragma unroll
+        for(int i=0;i<4;i++) piece[i]=tops[(u64)min(p+i,pieces-1)*rows*32+head];
+        #pragma unroll
+        for(int i=0;i<4;i++) if(piece[i].y>0.f) top=fmaxf(top,piece[i].x);
+    }
+    for(int p=0;p<pieces;p+=4){
+        float2 piece[4];
+        float part[4][8];
+        #pragma unroll
+        for(int i=0;i<4;i++){
+            u64 from=(u64)min(p+i,pieces-1)*rows*32+head;
+            piece[i]=tops[from];
+            museEight(part[i],sums+from*128+(at&127));
+        }
+        #pragma unroll
+        for(int i=0;i<4;i++){
+            if(p+i>=pieces||piece[i].y<=0.f) continue;
+            float fade=exp2f(piece[i].x-top);
+            mass+=piece[i].y*fade;
+            #pragma unroll
+            for(int k=0;k<8;k++) v[k]+=part[i][k]*fade;
+        }
+    }
+    float open[8];
+    if(gate) museEight(open,gate+head*128+(at&127));
+    #pragma unroll
+    for(int i=0;i<8;i++) v[i]/=gate?mass*(1.f+expf(-open[i])):mass;
+    museCarve(v,slices[(u64)(row>>3)*16+unit],row&7);
+}
 extern "C" __global__ void musePrepare(float* x,const float* w,float* cache,const float* value,const int* pos,int heads,int stride,int span,float theta,float eps){
     int t=threadIdx.x,h=blockIdx.x,row=blockIdx.y,p=*pos+row;
     int a=row*stride+h*128;
@@ -1074,6 +1093,71 @@ extern "C" __global__ void museAttend(float* query,const float* gate,const float
     }
     int b=blockIdx.y*heads*128+h*128+lane+w*32;
     query[a+w*32]=sum/(total*(gate?1.f+expf(-gate[b]):1.f));
+}
+extern "C" __global__ void museTreePrepare(float* x,const float* w,float* cache,const float* value,const int* pos,const int* depths,int heads,int stride,int span,float theta,float eps){
+    int t=threadIdx.x,h=blockIdx.x,row=blockIdx.y;
+    int p=*pos+depths[row],slot=*pos+row;
+    int a=row*stride+h*128;
+    int j=theta<0?t:2*t,other=theta<0?64:1;
+    float u=x[a+j],v=x[a+j+other];
+    __shared__ float pair[2];
+    float sum=museSum(u*u+v*v);
+    if(!(t&31)) pair[t>>5]=sum;
+    __syncthreads();
+    float r=rsqrtf((pair[0]+pair[1])/128.f+eps);
+    u*=r*w[j]; v*=r*w[j+other];
+    float s=0,c=1;
+    if(theta!=0) sincosf(p*powf(fabsf(theta),-t/64.f),&s,&c);
+    float* dst=cache?cache+(u64)(slot%span)*heads*256+h*128:x+a;
+    dst[j]=u*c-v*s;
+    dst[j+other]=u*s+v*c;
+    if(cache){
+        dst[heads*128+j]=value[row*heads*128+h*128+j];
+        dst[heads*128+j+other]=value[row*heads*128+h*128+j+other];
+    }
+}
+extern "C" __global__ void museTreeAttend(float* query,const float* gate,const float* cache,const int* pos,const int* depths,const unsigned* masks,int heads,int groups,int stride,int span,int window){
+    int lane=threadIdx.x,w=threadIdx.y,h=blockIdx.x,row=blockIdx.y,base=*pos;
+    unsigned mask=masks[row];
+    int a=row*stride+h*128+lane,g=h/(heads/groups);
+    float q[4],acc[4]={};
+    for(int j=0;j<4;j++) q[j]=query[a+j*32];
+    float peak=-1.e30f,den=0;
+    for(int i=max(0,base+depths[row]+1-window)+w;i<=base+row;i+=8){
+        if(i>=base&&!((mask>>(i-base))&1u)) continue;
+        auto k=cache+(u64)(i%span)*groups*256+g*128+lane;
+        float dot=0;
+        for(int j=0;j<4;j++) dot+=q[j]*k[j*32];
+        dot=museSum(dot)*0.08838834765f;
+        float top=fmaxf(dot,peak),old=expf(peak-top),add=expf(dot-top);
+        for(int j=0;j<4;j++) acc[j]=old*acc[j]+add*k[groups*128+j*32];
+        den=den*old+add;
+        peak=top;
+    }
+    __shared__ float peaks[8],mass[8],values[8][128];
+    if(!lane){peaks[w]=peak;mass[w]=den;}
+    for(int j=0;j<4;j++) values[w][lane+j*32]=acc[j];
+    __syncthreads();
+    if(w>=4) return;
+    float top=peaks[0];
+    for(int i=1;i<8;i++) top=fmaxf(top,peaks[i]);
+    float sum=0,total=0;
+    for(int i=0;i<8;i++){
+        float weight=expf(peaks[i]-top);
+        sum+=values[i][lane+w*32]*weight;
+        total+=mass[i]*weight;
+    }
+    int b=row*heads*128+h*128+lane+w*32;
+    query[a+w*32]=sum/(total*(1.f+expf(-gate[b])));
+}
+// junta en el contexto las filas del camino aceptado: path trae cuantas son y cuales, siempre de menor a mayor
+extern "C" __global__ void museKeepPath(float* cache,const int* pos,const int* path,int floats,int span){
+    int c=blockIdx.x*256+threadIdx.x;
+    if(c>=floats) return;
+    for(int i=1;i<path[0];i++){
+        int from=path[1+i];
+        if(from!=i) cache[(u64)((*pos+i)%span)*floats+c]=cache[(u64)((*pos+from)%span)*floats+c];
+    }
 }
 extern "C" __global__ void museRmsPack(const float* in,const float* scale,i8* packed,float* scales,int* sums,int width,float eps){
     __shared__ float sumsBlock[8];
@@ -1255,8 +1339,198 @@ extern "C" __global__ void __launch_bounds__(256) museShortlist(const float* log
             previous=bi;
             bound=bv;
             ids[r*16+k]=bi;
-            scores[r*16+k]=cap*tanhf(scale*bv/cap);
+            scores[r*16+k]=bv;
         }
+    }
+}
+// una palabra por las partes que no se leyeron, x trae esas columnas y cada grupo de 32 hilos hace una
+__device__ __forceinline__ float museRest(const u8* bricks,int word,const float* x){
+    int lane=threadIdx.x&31,row=word&31,col=(lane>>3)*64+(lane&1)*32+(lane>>1&3)*8;
+    const u8* brick=bricks+(u64)(word>>5)*(READ+SKIP)*BRICK;
+    int spot=(row>>4)*2048+(lane>>3)*512+((row&7)*4+(lane>>1&3))*16+((lane&1)*2+(row>>3&1))*4;
+    u32 codes[SKIP],tail[SKIP];
+    #pragma unroll
+    for(int i=0;i<SKIP;i++){
+        const u8* p=brick+musePart[READ+i]*BRICK;
+        codes[i]=*(const u32*)(p+spot);
+        tail[i]=*(const u32*)(p+4096+row*4);
+    }
+    float total=0.f;
+    #pragma unroll
+    for(int i=0;i<SKIP;i++){
+        float some=0.f,all=0.f;
+        #pragma unroll
+        for(int k=0;k<8;k++){
+            float v=x[i*256+col+k];
+            some+=v*(float)((int)(codes[i]<<(28-4*k))>>28);
+            all+=v;
+        }
+        total+=half((u16)tail[i])*some+half((u16)(tail[i]>>16))*all;
+    }
+    return museSum(total);
+}
+// al cargar: lo que suma cada palabra con la media y con cada direccion
+extern "C" __global__ void __launch_bounds__(256) museLeanRows(const u8* bricks,const float* columns,float* out){
+    __shared__ float x[SKIP*256];
+    int t=threadIdx.x;
+    for(int i=t;i<SKIP*256;i+=256) x[i]=columns[blockIdx.y*SKIP*256+i];
+    __syncthreads();
+    for(int i=0;i<4;i++){
+        int word=blockIdx.x*32+i*8+(t>>5);
+        float v=museRest(bricks,word,x);
+        if(!(t&31)) out[word*8+blockIdx.y]=v;
+    }
+}
+// cuanto tiene cada fila del borrador en cada direccion
+extern "C" __global__ void __launch_bounds__(256) museAim(const float* x,const float* columns,float* aim){
+    __shared__ float room[8][6];
+    int t=threadIdx.x;
+    float sum[6]={0.f,0.f,0.f,0.f,0.f,0.f};
+    #pragma unroll 2
+    for(int i=0;i<SKIP;i++){
+        float v=x[(blockIdx.x*(READ+SKIP)+musePart[READ+i])*256+t]-columns[i*256+t];
+        #pragma unroll
+        for(int d=0;d<6;d++) sum[d]+=v*columns[((d+1)*SKIP+i)*256+t];
+    }
+    #pragma unroll
+    for(int d=0;d<6;d++){
+        sum[d]=museSum(sum[d]);
+        if(!(t&31)) room[t>>5][d]=sum[d];
+    }
+    __syncthreads();
+    if(t<8){
+        float all=t?0.f:1.f;
+        if(t&&t<7) for(int w=0;w<8;w++) all+=room[w][t-1];
+        aim[blockIdx.x*8+t]=all;
+    }
+}
+struct MuseBid { float value; int word; };
+__device__ __forceinline__ bool museOver(MuseBid a,MuseBid b){return a.value>b.value||(a.value==b.value&&a.word<b.word);}
+// cuantos de la lista van por delante
+__device__ __forceinline__ int museRank(const MuseBid* list,int count,MuseBid mine){
+    int ahead=0;
+    for(int i=0;i<count;i++) ahead+=museOver(list[i],mine);
+    return ahead;
+}
+// 48 bloques por fila se reparten el vocabulario, cada uno termina de sumar las palabras que mejor pintan
+extern "C" __global__ void __launch_bounds__(256) museFinish(const float* logits,int vocab,const float* x,const u8* bricks,const u16* lean,const float* aim,MuseBid* bids){
+    __shared__ float rest[SKIP*256];
+    __shared__ MuseBid best[256],list[48];
+    __shared__ MuseBid least;
+    __shared__ int found;
+    int t=threadIdx.x,row=blockIdx.y+1,quota=blockIdx.y<6?32:16;
+    const float* from=logits+(u64)row*vocab;
+    bids+=(blockIdx.y*48+blockIdx.x)*48;
+    for(int i=t;i<SKIP*256;i+=256) rest[i]=x[(row*(READ+SKIP)+musePart[READ+(i>>8)])*256+t];
+    MuseBid first={-1.e30f,0x7fffffff},second=first;
+    // de 8 en 8 y salteadas, las palabras comunes estan juntas
+    for(int j=((t>>3)*48+blockIdx.x)*8+(t&7);j<vocab;j+=32*48*8){
+        // las marcas de turno y de pensar no se parecen a las palabras y la estimacion les falla, esas pasan siempre
+        MuseBid now={j>=vocab-2048&&j<vocab-2000?from[j]+1.e6f:from[j],j};
+        if(museOver(now,first)){second=first;first=now;}
+        else if(museOver(now,second)) second=now;
+    }
+    best[t]=first;
+    if(!t) found=0;
+    if(t<48){bids[t].value=-1.e30f;bids[t].word=0x7fffffff;}
+    __syncthreads();
+    if(museRank(best,256,first)==quota-1) least=first;
+    __syncthreads();
+    if(!museOver(least,first)) list[atomicAdd(&found,1)]=first;
+    __syncthreads();
+    if(!museOver(least,second)){
+        int i=atomicAdd(&found,1);
+        if(i<48) list[i]=second;
+    }
+    __syncthreads();
+    int count=min(found,48);
+    for(int i=t>>5;i<count;i+=8){
+        MuseBid now=list[i];
+        now.value=from[now.word]+museRest(bricks,now.word,rest)-museGuess(lean+now.word*8,aim+row*8);
+        if(!(t&31)) bids[i]=now;
+    }
+}
+// las keep palabras mas altas de cada fila en orden, con el tope de los puntajes ya puesto
+extern "C" __global__ void __launch_bounds__(512) museTop(const float* logits,int vocab,int keep,float scale,float cap,float* out){
+    __shared__ MuseBid best[512],list[1024];
+    __shared__ MuseBid least;
+    __shared__ int found;
+    int t=threadIdx.x;
+    const float* row=logits+(u64)blockIdx.x*vocab;
+    MuseBid mine={-1.e30f,0x7fffffff};
+    int j=t;
+    for(;j+7*512<vocab;j+=8*512){
+        float v[8];
+        #pragma unroll
+        for(int i=0;i<8;i++) v[i]=row[j+i*512];
+        #pragma unroll
+        for(int i=0;i<8;i++) if(v[i]>mine.value){mine.value=v[i];mine.word=j+i*512;}
+    }
+    for(;j<vocab;j+=512) if(row[j]>mine.value){mine.value=row[j];mine.word=j;}
+    best[t]=mine;
+    if(!t) found=0;
+    __syncthreads();
+    if(museRank(best,512,mine)==keep-1) least=mine;
+    __syncthreads();
+    // si un grupo no llega a este valor tampoco esta entre las keep primeras
+    MuseBid floor=least;
+    if(!museOver(floor,mine)){
+        for(j=t;j<vocab;j+=512) if(row[j]>=floor.value){
+            int i=atomicAdd(&found,1);
+            if(i<1024){list[i].value=row[j];list[i].word=j;}
+        }
+    }
+    __syncthreads();
+    int count=min(found,1024);
+    out+=(u64)blockIdx.x*2*keep;
+    for(int i=t;i<count;i+=512){
+        int rank=museRank(list,count,list[i]);
+        if(rank>=keep) continue;
+        out[rank]=cap*tanhf(list[i].value*scale/cap);
+        out[keep+rank]=__int_as_float(list[i].word);
+    }
+}
+// junta los 48 bloques de una fila y deja sus 16 mejores en orden
+extern "C" __global__ void __launch_bounds__(256) museWinners(const MuseBid* bids,int* ids,float* scores){
+    __shared__ MuseBid best[256],list[256];
+    __shared__ MuseBid least;
+    __shared__ int found;
+    int t=threadIdx.x;
+    bids+=blockIdx.x*48*48;
+    MuseBid mine[9],top;
+    #pragma unroll
+    for(int i=0;i<9;i++){
+        mine[i]=bids[i*256+t];
+        if(!i||museOver(mine[i],top)) top=mine[i];
+    }
+    best[t]=top;
+    if(!t) found=0;
+    __syncthreads();
+    if(top.value>-1.e30f&&museRank(best,256,top)==15) least=top;
+    __syncthreads();
+    #pragma unroll
+    for(int i=0;i<9;i++) if(!museOver(least,mine[i])){
+        int k=atomicAdd(&found,1);
+        if(k<256) list[k]=mine[i];
+    }
+    __syncthreads();
+    int count=min(found,256);
+    if(t>=count) return;
+    int rank=museRank(list,count,list[t]);
+    if(rank<16){ids[blockIdx.x*16+rank]=list[t].word;scores[blockIdx.x*16+rank]=list[t].value;}
+}
+// puntaje de cada candidato despues de cada candidato de la fila anterior
+extern "C" __global__ void museLinks(const int* anchor,const int* ids,const float* scores,const float* features,const unsigned short* left,const unsigned short* right,float* out){
+    int r=blockIdx.x,t=threadIdx.x,k=threadIdx.y;
+    int b=ids[r*16+k]*256;
+    float mine[8];
+    for(int j=0;j<8;j++) mine[j]=__uint_as_float((unsigned)right[b+j*32+t]<<16)*features[256*(r+1)+j*32+t];
+    for(int p=0;p<(r?16:1);p++){
+        int a=(r?ids[(r-1)*16+p]:*anchor)*256;
+        float sum=0;
+        for(int j=0;j<8;j++) sum+=__uint_as_float((unsigned)left[a+j*32+t]<<16)*mine[j];
+        sum=museSum(sum);
+        if(!t) out[(r*16+p)*16+k]=sum+scores[r*16+k];
     }
 }
 extern "C" __global__ void museChoose(const int* ids,const float* scores,const float* features,const unsigned short* left,const unsigned short* right,int* selected){
@@ -1457,74 +1731,78 @@ inline bool GpuModel::loadMuse(int threads) {
         uint32_t out = s | ((uint32_t)e << 10) | (m >> 13);
         return (uint16_t)(out + r);
     };
-    auto uploadU4 = [&](const std::string& name, const uint8_t* data, uint64_t bytes, int cols, int out) -> bool {
-        if(cols <= 0 || out <= 0 || (cols & 255) || (out & 15)) return false;
-        int nu = cols >> 8, tiles = out >> 4;
-        uint64_t blocks = uint64_t(out) * nu;
-        if(bytes != blocks * 144) return false;
-        for(uint64_t i = 0; i < blocks; i++) {
-            const uint8_t* s = data + i * 144 + 4;
-            int sc0 = s[0] & 63, m0 = s[4] & 63;
-            for(int j = 1; j < 8; j++) {
-                int sc = j < 4 ? (s[j] & 63) : ((s[j + 4] & 15) | ((s[j - 4] >> 6) << 4));
-                int m = j < 4 ? (s[j + 4] & 63) : ((s[j + 4] >> 4) | ((s[j] >> 6) << 4));
-                if(sc != sc0 || m != m0) return false;
-            }
-        }
-        std::vector<uint8_t> qs(uint64_t(tiles) * nu * 2048);
-        std::vector<uint32_t> dm(uint64_t(tiles) * nu * 16);
-        for(int tile = 0; tile < tiles; tile++) {
-            for(int u = 0; u < nu; u++) {
-                uint8_t* tileOut = qs.data() + (uint64_t(tile) * nu + u) * 2048;
-                uint32_t* dmOut = dm.data() + (uint64_t(tile) * nu + u) * 16;
-                uint8_t qRow[16][256];
-                for(int r = 0; r < 16; r++) {
-                    const uint8_t* b = data + (uint64_t(tile * 16 + r) * nu + u) * 144;
-                    uint16_t dh, dmh;
-                    memcpy(&dh, b, 2);
-                    memcpy(&dmh, b + 2, 2);
-                    int sc0 = b[4] & 63, m0 = b[8] & 63;
-                    float scale = fp16Float(dh) * (float)sc0;
-                    float bias = fp16Float(dmh) * (float)m0;
-                    uint16_t s16 = floatFp16(scale);
-                    uint16_t m16 = floatFp16(8.f * scale - bias);
-                    dmOut[r] = (uint32_t)s16 | ((uint32_t)m16 << 16);
-                    const uint8_t* bp = b + 16;
-                    for(int p = 0; p < 4; p++) {
-                        for(int i = 0; i < 32; i++) {
-                            uint8_t v = bp[32 * p + i];
-                            qRow[r][64 * p + i] = ((v & 15) - 8) & 15;
-                            qRow[r][64 * p + 32 + i] = ((v >> 4) - 8) & 15;
-                        }
-                    }
+    // sitio de un peso de 4 bits dentro de su ladrillo, el mismo orden en que lo lee la tarjeta
+    auto putCode = [](uint8_t* brick, int row, int col, int code) {
+        int lane = row % 8 * 4 + col % 32 / 8, word = (col & 32) / 16 + row % 16 / 8;
+        brick[row % 32 / 16 * 2048 + col / 64 * 512 + lane * 16 + word * 4 + col % 8 / 2] |= (code & 15) << (col & 1) * 4;
+    };
+    // Q4_K con la misma escala en cada bloque de 256 se guarda en ladrillos, si no cuadra se usa como viene
+    auto layBricks = [&](const std::string& name, const uint8_t* data, uint64_t bytes, int cols, int rows) {
+        int units = cols / 256;
+        if(legacy || amdCards || cudaLink().major < 8 || width > 8192 || cols < 256 || cols % 256 || rows % 64 || bytes != uint64_t(rows) * units * 144) return false;
+        std::vector<uint8_t> wall(uint64_t(rows) / 32 * units * 4224);
+        std::atomic<bool> fits{true};
+        auto lay = [&](int from, int to) {
+            for(int row = from; row < to && fits; row++) for(int u = 0; u < units; u++) {
+                const uint8_t* block = data + (uint64_t(row) * units + u) * 144;
+                uint8_t* brick = wall.data() + (uint64_t(row / 32) * units + u) * 4224;
+                const uint8_t *scales = block + 4, *codes = block + 16;
+                for(int i = 0; i < 4; i++) {
+                    int scaleLow = scales[i] & 63, floorLow = scales[i + 4] & 63;
+                    int scaleHigh = (scales[i + 8] & 15) | (scales[i] >> 6) << 4, floorHigh = scales[i + 8] >> 4 | (scales[i + 4] >> 6) << 4;
+                    if(scaleLow != (scales[0] & 63) || scaleHigh != scaleLow || floorLow != (scales[4] & 63) || floorHigh != floorLow) fits = false;
                 }
-                for(int j = 0; j < 4; j++) {
-                    for(int lane = 0; lane < 32; lane++) {
-                        int g = lane >> 2, t = lane & 3;
-                        uint32_t* dstWord = (uint32_t*)(tileOut + (j * 32 + lane) * 16);
-                        uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
-                        int c0 = 64 * j + 8 * t;
-                        int c1 = c0 + 32;
-                        for(int k = 0; k < 8; k++) {
-                            w0 |= uint32_t(qRow[g][c0 + k]) << (4 * k);
-                            w1 |= uint32_t(qRow[g + 8][c0 + k]) << (4 * k);
-                            w2 |= uint32_t(qRow[g][c1 + k]) << (4 * k);
-                            w3 |= uint32_t(qRow[g + 8][c1 + k]) << (4 * k);
-                        }
-                        dstWord[0] = w0;
-                        dstWord[1] = w1;
-                        dstWord[2] = w2;
-                        dstWord[3] = w3;
-                    }
+                uint16_t head[2];
+                memcpy(head, block, 4);
+                float scale = fp16Float(head[0]) * (scales[0] & 63);
+                uint16_t tail[2] = {floatFp16(scale), floatFp16(8 * scale - fp16Float(head[1]) * (scales[4] & 63))};
+                memcpy(brick + 4096 + row % 32 * 4, tail, 4);
+                for(int col = 0; col < 256; col++) {
+                    int code = codes[col / 64 * 32 + col % 32] >> (col & 32 ? 4 : 0) & 15;
+                    putCode(brick, row, col, code ^ 8);
                 }
             }
+        };
+        std::vector<std::thread> crew;
+        int each = (rows / 32 + 7) / 8 * 32;
+        for(int from = 0; from < rows; from += each) crew.emplace_back(lay, from, std::min(rows, from + each));
+        for(auto& t : crew) t.join();
+        uint64_t to = fits ? grab(wall.size()) : 0;
+        if(!to || cudaLink().copyUp(to, wall.data(), wall.size())) return false;
+        museMatrix[name + ".bricks"] = to;
+        return true;
+    };
+    // una matriz de 16 bits se parte en dos capas de 4: la primera redondea y la segunda guarda el resto, pesa la mitad
+    auto layTwin = [&](const std::string& name, const uint16_t* data, int cols, int rows) {
+        int units = cols / 256;
+        if(legacy || amdCards || cudaLink().major < 8 || width > 8192 || cols % 256 || rows % 32) return false;
+        std::vector<uint8_t> walls[2];
+        for(auto& wall : walls) wall.resize(uint64_t(rows) / 32 * units * 4224);
+        for(int row = 0; row < rows; row++) for(int u = 0; u < units; u++) {
+            float left[256], peak = 0;
+            for(int col = 0; col < 256; col++) {
+                uint32_t bits = uint32_t(data[(uint64_t(row) * units + u) * 256 + col]) << 16;
+                memcpy(&left[col], &bits, 4);
+                peak = std::max(peak, std::fabs(left[col]));
+            }
+            for(auto& wall : walls) {
+                uint8_t* brick = wall.data() + (uint64_t(row / 32) * units + u) * 4224;
+                uint16_t scale[2] = {floatFp16(peak / 7), 0};
+                memcpy(brick + 4096 + row % 32 * 4, scale, 4);
+                float step = fp16Float(scale[0]);
+                peak = step / 2;
+                for(int col = 0; col < 256 && step > 0; col++) {
+                    int code = std::max(-8, std::min(7, (int)std::lround(left[col] / step)));
+                    left[col] -= code * step;
+                    putCode(brick, row, col, code);
+                }
+            }
         }
-        uint64_t qPtr = grab(qs.size());
-        uint64_t sPtr = grab(dm.size() * 4);
-        if(!qPtr || !sPtr || cudaLink().copyUp(qPtr, qs.data(), qs.size()) || cudaLink().copyUp(sPtr, dm.data(), dm.size() * 4))
-            return false;
-        museMatrix[name + ".u4"] = qPtr;
-        museMatrix[name + ".u4sb"] = sPtr;
+        for(int i = 0; i < 2; i++) {
+            uint64_t to = grab(walls[i].size());
+            if(!to || cudaLink().copyUp(to, walls[i].data(), walls[i].size())) return false;
+            museMatrix[name + (i ? ".rest" : ".bricks")] = to;
+        }
         return true;
     };
     int ffMax = 0;
@@ -1540,7 +1818,7 @@ inline bool GpuModel::loadMuse(int threads) {
                 return false;
             }
             museMatrix[t->name] = ptr;
-        } else if(t->type == 12 && uploadU4(t->name, data, t->bytes, (int)t->dims[0], (int)t->dims[1])) {
+        } else if(t->type == 12 && layBricks(t->name, data, t->bytes, (int)t->dims[0], (int)t->dims[1])) {
             museMatrix[t->name] = 0;
             if(t->name.find(".ffn_up.") != std::string::npos) ffMax = std::max(ffMax, (int)t->dims[1]);
         } else {
@@ -1560,11 +1838,14 @@ inline bool GpuModel::loadMuse(int threads) {
             museFlash = true;
         }
     }
+    if(museFlash) verifyLimit = 32;
+    museHalf = museMatrix.count("blk.0.attn_q.weight.bricks") && museHeads == 32 && museGroups == 2 && q == 4096 && width <= 12288;
     const int maxIn = std::max({museFlash ? 5 * width : width, ffMax, q});
     const int work = std::max({width, ffMax, q + 2 * kv, museFlash ? 19968 : 0});
     musePos = grab(4);
     museInput = grab(4ULL * width * chunk);
     museOutput = grab(4ULL * embed->dims[1] * verifyLimit);
+    museShort = grab(512ULL * verifyLimit);
     for(auto& ptr : museWork)
         ptr = grab(4ULL * work * chunk);
     musePacked = grab(2ULL * maxIn * chunk);
@@ -1574,7 +1855,7 @@ inline bool GpuModel::loadMuse(int threads) {
         return false;
     for(unsigned i = 0; i < file.layers; i++) {
         int span = museLocal[i] ? std::min<int64_t>(contextLimit, int64_t(museWindow) + chunk) : contextLimit;
-        uint64_t ptr = grab(8ULL * kv * span);
+        uint64_t ptr = grab((museHalf ? 4ULL : 8ULL) * kv * span);
         if(!ptr) return false;
         museCache.push_back(ptr);
     }
@@ -1603,7 +1884,11 @@ inline bool GpuModel::loadMuse(int threads) {
                 problem = "Cannot read Muse draft weight " + key;
                 return false;
             }
-            if(kind == 12 && uploadU4("draft." + key, data.data(), data.size(), cols, out)) {
+            if(kind == 30 && key.find("_conv_proj") != std::string::npos && layTwin("draft." + key, (const uint16_t*)data.data(), cols, out)) {
+                museMatrix["draft." + key] = 0;
+                return true;
+            }
+            if(kind == 12 && layBricks("draft." + key, data.data(), data.size(), cols, out)) {
                 museMatrix["draft." + key] = 0;
                 return true;
             }
@@ -1645,7 +1930,31 @@ inline bool GpuModel::loadMuse(int threads) {
         museTaps = grab(4ULL * width * 5 * chunk);
         museDelta = grab(4ULL * 1664 * 16);
         museChoices = grab(4096);
-        if(!museTaps || !museDelta || !museChoices) return false;
+        museTree = grab(4096);
+        museLatticePtr = grab(4ULL * 15 * 256);
+        if(!museTaps || !museDelta || !museChoices || !museTree || !museLatticePtr) return false;
+        // la tabla es para este tamano, con otro modelo se lee la salida entera
+        if(width == 6656 && embed->dims[1] == 202048 && museMatrix.count("output.weight.bricks") && !std::getenv("SNEO_FULL_OUTPUT")) {
+            const int columns = (int)std::size(draftLeanTable) / 7, words = (int)embed->dims[1];
+            std::vector<float> lines(columns * 7), sums(words * 8);
+            std::vector<uint16_t> brief(words * 8);
+            for(int d = 0; d < 7; d++) {
+                double size = 0;
+                for(int c = 0; c < columns; c++) size += double(draftLeanTable[c * 7 + d]) * draftLeanTable[c * 7 + d];
+                for(int c = 0; c < columns; c++) lines[d * columns + c] = float(draftLeanTable[c * 7 + d] / (d ? std::sqrt(size) : 1e4));
+            }
+            museLeanColumns = grab(4 * lines.size());
+            museAimPtr = grab(4 * 16 * 8);
+            museBids = grab(8 * 15 * 48 * 48);
+            uint64_t table = grab(2 * brief.size());
+            // museOutput todavia no se usa, sirve para sacar las sumas
+            if(!museLeanColumns || !museAimPtr || !museBids || !table || cudaLink().copyUp(museLeanColumns, lines.data(), 4 * lines.size())) return false;
+            go("museLeanRows", words / 32, 7, 256, 1, museMatrix.at("output.weight.bricks"), museLeanColumns, museOutput);
+            if(waitStream() || failed || cudaLink().copyDown(sums.data(), museOutput, 4 * sums.size())) return false;
+            for(size_t i = 0; i < sums.size(); i++) brief[i] = i % 8 == 7 ? 0 : floatFp16(sums[i]);
+            if(cudaLink().copyUp(table, brief.data(), 2 * brief.size())) return false;
+            museLean = table;
+        }
         relayLimit = 16;
     }
     ready = true;
@@ -1655,6 +1964,11 @@ inline bool GpuModel::loadMuse(int threads) {
 inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, const std::vector<int>& positions, std::vector<int>* proposal) {
     bool greedyVerify = proposal != nullptr && everyRow && museFlash;
     bool proposing = proposal != nullptr && !greedyVerify;
+    bool tree = !proposing && !museDepths.empty();
+    bool narrow = proposal == nullptr && shortlist > 0 && shortlist <= 64;
+    // con mucho contexto la atencion se parte en mas trozos
+    bool distant = tokens.size() > 4096;
+    if(tree && (museDepths.size() != ids.size() || museMasks.size() != ids.size() || ids.size() > 32)) return {};
     if(proposing && (!museFlash || ids.size() != 16)) return {};
     if(!ready || ids.empty() || ids.size() != positions.size() || !useCuda()) return {};
     if(ids.size() > (size_t)contextLimit || tokens.size() > contextLimit-ids.size()){
@@ -1663,7 +1977,7 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
     }
     auto embed = findTensor(file, "token_embd.weight");
     for(size_t i = 0; i < ids.size(); i++) {
-        if(ids[i] < 0 || ids[i] >= embed->dims[1] || positions[i] < 0 || positions[i] >= contextLimit || positions[i] != tokens.size() + i) {
+        if(ids[i] < 0 || ids[i] >= embed->dims[1] || positions[i] < 0 || positions[i] >= contextLimit || positions[i] != tokens.size() + (tree ? museDepths[i] : i)) {
             problem = "Invalid Muse token or non-contiguous context";
             return {};
         }
@@ -1671,7 +1985,7 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
     int width = file.hidden, q = museHeads * 128, kv = museGroups * 128;
     int outputs = everyRow ? (int)ids.size() : 1;
     if(outputs > verifyLimit) return {};
-    std::vector<float> logits(proposal != nullptr ? 0 : embed->dims[1] * outputs);
+    std::vector<float> logits(proposal != nullptr ? 0 : narrow ? 2ULL * shortlist * outputs : embed->dims[1] * outputs);
     failed = false;
     for(size_t at = 0; at < ids.size(); at += chunk) {
         int n = (int)std::min<size_t>(chunk, ids.size() - at);
@@ -1686,18 +2000,46 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
             reset();
             return {};
         }
+        if(tree && (cudaLink().copyUp(museTree, museDepths.data(), 4 * n) || cudaLink().copyUp(museTree + 128, museMasks.data(), 4 * n))) return {};
         auto matrix = [&](std::string name) { return museMatrix.at(name + ".weight"); };
         uint64_t none = 0;
         auto norm = [&](uint64_t src, uint64_t scale, uint64_t dst, bool add = false) {
             go("museRms", n, 1, 256, 1, src, scale, dst, width, add ? 1e-8f : museEps, add ? museInput : none);
         };
         auto pack = [&](uint64_t src, int cols, int count) {
+            if(museMatrix.count("blk.0.attn_q.weight.bricks") && (!museFlash || museMatrix.count("draft.fc.weight.bricks"))) return;
             int total = cols * count;
             go("quantizeInput", (total + 255) / 256, 1, 32, 8, src, total, musePacked, museScalePtr, museSumPtr);
         };
+        auto tensor = [&](const std::string& name) {
+            return name.compare(0, 6, "draft.") == 0 ? findTensor(museAssistant, name.substr(6) + ".weight") : findTensor(file, name + ".weight");
+        };
+        auto slice = [&](uint64_t src, int cols, int count) { go("museSliceRows", cols / 256, (count + 7) / 8, 32, 8, src, musePacked, cols / 256, count); };
+        // multiplica la entrada ya rebanada por varias matrices a la vez; gated: la compuerta y la subida, sale su producto
+        // con .rest son las dos capas de una misma matriz, siempre para las 16 filas del borrador
+        auto build = [&](std::vector<std::pair<std::string, uint64_t>> list, int count, bool gated = false) {
+            struct { uint64_t bricks[4] = {}, out[4] = {}; int rows[4] = {}, until[4] = {}; uint64_t lean = 0, aim = 0; } wall;
+            // hilos que mejor salieron con 1, 2, 3, 4 y 6 rebanadas
+            static const int crew[2][6] = {{3, 2, 4, 4, 0, 2}, {3, 3, 1, 2, 0, 2}};
+            // para leer textos largos conviene llevar mas rebanadas por bloque
+            int slices = count > 32 ? 6 : (count + 7) / 8, blocks = 0, units = int(tensor(list[0].first)->dims[0] / 256);
+            auto rest = museMatrix.find(list[0].first + ".weight.rest");
+            bool twin = rest != museMatrix.end();
+            bool flat = !gated && !twin && slices < 3 && (list.size() > 1 || units > 32), lean = proposing && museLean && list[0].first == "output";
+            for(size_t i = 0; i < list.size(); i++) {
+                wall.bricks[i] = museMatrix.at(list[i].first + ".weight.bricks");
+                wall.out[i] = list[i].second;
+                wall.rows[i] = (int)tensor(list[i].first)->dims[1];
+                if(!gated || !i) blocks += wall.rows[i] / (gated || twin || flat ? 32 : 64);
+                wall.until[i] = blocks;
+            }
+            if(twin) wall.bricks[1] = rest->second;
+            if(lean) wall.lean = museLean, wall.aim = museAimPtr;
+            std::string kernel = (gated ? "museGated" : twin ? "museTwin" : lean ? "museLean" : flat ? "museFlat" : "museBuild") + std::to_string(slices);
+            go(kernel.c_str(), (count + 8 * slices - 1) / (8 * slices), blocks, 32, twin || lean ? 3 : crew[gated][slices - 1], wall, musePacked, units, count);
+        };
         auto multiply = [&](std::string name, uint64_t src, uint64_t dst, int count, bool skipQuant = false) {
-            auto t =
-                name.compare(0, 6, "draft.") == 0 ? findTensor(museAssistant, name.substr(6) + ".weight") : findTensor(file, name + ".weight");
+            auto t = tensor(name);
             int cols = t->dims[0], out = t->dims[1], type = t->type;
             struct RestorePhase {
                 std::string& tag;
@@ -1709,22 +2051,9 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
                 phase=name.substr(at==std::string::npos?0:at+1)+" "+typeInfo(type).name;
             }
             uint64_t weights = matrix(name), stride = t->bytes / out;
-            auto u4It = museMatrix.find(name + ".weight.u4");
-            if(u4It != museMatrix.end()) {
-                uint64_t qPtr = u4It->second;
-                uint64_t dmPtr = museMatrix.at(name + ".weight.u4sb");
-                int nu = cols >> 8;
-                int ncg = count <= 8 ? 1 : 2;
-                int cgTotal = (count + 7) >> 3;
-                int sets = (cgTotal + ncg - 1) / ncg;
-                if(!skipQuant) go("museP4Quant", nu, cgTotal, 32, 8, src, cols, musePacked, nu, ncg, count);
-                if(ncg == 1) {
-                    go("museP4Mul1", sets, ((out + 15) / 16 + 1) / 2, 32, 8, qPtr, dmPtr, musePacked, dst, out, nu, count);
-                } else if(out <= 512) {
-                    go("museP4Mul2s", sets, (out + 15) / 16, 32, 8, qPtr, dmPtr, musePacked, dst, out, nu, count);
-                } else {
-                    go("museP4Mul2", sets, ((out + 15) / 16 + 1) / 2, 32, 8, qPtr, dmPtr, musePacked, dst, out, nu, count);
-                }
+            if(museMatrix.count(name + ".weight.bricks")) {
+                if(!skipQuant) slice(src, cols, count);
+                build({{name, dst}}, count);
                 return;
             }
             if(count >= 6 && count <= 16 && !legacy && !amdCards && cudaLink().major >= 8 && !(cols & 31) &&
@@ -1769,11 +2098,15 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
         auto step = [&] {
             auto z = museWork[0], query = museWork[1], key = museWork[2], value = museWork[3], gate = museWork[4];
             if(proposing) {
+                auto normSlice = [&](uint64_t scale) {
+                    if(museHalf) go("museSliceNorm", n, 1, 32, width / 256, museInput, scale, musePacked, width / 256, museEps, z);
+                    else norm(museInput, scale, z);
+                };
                 for(int i = 0; i < 5; i++) {
                     std::string b = "draft.blk." + std::to_string(i) + ".";
                     auto prepare = [&](std::string side) {
-                        norm(museInput, matrix(b + side + "_norm"), z);
-                        multiply(b + side + "_conv_proj", z, museDelta, n);
+                        normSlice(matrix(b + side + "_norm"));
+                        multiply(b + side + "_conv_proj", z, museDelta, n, museHalf);
                         go("museFilter", (width + 255) / 256, n, 256, 1, z, museMatrix.at(b + side + "_conv_base"), museDelta, gate, width, 0);
                         pack(gate, width, n);
                     };
@@ -1782,42 +2115,65 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
                            1);
                     };
                     prepare("attn");
-                    multiply(b + "attn_q", gate, query, n);
-                    multiply(b + "attn_k", gate, key, n, true);
-                    multiply(b + "attn_v", gate, value, n, true);
-                    go("musePrepare", 32, n, 64, 1, query, matrix(b + "attn_q_norm"), none, none, musePos, 32, 4096, 2560, -500000.f, 1e-5f);
-                    go("musePrepare", 8, n, 64, 1, key, matrix(b + "attn_k_norm"), museDraftCache[i], value, musePos, 8, 1024, 2560, -500000.f,
-                       1e-5f);
-                    go("museAttend", 32, n, 32, 8, query, none, museDraftCache[i], musePos, 32, 8, 4096, 2560, 2048);
-                    pack(query, 4096, n);
-                    multiply(b + "attn_output", query, z, n);
+                    bool packed = museMatrix.count(b + "attn_q.weight.bricks") != 0;
+                    if(packed) {
+                        slice(gate, width, n);
+                        build({{b + "attn_q", query}, {b + "attn_k", key}, {b + "attn_v", value}}, n);
+                    } else {
+                        multiply(b + "attn_q", gate, query, n);
+                        multiply(b + "attn_k", gate, key, n, true);
+                        multiply(b + "attn_v", gate, value, n, true);
+                    }
+                    if(museHalf) {
+                        go("museReady", 40, n, 64, 1, query, matrix(b + "attn_q_norm"), key, matrix(b + "attn_k_norm"), value, museDraftCache[i], musePos, none, 32, 8,
+                           2560, -500000.f, 1e-5f);
+                        go("museGlance", 8, 8, 256, 1, query, museDraftCache[i], musePos, z, key, 2560, 2048);
+                        go("museGather", n * 2, 1, 32, 8, z, key, none, musePacked, n, 16);
+                        multiply(b + "attn_output", query, z, n, true);
+                    } else {
+                        go("musePrepare", 32, n, 64, 1, query, matrix(b + "attn_q_norm"), none, none, musePos, 32, 4096, 2560, -500000.f, 1e-5f);
+                        go("musePrepare", 8, n, 64, 1, key, matrix(b + "attn_k_norm"), museDraftCache[i], value, musePos, 8, 1024, 2560, -500000.f,
+                           1e-5f);
+                        go("museAttend", 32, n, 32, 8, query, none, museDraftCache[i], musePos, 32, 8, 4096, 2560, 2048);
+                        pack(query, 4096, n);
+                        multiply(b + "attn_output", query, z, n);
+                    }
                     finish("attn");
                     prepare("ffn");
-                    multiply(b + "ffn_up", gate, query, n);
-                    multiply(b + "ffn_gate", gate, key, n, true);
-                    go("museSwiglu", n * 19968 / 256, 1, 256, 1, query, key, n * 19968);
+                    if(packed) {
+                        slice(gate, width, n);
+                        build({{b + "ffn_gate", query}, {b + "ffn_up", query}}, n, true);
+                    } else {
+                        multiply(b + "ffn_up", gate, query, n);
+                        multiply(b + "ffn_gate", gate, key, n, true);
+                        go("museSwiglu", n * 19968 / 256, 1, 256, 1, query, key, n * 19968);
+                    }
                     pack(query, 19968, n);
                     multiply(b + "ffn_down", query, z, n);
                     finish("ffn");
                 }
-                norm(museInput, matrix("draft.output_norm"), z);
+                normSlice(matrix("draft.output_norm"));
                 pack(z, width, n);
-                multiply("output", z, museOutput, n);
+                if(museLean) go("museAim", n, 1, 256, 1, z, museLeanColumns, museAimPtr);
+                multiply("output", z, museOutput, n, museHalf);
                 multiply("draft.selector_hidden", z, key, n);
-                go("museShortlist", 15, 1, 256, 1, museOutput, (int)embed->dims[1], museChoices + 256, museChoices + 1280, museScale, museCap);
+                if(museLean) {
+                    go("museFinish", 48, 15, 256, 1, museOutput, (int)embed->dims[1], z, museMatrix.at("output.weight.bricks"), museLean, museAimPtr, museBids);
+                    go("museWinners", 15, 1, 256, 1, museBids, museChoices + 256, museChoices + 1280);
+                } else go("museShortlist", 15, 1, 256, 1, museOutput, (int)embed->dims[1], museChoices + 256, museChoices + 1280, museScale, museCap);
                 go("museChoose", 1, 1, 32, 16, museChoices + 256, museChoices + 1280, key, matrix("draft.selector_predecessor"),
                    matrix("draft.selector_successor"), museChoices);
+                go("museLinks", 15, 1, 32, 16, museChoices, museChoices + 256, museChoices + 1280, key, matrix("draft.selector_predecessor"),
+                   matrix("draft.selector_successor"), museLatticePtr);
                 return;
             }
-            bool useP4 = museMatrix.count("blk.0.attn_q.weight.u4") != 0;
-            int ncgN = n <= 8 ? 1 : 2;
-            int cgTotN = (n + 7) >> 3;
-            int padN = ((cgTotN + ncgN - 1) / ncgN) * ncgN * 8;
-            int wUnits = width >> 8;
+            bool bricks = museMatrix.count("blk.0.attn_q.weight.bricks") != 0;
+            uint64_t treeMasks = tree ? museTree + 128 : 0;
+            int units = width / 256;
             norm(museInput, none, museInput);
             if(width <= 12288) {
-                if(useP4)
-                    goShared(4 * width, "museP4RmsQuant", padN, 1, 256, 1, museInput, matrix("blk.0.attn_norm"), musePacked, width, wUnits, ncgN, n, museEps);
+                if(bricks)
+                    go("museSliceNorm", n, 1, 32, units, museInput, matrix("blk.0.attn_norm"), musePacked, units, museEps, none);
                 else
                     go("museRmsPack", n, 1, 256, 1, museInput, matrix("blk.0.attn_norm"), musePacked, museScalePtr, museSumPtr, width, museEps);
             }
@@ -1825,69 +2181,68 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
                 std::string b = "blk." + std::to_string(i) + ".";
                 if(width > 12288) {
                     norm(museInput, matrix(b + "attn_norm"), z);
-                    if(!useP4) pack(z, width, n);
+                    if(!bricks) pack(z, width, n);
                 }
-                if(useP4 && width <= 12288) {
-                    int sets = (cgTotN + ncgN - 1) / ncgN;
-                    int bQkvg = ((q + 15) / 16) / 2 + ((kv + 15) / 16) / 2 + ((kv + 15) / 16) / 2 + ((q + 15) / 16) / 2;
-                    go(ncgN == 1 ? "museP4Qkvg1" : "museP4Qkvg2", sets, bQkvg, 32, 8,
-                       museMatrix.at(b + "attn_q.weight.u4"), museMatrix.at(b + "attn_q.weight.u4sb"), query, q,
-                       museMatrix.at(b + "attn_k.weight.u4"), museMatrix.at(b + "attn_k.weight.u4sb"), key, kv,
-                       museMatrix.at(b + "attn_v.weight.u4"), museMatrix.at(b + "attn_v.weight.u4sb"), value, kv,
-                       museMatrix.at(b + "attn_gate.weight.u4"), museMatrix.at(b + "attn_gate.weight.u4sb"), gate, q,
-                       musePacked, wUnits, n);
+                if(bricks) {
+                    build({{b + "attn_q", query}, {b + "attn_k", key}, {b + "attn_v", value}, {b + "attn_gate", gate}}, n);
                 } else {
-                    multiply(b + "attn_q", z, query, n, useP4 && width <= 12288);
-                    multiply(b + "attn_k", z, key, n, useP4);
-                    multiply(b + "attn_v", z, value, n, useP4);
-                    multiply(b + "attn_gate", z, gate, n, useP4);
+                    multiply(b + "attn_q", z, query, n, bricks);
+                    multiply(b + "attn_k", z, key, n, bricks);
+                    multiply(b + "attn_v", z, value, n, bricks);
+                    multiply(b + "attn_gate", z, gate, n, bricks);
                 }
                 int window = museLocal[i] ? museWindow : contextLimit;
                 int span = std::min<int64_t>(contextLimit, int64_t(window) + chunk);
                 float theta = museLocal[i] ? museTheta : 0.f;
-                go("musePrepare", museHeads, n, 64, 1, query, matrix(b + "attn_q_norm"), none, none, musePos, museHeads, q, span, theta,
-                   museEps);
-                go("musePrepare", museGroups, n, 64, 1, key, matrix(b + "attn_k_norm"), museCache[i], value, musePos, museGroups, kv, span,
-                   theta, museEps);
-                go("museAttend", museHeads, n, 32, 8, query, gate, museCache[i], musePos, museHeads, museGroups, q, span, window);
-                if(!useP4) pack(query, q, n);
-                multiply(b + "attn_output", query, z, n);
+                if(museHalf) {
+                    int eights = (n + 7) / 8, pieces = n > 32 ? 2 : (distant ? 40 : 24) / eights;
+                    go("museReady", museHeads + museGroups, n, 64, 1, query, matrix(b + "attn_q_norm"), key, matrix(b + "attn_k_norm"), value, museCache[i], musePos,
+                       tree ? museTree : none, museHeads, museGroups, span, theta, museEps);
+                    void* args[] = {&query, &museCache[i], &musePos, tree ? &museTree : &none, &treeMasks, &z, &key, &n, &span, &window};
+                    start("museLook", pieces, eights, 256, 1, 0, args, 2);
+                    go("museGather", n * 2, 1, 32, 8, z, key, gate, musePacked, n, pieces);
+                } else if(tree) {
+                    go("museTreePrepare", museHeads, n, 64, 1, query, matrix(b + "attn_q_norm"), none, none, musePos, museTree, museHeads, q, span,
+                       theta, museEps);
+                    go("museTreePrepare", museGroups, n, 64, 1, key, matrix(b + "attn_k_norm"), museCache[i], value, musePos, museTree, museGroups,
+                       kv, span, theta, museEps);
+                    go("museTreeAttend", museHeads, n, 32, 8, query, gate, museCache[i], musePos, museTree, museTree + 128, museHeads, museGroups, q,
+                       span, window);
+                } else {
+                    go("musePrepare", museHeads, n, 64, 1, query, matrix(b + "attn_q_norm"), none, none, musePos, museHeads, q, span, theta,
+                       museEps);
+                    go("musePrepare", museGroups, n, 64, 1, key, matrix(b + "attn_k_norm"), museCache[i], value, musePos, museGroups, kv, span,
+                       theta, museEps);
+                    go("museAttend", museHeads, n, 32, 8, query, gate, museCache[i], musePos, museHeads, museGroups, q, span, window);
+                }
+                if(!bricks) pack(query, q, n);
+                multiply(b + "attn_output", query, z, n, museHalf);
                 if(width <= 12288) {
-                    if(useP4)
-                        goShared(4 * width, "museP4PostRmsQuant", padN, 1, 256, 1, z, matrix(b + "post_attention_norm"), museInput, matrix(b + "ffn_norm"),
-                                 musePacked, width, wUnits, ncgN, n, museEps);
+                    if(bricks)
+                        go("museSliceAdd", n, 1, 32, units, z, matrix(b + "post_attention_norm"), museInput, matrix(b + "ffn_norm"), musePacked, units, museEps);
                     else
                         goShared(4 * width, "musePostRmsPack", n, 1, 256, 1, z, matrix(b + "post_attention_norm"), museInput, matrix(b + "ffn_norm"),
                                  musePacked, museScalePtr, museSumPtr, width, museEps);
                 } else {
                     norm(z, matrix(b + "post_attention_norm"), museInput, true);
                     norm(museInput, matrix(b + "ffn_norm"), z);
-                    if(!useP4) pack(z, width, n);
+                    if(!bricks) pack(z, width, n);
                 }
                 int ff = findTensor(file, b + "ffn_up.weight")->dims[1];
-                if(useP4 && width <= 12288) {
-                    int sets = (cgTotN + ncgN - 1) / ncgN;
-                    go(ncgN == 1 ? "museP4UpGate1" : "museP4UpGate2", sets, (ff + 15) / 16, 32, 8,
-                       museMatrix.at(b + "ffn_up.weight.u4"), museMatrix.at(b + "ffn_up.weight.u4sb"),
-                       museMatrix.at(b + "ffn_gate.weight.u4"), museMatrix.at(b + "ffn_gate.weight.u4sb"),
-                       musePacked, query, ff, wUnits, n);
-                    go("museP4Quant", ff >> 8, cgTotN, 32, 8, query, ff, musePacked, ff >> 8, ncgN, n);
+                if(bricks) {
+                    build({{b + "ffn_gate", query}, {b + "ffn_up", query}}, n, true);
+                    slice(query, ff, n);
                 } else {
-                    multiply(b + "ffn_up", z, query, n, useP4 && width <= 12288);
-                    multiply(b + "ffn_gate", z, gate, n, useP4);
-                    if(useP4) {
-                        go("museP4SwigluQuant", ff >> 8, cgTotN, 32, 8, query, gate, ff, musePacked, ff >> 8, ncgN, n);
-                    } else {
-                        int groups = n * ff / 32;
-                        go("museSwigluPack", (groups + 7) / 8, 1, 32, 8, query, gate, musePacked, museScalePtr, museSumPtr, groups);
-                    }
+                    multiply(b + "ffn_up", z, query, n, bricks);
+                    multiply(b + "ffn_gate", z, gate, n, bricks);
+                    int groups = n * ff / 32;
+                    go("museSwigluPack", (groups + 7) / 8, 1, 32, 8, query, gate, musePacked, museScalePtr, museSumPtr, groups);
                 }
-                multiply(b + "ffn_down", query, z, n, useP4);
+                multiply(b + "ffn_down", query, z, n, bricks);
                 if(width <= 12288 && i + 1 < file.layers && !(museFlash && museTapIndex.count(i))) {
                     std::string next = "blk." + std::to_string(i + 1) + ".";
-                    if(useP4)
-                        goShared(4 * width, "museP4PostRmsQuant", padN, 1, 256, 1, z, matrix(b + "post_ffw_norm"), museInput, matrix(next + "attn_norm"),
-                                 musePacked, width, wUnits, ncgN, n, museEps);
+                    if(bricks)
+                        go("museSliceAdd", n, 1, 32, units, z, matrix(b + "post_ffw_norm"), museInput, matrix(next + "attn_norm"), musePacked, units, museEps);
                     else
                         goShared(4 * width, "musePostRmsPack", n, 1, 256, 1, z, matrix(b + "post_ffw_norm"), museInput, matrix(next + "attn_norm"),
                                  musePacked, museScalePtr, museSumPtr, width, museEps);
@@ -1897,8 +2252,8 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
                         go("museTap", (width + 255) / 256, n, 256, 1, museInput, museTaps, width, museTapIndex.at(i));
                     if(width <= 12288 && i + 1 < file.layers) {
                         std::string next = "blk." + std::to_string(i + 1) + ".";
-                        if(useP4)
-                            goShared(4 * width, "museP4RmsQuant", padN, 1, 256, 1, museInput, matrix(next + "attn_norm"), musePacked, width, wUnits, ncgN, n, museEps);
+                        if(bricks)
+                            go("museSliceNorm", n, 1, 32, units, museInput, matrix(next + "attn_norm"), musePacked, units, museEps, none);
                         else
                             go("museRmsPack", n, 1, 256, 1, museInput, matrix(next + "attn_norm"), musePacked, museScalePtr, museSumPtr, width, museEps);
                     }
@@ -1911,9 +2266,12 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
                 pack(gate, width, n);
                 for(int i = 0; i < 5; i++) {
                     std::string b = "draft.blk." + std::to_string(i) + ".";
-                    multiply(b + "attn_k", gate, key, n, useP4 && i > 0);
-                    multiply(b + "attn_v", gate, value, n, useP4);
-                    go("musePrepare", 8, n, 64, 1, key, matrix(b + "attn_k_norm"), museDraftCache[i], value, musePos, 8, 1024, 2560, -500000.f,
+                    multiply(b + "attn_k", gate, key, n, bricks && i > 0);
+                    multiply(b + "attn_v", gate, value, n, bricks);
+                    if(museHalf) go("museReady", 8, n, 64, 1, none, none, key, matrix(b + "attn_k_norm"), value, museDraftCache[i], musePos, tree ? museTree : none, 0, 8,
+                                    2560, -500000.f, 1e-5f);
+                    else if(tree) go("museTreePrepare", 8, n, 64, 1, key, matrix(b + "attn_k_norm"), museDraftCache[i], value, musePos, museTree, 8, 1024, 2560, -500000.f, 1e-5f);
+                    else go("musePrepare", 8, n, 64, 1, key, matrix(b + "attn_k_norm"), museDraftCache[i], value, musePos, 8, 1024, 2560, -500000.f,
                        1e-5f);
                 }
             }
@@ -1923,6 +2281,8 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
                 multiply("output", z, museOutput, outputs);
                 if(greedyVerify) {
                     go("museArgmax", outputs, 1, 256, 1, museOutput, (int)embed->dims[1], museChoices + 2048);
+                } else if(narrow) {
+                    go("museTop", outputs, 1, 512, 1, museOutput, (int)embed->dims[1], shortlist, museScale, museCap, museShort);
                 } else {
                     int totalLogits = (int)embed->dims[1] * outputs;
                     go("museSoftcap", (totalLogits + 255) / 256, 1, 256, 1, museOutput, totalLogits, museScale, museCap);
@@ -1930,7 +2290,7 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
             }
         };
         if(proposing && cudaLink().copyUp(museChoices, ids.data(), 4)) return {};
-        int graphId = greedyVerify ? 200 : proposing ? 100 : n;
+        int graphId = greedyVerify ? 200 : proposing ? 100 : n + (tree ? 1000 : 0) + (last ? 0 : 2000) + (narrow ? 10000 * shortlist : 0) + (everyRow ? 0 : 4000) + (distant ? 8000 : 0);
         bool capture = proposing || greedyVerify || n == 1 || (everyRow && n <= verifyLimit);
         if(!capture || !useGraphs || profile || graphless.count(graphId))
             step();
@@ -1939,7 +2299,7 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
             step();
         }
         int waitErr = waitStream();
-        if(waitErr || failed || (last && proposal == nullptr && cudaLink().copyDown(logits.data(), museOutput, 4 * logits.size()))) {
+        if(waitErr || failed || (last && proposal == nullptr && cudaLink().copyDown(logits.data(), narrow ? museShort : museOutput, 4 * logits.size()))) {
             problem = "Muse CUDA forward failed err=" + std::to_string(waitErr) + " " + launchProblem;
             reset();
             return {};
@@ -1968,6 +2328,37 @@ inline std::vector<int> GpuModel::musePropose(int anchor, int count) {
     forwardMuse(input, pos, &out);
     if(out.size() > (size_t)count) out.resize(count);
     return out;
+}
+
+// deja en museIds y museScores los 16 candidatos de cada fila y sus puntajes
+inline bool GpuModel::museLattice(int anchor) {
+    if(musePropose(anchor, 15).empty()) return false;
+    museIds.resize(15 * 16);
+    museScores.resize(15 * 256);
+    return cudaLink().copyDown(museIds.data(), museChoices + 256, 960) == 0 && cudaLink().copyDown(museScores.data(), museLatticePtr, 15360) == 0;
+}
+
+inline bool GpuModel::museKeep(const std::vector<int>& path) {
+    std::vector<int> ids, list = {(int)path.size()};
+    bool moved = false;
+    for(size_t i = 0; i < path.size(); i++){
+        ids.push_back(tokens[savedTokens[1] + path[i]]);
+        list.push_back(path[i]);
+        if(path[i] != (int)i) moved = true;
+    }
+    tokens.resize(savedTokens[1]);
+    tokens.insert(tokens.end(), ids.begin(), ids.end());
+    if(!moved) return true;
+    if(cudaLink().copyUp(museTree + 256, list.data(), 4 * list.size())) return false;
+    auto step = [&] {
+        for(unsigned i = 0; i < file.layers; i++){
+            int span = museLocal[i] ? std::min<int64_t>(contextLimit, int64_t(museWindow) + chunk) : contextLimit;
+            go("museKeepPath", museGroups, 1, 256, 1, museCache[i], musePos, museTree + 256, museHalf ? museGroups * 128 : museGroups * 256, span);
+        }
+        for(uint64_t cache : museDraftCache) go("museKeepPath", 8, 1, 256, 1, cache, musePos, museTree + 256, museHalf ? 1024 : 2048, 2560);
+    };
+    if(!replay(tokenGraphs[300], step)) step();
+    return waitStream() == 0 && !failed;
 }
 
 inline std::vector<int> museVerifyGreedy(GpuModel& g, const std::vector<int>& ids) {

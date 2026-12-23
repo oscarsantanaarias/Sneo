@@ -124,6 +124,7 @@ struct Brain {
         bool wantGpu = mode == "gpu" || (mode != "cpu" && useCuda());
         std::string arch;
         gpuLost = false;
+        bool museDraft = true;
         for(int attempt = 0; wantGpu && attempt < 2; attempt++){
             int alive = cudaLink().ready ? checkContext() : 0;
             if(alive != 0 && !reviveContext()){
@@ -177,6 +178,13 @@ struct Brain {
                 // SNEO_BLOCK_DRAFT=0 deja el borrador de un token por paso para comparar
                 const char* asked = std::getenv("SNEO_BLOCK_DRAFT");
                 if(!blob && !(asked && *asked == '0')) next->draftBlock = findOwnDraft(path, "dflash");
+                // muse solo usa el borrador que se llama igual que el modelo: dflash-Muse-X.gguf para Muse-X.gguf
+                std::filesystem::path own = std::filesystem::path(path).parent_path() / ("dflash-" + std::filesystem::path(path).filename().string());
+                std::string ownName = std::filesystem::path(path).filename().string();
+                if(museDraft && next->draftBlock.size() && ownName.rfind("Muse", 0) == 0 && std::filesystem::exists(own)){
+                    next->draftPath = own.string();
+                    next->museFlash = true;
+                }
             }
             next->relayLimit = std::max(2, std::min(33, std::max(draftLength, copyReach) + 1));
             next->graphRows = std::max(5, std::min(9, std::max(draftLength, copyReach) + 1));
@@ -208,6 +216,14 @@ struct Brain {
             gpuProblem = next->problem;
             arch = next->file.arch;
             std::cout << "the model did not load on the gpu: " << problem << std::endl;
+            // si con el borrador no cabe o el archivo no sirve, muse carga sin el como siempre
+            if(next->museFlash && museDraft && !next->pinLost && !stopLoading){
+                museDraft = false;
+                attempt--;
+                std::cout << "loading Muse again without its draft" << std::endl;
+                next.reset();
+                continue;
+            }
             bool pinLost = next->pinLost;
             next.reset();
             if(pinLost){

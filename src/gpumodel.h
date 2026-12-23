@@ -32,6 +32,7 @@ struct GpuMatrix {
     uint64_t stride = 0;
 };
 
+#include "losas.h"
 #include "gemma4.h"
 #include "hy4.h"
 #include "glm5.h"
@@ -416,6 +417,9 @@ struct GpuModel {
         std::vector<int> pendingPlace, cell, token, place;
     } flash;
     bool loadFlash(const std::string& path);
+    bool loadSlabs(const std::vector<std::pair<const TensorInfo*, uint64_t>>& stones);
+    // matrices del denso que estan en losas, por su lugar en la tarjeta
+    std::set<uint64_t> slabbed;
     void flashProject(const GpuMatrix& m, uint64_t input, uint64_t output, int n);
     void flashFlush();
     void flashMark(int first, const int* places, int n);
@@ -715,7 +719,7 @@ struct GpuModel {
     uint64_t wideRoom = 0;
     std::map<const GpuMatrix*, uint64_t> halved;
     bool fusedMix = true;
-    bool xPacked = false;
+    bool xPacked = false, xSliced = false;
     bool stagedSets = true;
     bool teams = true;
     bool growKv = true;
@@ -1514,7 +1518,9 @@ struct GpuModel {
         char halfText[8] = {};
         GetEnvironmentVariableA("SNEO_HALF_TILES", halfText, sizeof(halfText));
         halfTiles = file.arch == "qwen4exp" && !legacy && !amdCards && !voltaAttention && cudaLink().major >= 8 && hcRank % 64 == 0 && hcWidth % 512 == 0 && halfText[0] != '0';
-        if(!buildModule(sizes + quantKernelSource + modelKernelSource + (halfTiles ? halfTileSource : "") + (halfTiles && !draftBlock.empty() ? flashKernels() : "") + (voltaAttention ? voltaKernelSource : ""), module)){
+        bool slabs = dense && fine && !exact && !legacy && !amdCards && cudaLink().major >= 8 && !std::getenv("SNEO_NO_SLABS");
+        if(slabs) sizes = "#define SLABS 1\n#define ONLY_SLABS 1\n#define SLAB_JOIN 1\n" + sizes;
+        if(!buildModule(sizes + quantKernelSource + modelKernelSource + (halfTiles ? halfTileSource : "") + (halfTiles && !draftBlock.empty() ? flashKernels() : "") + (slabs ? slabSource : "") + (voltaAttention ? voltaKernelSource : ""), module)){
             problem = "kernel build failed: " + module.log;
             return false;
         }
@@ -1969,7 +1975,14 @@ struct GpuModel {
             std::cout << (fp4Tensor ? "prompt experts on the fp4 tensor cores" : "the fp4 tensor core kernels did not build, prompt experts stay on int8: " + fp4Log.substr(0, 300)) << std::endl;
         }
 
-        for(auto& w : wanted) denseBytes += (w.first->bytes + 255) / 256 * 256;
+        // las capas que quedan en ram y la salida (el borrador copia filas de ella) siguen en su orden
+        auto stone = [&](const TensorInfo& t) {
+            return slabs && t.layer >= 0 && t.type >= 12 && t.type <= 14 && t.dims[0] % 256 == 0 && t.dims[0] <= 32768 && t.dims[1] % 64 == 0;
+        };
+        auto weightRoom = [&](const TensorInfo& t) {
+            return stone(t) ? t.dims[1] / 16 * (t.dims[0] / 256) * slabHalf((int)t.type) : t.bytes;
+        };
+        for(auto& w : wanted) denseBytes += (weightRoom(*w.first) + 255) / 256 * 256;
 
         // un denso que no entra en la vram deja la mlp de sus ultimas capas en ram fijada y la gpu la lee de ahi por pcie
         // igual que los expertos fijados de los moe: entra en tarjetas chicas y escribe mas lento
@@ -2030,6 +2043,7 @@ struct GpuModel {
         }
         uint64_t used = 0, hostUsed = 0;
         std::vector<std::array<uint64_t, 4>> reads, denseHostReads;
+        std::vector<std::pair<const TensorInfo*, uint64_t>> stones;
         for(size_t i = 0; i < wanted.size(); i++){
             auto& w = wanted[i];
             uint64_t bytes = (w.first->bytes + 255) / 256 * 256;
@@ -2040,7 +2054,12 @@ struct GpuModel {
                 continue;
             }
             *w.second = arena + used;
-            reads.push_back({w.first->file, w.first->offset, w.first->bytes, arena + used});
+            bytes = (weightRoom(*w.first) + 255) / 256 * 256;
+            if(stone(*w.first)){
+                stones.push_back({w.first, arena + used});
+                slabbed.insert(arena + used);
+            }
+            else reads.push_back({w.first->file, w.first->offset, w.first->bytes, arena + used});
             used += bytes;
         }
         if(stopLoading){
@@ -2048,7 +2067,7 @@ struct GpuModel {
             return false;
         }
         loadSay("Reading the weights into video memory");
-        if(!fetchAll(reads)) return false;
+        if(!loadSlabs(stones) || !fetchAll(reads)) return false;
         reads.clear();
         if(!denseHostReads.empty()){
             loadSay("Copying the layers that do not fit to RAM");
@@ -2225,6 +2244,7 @@ struct GpuModel {
         shared = grab(T * hidden * 4);
         moeOut = grab(T * hidden * 8);
         splitScratch = grab(4ULL << 20);
+        if(slabbed.size()) gemmaBuffers.slices = grab((W + 7) / 8 * 8 * std::max({hidden, expertWidth, innerWidth}) * 6);
         if(halfTiles) hyperParts = grab(8 * 8 * 512 * 4);
         if(!hyperParts) halfTiles = false;
         bool blasWanted = useBlas && streamPrefill && !legacy && !dense && blasLink().ready;
@@ -3319,7 +3339,7 @@ struct GpuModel {
 
     bool halvedAll(std::initializer_list<const GpuMatrix*> list) const {
         for(const GpuMatrix* m : list){
-            if(!halved.count(m)) return false;
+            if(!halved.count(m) && !slabbed.count(m->data)) return false;
         }
         return true;
     }
@@ -3433,7 +3453,19 @@ struct GpuModel {
         return true;
     }
 
+    void slice(uint64_t input, int cols, int n) {
+        bool ready = xSliced && input == x;
+        xSliced = false;
+        if(ready) return;
+        go("museSliceRows", (unsigned int)(cols / 256), (unsigned int)((n + 7) / 8), 32, 8, input, gemmaBuffers.slices, cols / 256, n);
+    }
+
     void project(const GpuMatrix& m, uint64_t input, int slot, uint64_t output, int n) {
+        if(slabbed.count(m.data)){
+            slice(input, m.cols, n);
+            gemmaSlabs({{&m, output}}, n);
+            return;
+        }
         auto wide = halved.find(&m);
         if((m.type == 30 || m.type == 1) && !(wide != halved.end() && (uint64_t)n * m.cols * 2 <= wideRoom)){
             plain(m, input, m.cols, output, m.rows, n, 0);
@@ -3512,7 +3544,13 @@ struct GpuModel {
         go(tiled(m.type, n >= 128, e.values).c_str(), (unsigned int)((m.rows + rowTile(m.type, n >= 128, e.values) - 1) / rowTile(m.type, n >= 128, e.values)), (unsigned int)tiles, width == 128 ? 256 : 128, 1, (int)m.type, m.data, m.stride, none, none, none, none, none, a.values, a.scales, a.sums, e.values, e.scales, e.sums, output, m.rows, m.cols, n, tiles, none, none, none, tables);
     }
 
-    void projectMany(const std::vector<std::pair<const GpuMatrix*, uint64_t>>& list, uint64_t input, int slot, int n) {
+    void projectMany(std::vector<std::pair<const GpuMatrix*, uint64_t>> list, uint64_t input, int slot, int n) {
+        auto rest = std::stable_partition(list.begin(), list.end(), [&](const auto& m) { return slabbed.count(m.first->data) > 0; });
+        if(rest != list.begin()){
+            slice(input, list[0].first->cols, n);
+            gemmaSlabs({list.begin(), rest}, n);
+            list.erase(list.begin(), rest);
+        }
         std::vector<std::pair<const GpuMatrix*, uint64_t>> grouped, wide;
         int converted = 0;
         for(const auto& item : list){
@@ -3566,6 +3604,12 @@ struct GpuModel {
     }
 
     void mix(uint64_t norm, const GpuMatrix& down, const GpuMatrix& up, const GpuMatrix* inject, uint64_t R, int n, uint64_t out, uint64_t injected, uint64_t added = 0) {
+        if(slabbed.size() && out == x && hidden % 256 == 0){
+            go("slabJoin", (unsigned int)n, 1, 32, (unsigned int)(hidden / 256), R, added, norm, out, gemmaBuffers.slices, hidden / 256);
+            xSliced = true;
+            xPacked = false;
+            return;
+        }
         if(hcCount == 1 && dense && fine && fusedMix && hidden % 32 == 0 && out == x){
             PackedInput& a = packs[0];
             PackedInput b = residual ? fines[0] : PackedInput();
@@ -5837,6 +5881,12 @@ struct GpuModel {
             projectMany({{&gate, sharedGateOut}, {&up, sharedUpOut}}, x, 0, n);
             swigluPack(sharedGateOut, sharedUpOut, sharedHidden, n * expertWidth, 1);
             project(down, sharedHidden, 1, shared, n);
+            return;
+        }
+        if(slabbed.count(L.sharedGate.data) && slabbed.count(L.sharedUp.data) && slabbed.count(L.sharedDown.data) && L.sharedGate.type == L.sharedUp.type){
+            slice(x, hidden, n);
+            gemmaSlabs({{&L.sharedGate, sharedHidden}, {&L.sharedUp, sharedHidden}}, n, true);
+            project(L.sharedDown, sharedHidden, 1, shared, n);
             return;
         }
         pack(x, n * hidden, 0);

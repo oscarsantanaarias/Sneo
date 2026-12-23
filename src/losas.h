@@ -134,6 +134,30 @@ __device__ __forceinline__ void museLeave(const float* x,const float* after,floa
     museCarve(v,slices[(u64)(row>>3)*units+threadIdx.y],row&7);
 }
 extern "C" __global__ void __launch_bounds__(1024) museSliceNorm(const float* x,const float* before,MuseSlice* slices,int units,float eps,float* keep){museLeave<false>(x,0,0,before,slices,units,eps,keep);}
+#ifdef SLAB_JOIN
+// suma la salida de la parte anterior al residuo, lo normaliza y lo deja en rebanadas y tal cual en keep
+extern "C" __global__ void __launch_bounds__(1024) slabJoin(float* residual,const float* added,const float* before,float* keep,MuseSlice* slices,int units){
+    __shared__ float room[32];
+    int row=blockIdx.x,at=threadIdx.y*256+museSpot();
+    u64 from=(u64)row*units*256+at;
+    float v[8],w[8];
+    museEight(v,residual+from);
+    if(added){
+        museEight(w,added+from);
+        #pragma unroll
+        for(int i=0;i<8;i++) v[i]+=w[i];
+        *(float4*)(residual+from)=*(float4*)v;
+        *(float4*)(residual+from+4)=*(float4*)(v+4);
+    }
+    museEight(w,before+at);
+    float level=museLevel(v,room,units,1e-6f);
+    #pragma unroll
+    for(int i=0;i<8;i++) v[i]*=level*w[i];
+    *(float4*)(keep+from)=*(float4*)v;
+    *(float4*)(keep+from+4)=*(float4*)(v+4);
+    museCarve(v,slices[(u64)(row>>3)*units+threadIdx.y],row&7);
+}
+#endif
 extern "C" __global__ void __launch_bounds__(1024) museSliceAdd(const float* x,const float* after,float* residual,const float* before,MuseSlice* slices,int units,float eps){museLeave<true>(x,after,residual,before,slices,units,eps);}
 // las matrices que leen la misma entrada van en fila, until dice en que bloque acaba cada una
 struct MuseWall {

@@ -26,17 +26,36 @@ Not there yet: the desktop app, AMD cards, reading pictures, the Train view and 
 
 ## Speed
 
-Tokens per second on one RTX 3090 24 GB, with drafts on:
+Tokens per second on one RTX 3090 24 GB.
 
-| Model | Writing | Text |
-|---|---:|---|
-| Qwen4 35B-A3B UD-IQ3_S | 307 / 204 | HTML / prose |
-| Muse Glimmer 1.5 30B INT4-Q4_K | 225 | average of eight tasks |
-| Muse Glimmer 1.5 30B UD-Q5_K_M | 135 | average of four tasks |
-| Qwen3.8-Flash-Next IQ3_S (78 GB) | 124 | HTML |
-| NemoChonk Nano 95B-A7B UD-IQ3_XXS (41 GB) | 106 | short chats |
+**Work in progress:** we are still testing and optimizing each model, one at a time, so expect these numbers to keep improving.
 
-The Qwen rows use temperature 0 and the others temperature 1, and each model had its own test, so do not compare one row with another. Speed depends on the text and the PC. How each one was measured: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+These ran the same test: the same prompts, temperature 1, with the draft of each model when it has one.
+
+| Model | File | Code | Text | Reading |
+|---|---|---:|---:|---:|
+| Muse Glimmer 1.5 30B | INT4-Q4_K | 257 | 131 | 1,922 |
+| Qwen3.6 35B-A3B | Q4_K_M | 255 | 201 | 5,442 |
+| Qwen4 35B-A3B | UD-IQ3_S | 252 | 170 | 4,408 |
+| Gemma 4 26B | Q4_K_M | 201 | 165 | 4,088 |
+| Qwen3.5 4B | Q4_K_M | 199 | 201 | 6,194 |
+| Muse Glimmer 1.5 30B | UD-Q5_K_M | 190 | 92 | 987 |
+| Qwen4 35B-A3B | UD-Q6_K_XL, 50 GB | 185 | 126 | 1,530 |
+| Gemma 4 31B | Q4_K_M | 114 | 73 | 792 |
+| NemoChonk Nano 95B-A7B | UD-IQ3_XXS, 41 GB | 110 | 95 | 1,166 |
+| Qwen3.6 27B | Q4_K_M | 95 | 63 | 1,139 |
+| Qwen3.8 27B | Q4_K_M | 93 | 63 | 1,138 |
+
+These come from earlier tests of their own, so do not compare them with the table above:
+
+| Model | File | Code | Text | Reading |
+|---|---|---:|---:|---:|
+| Qwen3.8-Flash-Next | IQ3_S, 78 GB | 124 | not measured | 2,884 |
+| Hy4-flash (preview) | Q4_K_M, 157 GB | 60–75 | about 40 | 400–500 |
+| Inkling-2-Mini (preview) | UD-Q4_K_XL, 16 GB | about 75 | not measured | about 700 |
+| GLM-5.3-Flash Coder (preview) | IQ2_XXS, 47 GB | about 20 | not measured | about 300 |
+
+Speed depends on the text and the PC. How each one was measured: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## What it does
 

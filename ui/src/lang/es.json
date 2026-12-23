@@ -120,6 +120,8 @@
   "The server cut the answer. Try again.": "El servidor cortó la respuesta. Inténtalo de nuevo.",
   "Delete chat": "Borrar chat",
   "Chat history": "Historial de chats",
+  "Search conversations...": "Buscar conversaciones...",
+  "No conversation matches.": "Ninguna conversación coincide.",
   "New conversation": "Conversación nueva",
   "Projects": "Proyectos",
   "Conversations": "Conversaciones",

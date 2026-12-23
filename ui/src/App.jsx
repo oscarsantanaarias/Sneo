@@ -743,7 +743,7 @@ function App(){
   const [recipeBusy, setRecipeBusy] = useState('');
   const [recipePlan, setRecipePlan] = useState(null);
   const [modelDrive, setModelDrive] = useState('');
-  const [historyOpen, setHistoryOpen] = useState(false);
+  const [chatSearch, setChatSearch] = useState('');
   const [engineContext, setEngineContext] = useState(0);
   const [savedContext, setSavedContext] = useState(0);
   const [view, setView] = useState(() => {
@@ -2566,13 +2566,16 @@ function App(){
     }
   };
 
-  const toggleHistory = () => setHistoryOpen(open => !open);
+  const toggleHistory = () => {
+    setChatSearch('');
+    setPopover(open => open === 'history' ? null : 'history');
+  };
 
   const chatRow = (chat) => (
     <div key={chat.id} className={chat.id === activeChatId ? 'history-row active' : 'history-row'}>
       <button type="button" className="history-pick" title={chat.title} onClick={() => {
         selectChat(chat);
-        setHistoryOpen(false);
+        setPopover(null);
       }}>
         <span className="history-title">{!chat.title || chat.title === 'New chat' ? tr('New chat') : chat.title}</span>
         <span className="history-ago">{agoText(chat.updatedAt || chat.createdAt)}</span>
@@ -2584,42 +2587,50 @@ function App(){
   );
 
   const sortedChats = [...chats].sort((a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0));
-  const chatProjects = [...new Set(sortedChats.map(chat => chat.project).filter(Boolean))];
-  const looseChats = sortedChats.filter(chat => !chat.project);
+  const wantedChat = chatSearch.trim().toLowerCase();
+  const foundChats = sortedChats.filter(chat => `${chat.title || tr('New chat')} ${chat.project || ''}`.toLowerCase().includes(wantedChat));
+  const chatProjects = [...new Set(foundChats.map(chat => chat.project).filter(Boolean))];
+  const looseChats = foundChats.filter(chat => !chat.project);
 
-  const historyPanel = historyOpen && (
-    <aside className="history-panel" aria-label={tr('Chat history')}>
-      <button type="button" className="history-new" onClick={() => {
-        createChat();
-        setHistoryOpen(false);
-      }}>
-        <i className="fa-solid fa-plus"></i>
-        {tr('New conversation')}
-      </button>
+  const historyPanel = popover === 'history' && (
+    <div className="history-panel pop-anchor" role="dialog" aria-label={tr('Chat history')}>
+      <label className="history-search">
+        <i className="fa-solid fa-magnifying-glass"></i>
+        <input
+          autoFocus
+          value={chatSearch}
+          placeholder={tr('Search conversations...')}
+          onChange={e => setChatSearch(e.target.value)}
+          onKeyDown={e => {
+            if(e.key === 'Enter' && foundChats.length){
+              selectChat(foundChats[0]);
+              setPopover(null);
+            }
+          }}
+        />
+      </label>
 
       <div className="history-scroll">
-        {chatProjects.length > 0 && <div className="history-heading">{tr('Projects')}</div>}
         {chatProjects.map(name => (
           <div key={name} className="history-group">
             <div className="history-project">
               <i className="fa-regular fa-folder"></i>
               <span>{name}</span>
             </div>
-            {sortedChats.filter(chat => chat.project === name).map(chatRow)}
+            {foundChats.filter(chat => chat.project === name).map(chatRow)}
           </div>
         ))}
 
-        {looseChats.length > 0 && <div className="history-heading">{tr('Conversations')}</div>}
+        {looseChats.length > 0 && chatProjects.length > 0 && <div className="history-heading">{tr('Conversations')}</div>}
         {looseChats.map(chatRow)}
 
-        {!sortedChats.length && <div className="history-empty">{tr('No conversations yet.')}</div>}
+        {!foundChats.length && <div className="history-empty">{wantedChat ? tr('No conversation matches.') : tr('No conversations yet.')}</div>}
       </div>
-    </aside>
+    </div>
   );
 
   const chatPanel = (
     <section className="agent-panel">
-      {historyPanel}
       <div className="agent-main">
       <div className="panel-title">
         <div className="agent-head">
@@ -2629,9 +2640,9 @@ function App(){
             <span>• {tr('Online')}</span>
           </div>
         </div>
-        <span className="agent-status">{status}</span>
-        <div className="panel-tools">
-          <button type="button" className={historyOpen ? 'active' : ''} title={historyOpen ? tr('Hide chat history') : tr('Show chat history')} onClick={toggleHistory}>
+        <span className="agent-status" title={status}>{status}</span>
+        <div className="panel-tools pop-anchor">
+          <button type="button" className={popover === 'history' ? 'active' : ''} title={popover === 'history' ? tr('Hide chat history') : tr('Show chat history')} onClick={toggleHistory}>
             <i className="fa-solid fa-clock-rotate-left"></i>
           </button>
           <button type="button" title={tr('New conversation')} onClick={createChat}>
@@ -2639,6 +2650,7 @@ function App(){
           </button>
         </div>
       </div>
+      {historyPanel}
 
       <div
         className="messages"

@@ -566,11 +566,14 @@ textarea:focus {
   flex: 1;
   min-width: 0;
   display: grid;
+  position: relative;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: 60px 1fr auto;
   overflow: hidden;
 }
 
 .panel-tools {
+  flex: 0 0 auto;
   display: flex;
   gap: 6px;
 }
@@ -595,39 +598,52 @@ textarea:focus {
   border-color: var(--accent-line);
 }
 
-.history-panel {
-  flex: 0 0 250px;
-  min-width: 0;
+.history-panel.pop-anchor {
+  position: absolute;
+  top: 54px;
+  right: 12px;
+  z-index: 40;
+  width: min(420px, calc(100% - 24px));
+  max-height: min(520px, calc(100% - 74px));
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 12px 10px;
-  background: var(--bg-0);
-  border-right: 1px solid var(--border-soft);
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
 }
 
-.history-new {
+.history-search {
   display: flex;
   align-items: center;
   gap: 9px;
   padding: 8px 10px;
-  color: var(--text);
   background: var(--bg-2);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  font-family: inherit;
-  font-size: 13px;
-  text-align: left;
-  cursor: pointer;
 }
 
-.history-new:hover {
+.history-search:focus-within {
   border-color: var(--accent-line);
 }
 
-.history-new i {
+.history-search i {
   color: var(--text-faint);
   font-size: 11px;
+}
+
+.history-search input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  outline: 0;
+  font-family: inherit;
+  font-size: 13px;
 }
 
 .history-scroll {
@@ -751,12 +767,6 @@ textarea:focus {
   font-size: 12px;
 }
 
-@media (max-width: 900px) {
-  .history-panel {
-    flex-basis: 200px;
-  }
-}
-
 .panel-title {
   padding: 0 14px;
   border-bottom: 1px solid var(--border-soft);
@@ -805,6 +815,19 @@ textarea:focus {
 .agent-status {
   color: var(--ok);
   font-size: 11px;
+}
+
+.agent-head {
+  flex: 0 0 auto;
+}
+
+.agent-status {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .panel-title > button:last-child {

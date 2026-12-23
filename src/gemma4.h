@@ -59,6 +59,8 @@ struct GemmaBuffers {
     int* hostPlan = nullptr;
     uint64_t mappedRoutes = 0, mappedPlan = 0, plan = 0;
     int routeCap = 0;
+    // entradas en rebanadas cuando los pesos van en losas
+    uint64_t slices = 0;
     int ringTop = -1;
     bool saved[4] = {};
 };

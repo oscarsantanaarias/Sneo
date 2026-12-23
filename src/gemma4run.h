@@ -1,4 +1,5 @@
 #pragma once
+#include "losas.h"
 
 inline bool GpuModel::loadGemma(const std::string& path, int threads) {
     gemma = true;
@@ -81,7 +82,19 @@ inline bool GpuModel::loadGemma(const std::string& path, int threads) {
         + "\n#define IHEADS 0"
         + "\n#define EXACT_MIX 0"
         + "\n#define SILU_NORM 1\n";
-    if(!buildModule(sizes + quantKernelSource + modelKernelSource + gemmaKernelSource, module)){
+    // si todas las matrices son Q4_K, Q5_K o Q6_K y cuadran de 256 en 256 van en losas, los modelos con expertos siguen igual
+    bool slabs = !legacy && !amdCards && s.experts == 0 && s.hidden <= 8192 && !std::getenv("SNEO_NO_SLABS");
+    for(const TensorInfo& t : file.tensors){
+        if(t.type == 0) continue;
+        if(t.type < 12 || t.type > 14 || t.dims[0] % 256 != 0 || t.dims[1] % 64 != 0) slabs = false;
+        size_t at = t.name.find(".ffn_up.");
+        if(at == std::string::npos) continue;
+        const TensorInfo* gate = findTensor(file, t.name.substr(0, at) + ".ffn_gate.weight");
+        if(!gate || gate->type != t.type) slabs = false;
+    }
+    std::string source = sizes + quantKernelSource + modelKernelSource + gemmaKernelSource;
+    if(slabs) source += "#define SLABS 1\n#define ONLY_SLABS 1\n#define GATE(x) gemmaGeluOf(x)\n#define LEAST " + std::to_string(s.eps) + "f\n" + std::string(slabSource);
+    if(!buildModule(source, module)){
         problem = "kernel build failed: " + module.log;
         return false;
     }
@@ -249,7 +262,10 @@ inline bool GpuModel::loadGemma(const std::string& path, int threads) {
     if(!tablesOnGpu || cudaLink().copyUp(tablesOnGpu, blob.data(), blob.size()) != 0) return false;
     tables = {tablesOnGpu, tablesOnGpu + 2048, tablesOnGpu + 6144, tablesOnGpu + 14336, tablesOnGpu + 15360, tablesOnGpu + 17408, tablesOnGpu + 17536, tablesOnGpu + 17552};
 
-    for(auto& w : wanted) denseBytes += (w.first->bytes + 255) / 256 * 256;
+    auto weightBytes = [&](const TensorInfo* t) -> uint64_t {
+        return slabs && t->type != 0 ? t->dims[1] / 16 * (t->dims[0] / 256) * slabHalf(t->type) : t->bytes;
+    };
+    for(auto& w : wanted) denseBytes += (weightBytes(w.first) + 255) / 256 * 256;
     // el ayudante que adivina tokens va antes de medir el contexto para que su memoria no se la coma la cache
     ModelFile draftFile;
     bool withDraft = false;
@@ -273,7 +289,7 @@ inline bool GpuModel::loadGemma(const std::string& path, int threads) {
         C = (uint64_t)chunk;
         bufferBytes = C * d * 4 * 9 + C * (uint64_t)s.widest * 4 * 2 + C * (uint64_t)s.widestKv * 4 * 2 + C * (uint64_t)s.feedForward * 4 * 3
             + (s.experts > 0 ? C * E * (8 + 2 * W * 4 + W * 4 + d * 4) + C * d * 2 + C * E * W * 2 : 0)
-            + scratchBytes + (uint64_t)s.vocab * 4 + widestInput * C * 3;
+            + scratchBytes + (uint64_t)s.vocab * 4 + widestInput * C * (slabs ? 6 : 3);
         slidingBytes = 0;
         perToken = 0;
         for(const GemmaLayer& L : gemmaLayers){
@@ -306,9 +322,16 @@ inline bool GpuModel::loadGemma(const std::string& path, int threads) {
     uint64_t used = 0;
     std::vector<std::array<uint64_t, 4>> reads;
     for(auto& w : wanted){
+        const TensorInfo* t = w.first;
         *w.second = arena + used;
-        reads.push_back({w.first->file, w.first->offset, w.first->bytes, arena + used});
-        used += (w.first->bytes + 255) / 256 * 256;
+        if(slabs && t->type != 0){
+            auto wall = slabWall(maps[t->file].base + t->offset, t->type, (int)t->dims[0], (int)t->dims[1]);
+            if(cudaLink().copyUp(arena + used, wall.data(), wall.size()) != 0){
+                problem = "cannot copy " + t->name + " to the gpu";
+                return false;
+            }
+        } else reads.push_back({t->file, t->offset, t->bytes, arena + used});
+        used += (weightBytes(t) + 255) / 256 * 256;
     }
     if(!fetchAll(reads)) return false;
     for(GemmaLayer& L : gemmaLayers){
@@ -359,8 +382,10 @@ inline bool GpuModel::loadGemma(const std::string& path, int threads) {
             packed->capacity = capacity;
         }
     }
+    if(slabs) b.slices = grab(C * widestInput * 6);
     for(PackedInput* packed : {&packs[0], &fines[0]}){
-        int capacity = (int)(C * widestInput);
+        // con losas estas entradas solo las usa el ayudante
+        int capacity = (int)((slabs ? 4 : C) * widestInput);
         if(cudaLink().alloc(&packed->values, capacity) != 0 || cudaLink().alloc(&packed->scales, capacity / 8) != 0 || cudaLink().alloc(&packed->sums, capacity / 8) != 0){
             problem = "out of video memory for packed inputs";
             return false;
@@ -431,6 +456,28 @@ inline int GpuModel::gemmaSplits(const GemmaLayer& L, int n, int top) {
     return whole;
 }
 
+// multiplica la entrada que esta en rebanadas por varias matrices en losas, gated saca el producto de la compuerta y la subida
+inline void GpuModel::gemmaSlabs(std::vector<std::pair<const GpuMatrix*, uint64_t>> list, int count, bool gated) {
+    int kind = (int)list[0].first->type, units = list[0].first->cols / 256;
+    auto other = std::stable_partition(list.begin(), list.end(), [&](const auto& m) { return (int)m.first->type == kind; });
+    if(other != list.end()) gemmaSlabs({other, list.end()}, count, gated);
+    list.erase(other, list.end());
+    struct { uint64_t slabs[4] = {}, out[4] = {}; int rows[4] = {}, until[4] = {}; uint64_t lean = 0, aim = 0; } wall;
+    bool reading = count > 32;
+    int slices = reading ? 8 : std::min((count + 7) / 8, kind == 14 || count > 24 ? 2 : 3), blocks = 0;
+    for(size_t i = 0; i < list.size(); i++){
+        wall.slabs[i] = list[i].first->data;
+        wall.out[i] = list[i].second;
+        wall.rows[i] = list[i].first->rows;
+        if(!gated || !i) blocks += wall.rows[i] / (reading && gated ? 16 : 32);
+        wall.until[i] = blocks;
+    }
+    int crew = reading || slices > 2 ? 2 : gated ? 1 : kind == 12 ? 3 : kind == 13 ? 2 : 4;
+    std::string name = (reading ? "museRead" : "museSlab") + std::string(gated ? "Gated" : "") + std::to_string(kind);
+    if(!reading) name += "x" + std::to_string(slices);
+    go(name.c_str(), (unsigned int)((count + 8 * slices - 1) / (8 * slices)), (unsigned int)blocks, 32, (unsigned int)crew, wall, gemmaBuffers.slices, units, count);
+}
+
 inline void GpuModel::gemmaRun(int l, int n, int top) {
     GemmaShape& s = gemmaShape;
     GemmaBuffers& b = gemmaBuffers;
@@ -439,9 +486,17 @@ inline void GpuModel::gemmaRun(int l, int n, int top) {
     uint64_t none = 0;
     PackedInput& packed = packs[0];
 
-    go("gemmaRmsPack", (unsigned int)n, 1, 256, 1, b.x, L.attnNorm, b.xn, d, s.eps, packed.values, packed.scales, packed.sums);
-    if(L.value.data) projectMany({{&L.query, b.q}, {&L.key, b.k}, {&L.value, b.v}}, b.xn, 0, n);
-    else projectMany({{&L.query, b.q}, {&L.key, b.k}}, b.xn, 0, n);
+    int units = d / 256;
+    if(b.slices){
+        go("museSliceNorm", (unsigned int)n, 1, 32, (unsigned int)units, b.x, L.attnNorm, b.slices, units, s.eps, none);
+        std::vector<std::pair<const GpuMatrix*, uint64_t>> list = {{&L.query, b.q}, {&L.key, b.k}};
+        if(L.value.data) list.push_back({&L.value, b.v});
+        gemmaSlabs(list, n);
+    } else {
+        go("gemmaRmsPack", (unsigned int)n, 1, 256, 1, b.x, L.attnNorm, b.xn, d, s.eps, packed.values, packed.scales, packed.sums);
+        if(L.value.data) projectMany({{&L.query, b.q}, {&L.key, b.k}, {&L.value, b.v}}, b.xn, 0, n);
+        else projectMany({{&L.query, b.q}, {&L.key, b.k}}, b.xn, 0, n);
+    }
 
     int ring = L.sliding ? s.ring : 0;
     float base = L.sliding ? s.ropeBaseSliding : s.ropeBase;
@@ -463,6 +518,17 @@ inline void GpuModel::gemmaRun(int l, int n, int top) {
     else if(n <= 16 && gemmaFew) go(L.headSize == 256 ? "gemmaFew256" : "gemmaFew512", (unsigned int)L.kvHeads, (unsigned int)(n * splits), 256, 1, b.q, L.keys, L.values, b.positions, b.o, b.scratch, s.heads, L.kvHeads, ring, window, splits);
     else go(L.headSize == 256 ? "gemmaAttention256" : "gemmaAttention512", (unsigned int)L.kvHeads, (unsigned int)(tiles * splits), 256, 1, b.q, L.keys, L.values, b.positions, b.o, b.scratch, n, s.heads, L.kvHeads, ring, window, splits);
     if(splits > 1) go("gemmaMerge", (unsigned int)s.heads, (unsigned int)n, 256, 1, b.scratch, b.o, s.heads, L.headSize, splits);
+    if(b.slices){
+        auto slice = [&](uint64_t from, int cols) { go("museSliceRows", (unsigned int)(cols / 256), (unsigned int)((n + 7) / 8), 32, 8, from, b.slices, cols / 256, n); };
+        slice(b.o, L.query.rows);
+        gemmaSlabs({{&L.out, b.attn}}, n);
+        go("museSliceAdd", (unsigned int)n, 1, 32, (unsigned int)units, b.attn, L.postAttnNorm, b.x, L.ffnNorm, b.slices, units, s.eps);
+        gemmaSlabs({{&L.gate, b.hid}, {&L.up, b.hid}}, n, true);
+        slice(b.hid, s.feedForward);
+        gemmaSlabs({{&L.down, b.mlp}}, n);
+        go("gemmaRmsAdd", (unsigned int)n, 1, 256, 1, b.mlp, L.postFfnNorm, b.x, b.x, d, s.eps, L.outScale);
+        return;
+    }
     pack(b.o, n * L.query.rows, 0);
     project(L.out, b.o, 0, b.attn, n);
     go("gemmaAddRmsPack", (unsigned int)n, 1, 256, 1, b.attn, L.postAttnNorm, b.x, b.a, L.ffnNorm, b.xn, d, s.eps, packed.values, packed.scales, packed.sums);
@@ -578,16 +644,23 @@ inline bool GpuModel::gemmaChunk(const int* ids, const int* positions, int n, bo
         // con lista corta solo vuelven los mejores de cada fila con sus ids y la cpu no ordena todo el vocabulario
         int keep = shortlist > 0 ? shortlist : 0;
         PackedInput& packed = packs[0];
+        auto finish = [&](uint64_t from, uint64_t normed, uint64_t out, int rows) {
+            if(b.slices){
+                go("museSliceNorm", (unsigned int)rows, 1, 32, (unsigned int)(d / 256), from, b.outNorm, b.slices, d / 256, s.eps, normed);
+                gemmaSlabs({{&head, out}}, rows);
+                return;
+            }
+            go("gemmaRmsPack", (unsigned int)rows, 1, 256, 1, from, b.outNorm, normed, d, s.eps, packed.values, packed.scales, packed.sums);
+            project(head, normed, 0, out, rows);
+        };
         if(everyRow){
             int count = n * s.vocab;
-            go("gemmaRmsPack", (unsigned int)n, 1, 256, 1, b.x, b.outNorm, b.normed, d, s.eps, packed.values, packed.scales, packed.sums);
-            project(head, b.normed, 0, b.every, n);
+            finish(b.x, b.normed, b.every, n);
             go("gemmaCap", (unsigned int)((count + 255) / 256), 1, 256, 1, b.every, keep > 0 ? b.every : b.mappedEvery, count, s.softcap);
             if(keep > 0) go("shortRows", (unsigned int)n, 1, 512, 1, b.every, s.vocab, keep, b.mappedEvery);
             return;
         }
-        go("gemmaRmsPack", 1, 1, 256, 1, b.x + 4ULL * (n - 1) * d, b.outNorm, b.last, d, s.eps, packed.values, packed.scales, packed.sums);
-        project(head, b.last, 0, b.vocab, 1);
+        finish(b.x + 4ULL * (n - 1) * d, b.last, b.vocab, 1);
         go("gemmaCap", (unsigned int)((s.vocab + 255) / 256), 1, 256, 1, b.vocab, keep > 0 ? b.vocab : b.mappedLogits, s.vocab, s.softcap);
         if(keep > 0) go("shortRows", 1, 1, 512, 1, b.vocab, s.vocab, keep, b.mappedLogits);
     };

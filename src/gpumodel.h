@@ -1365,6 +1365,7 @@ struct GpuModel {
     void gemmaPack(uint64_t input, int count, PackedInput& packed);
     void gemmaExpertRows(const GpuMatrix& m, uint64_t expertBytes, int perToken, uint64_t input, PackedInput& packed, uint64_t output, int slots);
     int gemmaSplits(const GemmaLayer& L, int n, int top);
+    void gemmaSlabs(std::vector<std::pair<const GpuMatrix*, uint64_t>> list, int count, bool gated = false);
     void gemmaRun(int l, int n, int top);
     bool gemmaRounded = false;
     bool gemmaFew = true;

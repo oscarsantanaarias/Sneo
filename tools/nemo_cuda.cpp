@@ -3,9 +3,9 @@
 #include "../src/tokenizer.h"
 
 int main(int argc,char** argv){
-    if(argc!=2) return 2;
+    if(argc<2) return 2;
     auto gpu=std::make_unique<GpuModel>();
-    gpu->contextLimit=2048;
+    gpu->contextLimit=32768;
     Tokenizer tok;
     if(!gpu->load(argv[1],4) || !gpu->nemo || !tok.load(gpu->file,gpu->problem)){
         std::cerr<<gpu->problem<<std::endl;
@@ -34,8 +34,15 @@ int main(int argc,char** argv){
         }
         double ms=gpu->since(start);
         std::cout<<answer<<" ms "<<ms<<" traidos "<<nemo.misses<<" ya estaban "<<nemo.hits<<" espera "<<nemo.waitMs<<" in "<<input<<" out "<<count<<" prefill "<<input/std::chrono::duration<double>(first-start).count()<<" decode "<<std::min(count,limit-1)/std::chrono::duration<double>(Clock::now()-first).count()<<std::endl;
+        for(auto& s:nemo.spent) std::cout<<"pieza "<<s.first<<" "<<s.second.first/std::max(1,count)<<" ms por palabra, veces "<<s.second.second/std::max(1,count)<<std::endl;
+        nemo.spent.clear();
         return answer;
     };
+    if(argc>2){
+        std::ifstream in(argv[2],std::ios::binary);
+        run(std::string(std::istreambuf_iterator<char>(in),{}),120);
+        return 0;
+    }
     auto start=Clock::now();
     if(run("What is 7+5? Answer only with the number.",16).find("12")==std::string::npos) return 3;
     do{run("List ten European capitals and their countries.",96);}while(Clock::now()-start<std::chrono::seconds(30));

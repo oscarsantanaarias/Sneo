@@ -104,7 +104,7 @@ inline bool GpuModel::nemoKit(){
 #define EXACT_MIX 0
 #define SILU_NORM 1
 )";
-    return buildModule(source+quantKernelSource+modelKernelSource+museSource+nemoDraftSource,nemoRun->kit) && kernelFunction(nemoRun->kit,"museTop");
+    return buildModule(source+quantKernelSource+modelKernelSource+slabSource+museSource+nemoDraftSource,nemoRun->kit) && kernelFunction(nemoRun->kit,"museTop");
 }
 
 // de media precision a 4 bits: cada 32 pesos prueban varias escalas y se quedan con la que menos se equivoca

@@ -795,6 +795,340 @@ extern "C" __global__ void expertRows(int type, const u8* weights, u64 rowBytes,
     for(int step = 16; step > 0; step >>= 1) sum += __shfl_down_sync(0xffffffff, sum, step);
     if(threadIdx.x == 0) output[(u64)rows * slot + row] = sum;
 }
+
+__device__ __forceinline__ int table16(u32 t0, u32 t1, u32 t2, u32 t3, u32 nibbles) {
+    u32 x = nibbles | (nibbles >> 4);
+    u32 selector = ((x & 0xFFu) | ((x >> 8) & 0xFF00u)) & 0x7777u;
+    u32 lo = __byte_perm(t0, t1, selector);
+    u32 hi = __byte_perm(t2, t3, selector);
+    u32 mask = ((nibbles >> 3) & 0x01010101u) * 0xFFu;
+    return (int)((lo & ~mask) | (hi & mask));
+}
+
+__device__ __forceinline__ void unpackGroup(int type, const u8* block, int g, int* w, float& low, float& high, float& offset, const GridTables& t) {
+    offset = 0.0f;
+    if(type == 11){
+        float d = half(word(block + 108));
+        int halfIdx = g >> 2, l = g & 3, shift = 2 * l;
+        const u8* qp = block + 32 + 32 * halfIdx;
+        #pragma unroll
+        for(int i = 0; i < 8; i++){
+            u32 qv = (load32(qp + 4 * i) >> shift) & 0x03030303u;
+            u32 hbits = (load32(block + 4 * i) >> g) & 0x01010101u;
+            u32 sub = __vsub4(0x01010101u, hbits) * 4u;
+            w[i] = (int)__vsub4(qv, sub);
+        }
+        u32 a0 = load32(block + 96), a1 = load32(block + 100), a2 = load32(block + 104);
+        u32 uw = g < 2 ? ((a0 & 0x0f0f0f0fu) | ((a2 & 0x03030303u) << 4))
+               : g < 4 ? ((a1 & 0x0f0f0f0fu) | (((a2 >> 2) & 0x03030303u) << 4))
+               : g < 6 ? (((a0 >> 4) & 0x0f0f0f0fu) | (((a2 >> 4) & 0x03030303u) << 4))
+               : (((a1 >> 4) & 0x0f0f0f0fu) | (((a2 >> 6) & 0x03030303u) << 4));
+        int sshift = 16 * (g & 1);
+        low = d * (float)((int)((uw >> sshift) & 255u) - 32);
+        high = d * (float)((int)((uw >> (sshift + 8)) & 255u) - 32);
+        return;
+    }
+
+    if(type == 12 || type == 13){
+        float d = half(word(block));
+        float dmin = half(word(block + 2));
+        int sc, m;
+        scaleMin(g, block + 4, sc, m);
+        const u8* qs = (type == 12 ? block + 16 : block + 48) + 32 * (g / 2);
+        const u8* qh = block + 16;
+        int shift = (g & 1) * 4;
+        if(((u64)block & 15) == 0){
+            uint4 a = *(const uint4*)qs;
+            uint4 b = *(const uint4*)(qs + 16);
+            u32 bits[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            u32 top[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            if(type == 13){
+                uint4 c = *(const uint4*)qh;
+                uint4 e = *(const uint4*)(qh + 16);
+                top[0] = c.x;
+                top[1] = c.y;
+                top[2] = c.z;
+                top[3] = c.w;
+                top[4] = e.x;
+                top[5] = e.y;
+                top[6] = e.z;
+                top[7] = e.w;
+            }
+            #pragma unroll
+            for(int i = 0; i < 8; i++){
+                u32 v = (bits[i] >> shift) & 0x0F0F0F0Fu;
+                if(type == 13) v |= ((top[i] >> g) & 0x01010101u) << 4;
+                w[i] = (int)v;
+            }
+        } else {
+            #pragma unroll
+            for(int i = 0; i < 8; i++){
+                u32 v = (load32(qs + 4 * i) >> shift) & 0x0F0F0F0Fu;
+                if(type == 13) v |= ((load32(qh + 4 * i) >> g) & 0x01010101u) << 4;
+                w[i] = (int)v;
+            }
+        }
+        low = d * sc;
+        high = low;
+        offset = dmin * m;
+        return;
+    }
+
+    if(type == 14){
+        const u8* ql = block + 64 * (g / 4);
+        const u8* qh = block + 128 + 32 * (g / 4);
+        const i8* sc = (const i8*)(block + 192) + 8 * (g / 4);
+        float d = half(word(block + 208));
+        int k = g % 4;
+        const u8* lowBytes = ql + (k & 1) * 32;
+        int lowShift = (k >> 1) * 4;
+        if(((u64)block & 1) == 0){
+            const u32* lowWords = (const u32*)((u64)lowBytes & ~3ull);
+            const u32* highWords = (const u32*)((u64)qh & ~3ull);
+            int lowAlign = (int)((u64)lowBytes & 3) * 8;
+            int highAlign = (int)((u64)qh & 3) * 8;
+            u32 lw[9], hw[9];
+            #pragma unroll
+            for(int j = 0; j < 9; j++){
+                lw[j] = lowWords[j];
+                hw[j] = highWords[j];
+            }
+            #pragma unroll
+            for(int i = 0; i < 8; i++){
+                u32 lo = (__funnelshift_r(lw[i], lw[i + 1], lowAlign) >> lowShift) & 0x0F0F0F0Fu;
+                u32 hi = ((__funnelshift_r(hw[i], hw[i + 1], highAlign) >> (2 * k)) & 0x03030303u) << 4;
+                w[i] = (int)__vsub4(lo | hi, 0x20202020u);
+            }
+        } else {
+            #pragma unroll
+            for(int i = 0; i < 8; i++){
+                u32 lo = (load32(lowBytes + 4 * i) >> lowShift) & 0x0F0F0F0Fu;
+                u32 hi = ((load32(qh + 4 * i) >> (2 * k)) & 0x03030303u) << 4;
+                w[i] = (int)__vsub4(lo | hi, 0x20202020u);
+            }
+        }
+        low = d * (float)sc[2 * k];
+        high = d * (float)sc[2 * k + 1];
+        return;
+    }
+
+    if(type == 39){
+        #pragma unroll
+        for(int i = 0; i < 4; i++){
+            u32 raw = load32(block + 1 + 4 * i);
+            w[i] = fp4Bytes(raw & 0x0F0F0F0Fu);
+            w[i + 4] = fp4Bytes((raw >> 4) & 0x0F0F0F0Fu);
+        }
+        low = mxScale(block[0]);
+        high = low;
+        return;
+    }
+
+    // nvfp4 tiene dos escalas por grupo de 32: low para los primeros 16 y high para los otros 16
+    if(type == 40){
+        #pragma unroll
+        for(int s = 0; s < 2; s++){
+            const u8* qs = block + 4 + 8 * (2 * g + s);
+            u32 a = load32(qs), b = load32(qs + 4);
+            w[4 * s] = fp4Bytes(a & 0x0F0F0F0Fu);
+            w[4 * s + 1] = fp4Bytes(b & 0x0F0F0F0Fu);
+            w[4 * s + 2] = fp4Bytes((a >> 4) & 0x0F0F0F0Fu);
+            w[4 * s + 3] = fp4Bytes((b >> 4) & 0x0F0F0F0Fu);
+        }
+        low = nvScale(block[2 * g]);
+        high = nvScale(block[2 * g + 1]);
+        return;
+    }
+
+    if(type == 20 || type == 23){
+        float d = half(word(block));
+        const u8* qs = type == 20 ? block + 2 : block + 8 + 16 * g;
+        if(type == 23){
+            int lo = (block[4 + g / 2] >> (4 * (g % 2))) & 15;
+            int hi = (word(block + 2) >> (2 * g)) & 3;
+            d *= (float)((lo | (hi << 4)) - 32);
+        }
+        u32 raw[4];
+        if(((u64)qs & 3) == 0){
+            #pragma unroll
+            for(int i = 0; i < 4; i++) raw[i] = ((const u32*)qs)[i];
+        } else if(((u64)qs & 1) == 0){
+            const u32* words = (const u32*)((u64)qs & ~3ull);
+            u32 ww[5];
+            #pragma unroll
+            for(int j = 0; j < 5; j++) ww[j] = words[j];
+            #pragma unroll
+            for(int i = 0; i < 4; i++) raw[i] = __funnelshift_r(ww[i], ww[i + 1], 16);
+        } else {
+            #pragma unroll
+            for(int i = 0; i < 4; i++) raw[i] = load32(qs + 4 * i);
+        }
+        const u32* table = (const u32*)t.iq4nl;
+        u32 t0 = __ldg(table), t1 = __ldg(table + 1), t2 = __ldg(table + 2), t3 = __ldg(table + 3);
+        #pragma unroll
+        for(int i = 0; i < 4; i++){
+            w[i] = table16(t0, t1, t2, t3, raw[i] & 0x0F0F0F0Fu);
+            w[i + 4] = table16(t0, t1, t2, t3, (raw[i] >> 4) & 0x0F0F0F0Fu);
+        }
+        low = d;
+        high = d;
+        return;
+    }
+
+    if(type == 42){
+        float d = half(word(block));
+        const u8* qs = block + 2 + 8 * g;
+        #pragma unroll
+        for(int i = 0; i < 8; i++){
+            u32 b = qs[i];
+            u32 v = (b & 3) | (((b >> 2) & 3) << 8) | (((b >> 4) & 3) << 16) | (((b >> 6) & 3) << 24);
+            w[i] = (int)__vsub4(v, 0x01010101u);
+        }
+        low = d;
+        high = d;
+        return;
+    }
+
+    if(type == 16){
+        float d = half(word(block));
+        const u8* qs = block + 2 + 8 * g;
+        u32 aux = load32(qs + 4);
+        float dl = d * (0.5f + (float)(aux >> 28)) * 0.25f;
+        #pragma unroll
+        for(int l = 0; l < 4; l++){
+            u64 grid = __ldg(t.iq2xxs + qs[l]);
+            u32 signs = __ldg(t.signs + ((aux >> (7 * l)) & 127));
+            w[2 * l] = signed4((u32)grid, signs);
+            w[2 * l + 1] = signed4((u32)(grid >> 32), signs >> 4);
+        }
+        low = dl;
+        high = dl;
+        return;
+    }
+
+    if(type == 17 || type == 22){
+        float d = half(word(block));
+        u8 scale = type == 17 ? block[66 + g] : block[74 + g];
+        #pragma unroll
+        for(int l = 0; l < 4; l++){
+            u64 grid;
+            u32 signs;
+            if(type == 17){
+                u16 code = word(block + 2 + 8 * g + 2 * l);
+                grid = __ldg(t.iq2xs + (code & 511));
+                signs = __ldg(t.signs + (code >> 9));
+            } else {
+                int index = block[2 + 4 * g + l] | ((block[66 + g] << (8 - 2 * l)) & 0x300);
+                grid = __ldg(t.iq2s + index);
+                signs = block[34 + 4 * g + l];
+            }
+            w[2 * l] = signed4((u32)grid, signs);
+            w[2 * l + 1] = signed4((u32)(grid >> 32), signs >> 4);
+        }
+        low = d * 0.25f * (0.5f + (float)(scale & 15));
+        high = d * 0.25f * (0.5f + (float)(scale >> 4));
+        return;
+    }
+
+    if(type == 18){
+        float d = half(word(block));
+        const u8* qs = block + 2 + 8 * g;
+        u32 aux = load32(block + 66 + 4 * g);
+        float dl = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+        #pragma unroll
+        for(int l = 0; l < 4; l++){
+            u32 signs = __ldg(t.signs + ((aux >> (7 * l)) & 127));
+            w[2 * l] = signed4(__ldg(t.iq3xxs + qs[2 * l]), signs);
+            w[2 * l + 1] = signed4(__ldg(t.iq3xxs + qs[2 * l + 1]), signs >> 4);
+        }
+        low = dl;
+        high = dl;
+        return;
+    }
+
+    if(type == 21){
+        float d = half(word(block));
+        const u8* qs = block + 2 + 8 * g;
+        u8 qh = block[66 + g];
+        const u8* signs = block + 74 + 4 * g;
+        float dl = d * (float)(1 + 2 * ((block[106 + g / 2] >> (4 * (g % 2))) & 15));
+        #pragma unroll
+        for(int l = 0; l < 4; l++){
+            u32 first = __ldg(t.iq3s + (qs[2 * l] | ((qh << (8 - 2 * l)) & 256)));
+            u32 second = __ldg(t.iq3s + (qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)));
+            w[2 * l] = signed4(first, signs[l]);
+            w[2 * l + 1] = signed4(second, (u32)signs[l] >> 4);
+        }
+        low = dl;
+        high = dl;
+        return;
+    }
+
+    // iq1_m sale entero exacto porque la tabla va por 8 y el corrimiento de un octavo es sumar o restar 1
+    if(type == 29){
+        u16 bits = (u16)((word(block + 48) >> 12) | ((word(block + 50) >> 8) & 0x00F0) | ((word(block + 52) >> 4) & 0x0F00) | (word(block + 54) & 0xF000));
+        float d = half(bits) * 0.125f;
+        int sc = word(block + 48 + 2 * (g / 2)) >> (6 * (g % 2));
+        #pragma unroll
+        for(int l = 0; l < 4; l++){
+            int h = block[32 + 2 * g + l / 2] >> (4 * (l % 2));
+            u64 grid = __ldg(t.iq1s + (block[4 * g + l] | ((h & 7) << 8)));
+            u32 drop = h & 8 ? 0x01010101u : 0xFFFFFFFFu;
+            w[2 * l] = (int)__vsub4((u32)grid, drop);
+            w[2 * l + 1] = (int)__vsub4((u32)(grid >> 32), drop);
+        }
+        low = d * (float)(2 * (sc & 7) + 1);
+        high = d * (float)(2 * ((sc >> 3) & 7) + 1);
+        return;
+    }
+
+    if(type == 19){
+        u16 qh = word(block + 34 + 2 * g);
+        u32 drop = qh & 0x8000 ? 0x01010101u : 0xFFFFFFFFu;
+        #pragma unroll
+        for(int l = 0; l < 4; l++){
+            u64 grid = __ldg(t.iq1s + (block[2 + 4 * g + l] | (((qh >> (3 * l)) & 7) << 8)));
+            w[2 * l] = (int)__vsub4((u32)grid, drop);
+            w[2 * l + 1] = (int)__vsub4((u32)(grid >> 32), drop);
+        }
+        low = half(word(block)) * 0.125f * (float)(2 * ((qh >> 12) & 7) + 1);
+        high = low;
+        return;
+    }
+
+    if(type == 8){
+        float d = half(word(block));
+        #pragma unroll
+        for(int i = 0; i < 8; i++) w[i] = (int)load32(block + 2 + 4 * i);
+        low = d;
+        high = d;
+        return;
+    }
+
+    if(type == 7){
+        float d = half(word(block));
+        u32 qh = load32(block + 4);
+        #pragma unroll
+        for(int i = 0; i < 4; i++){
+            u32 raw = load32(block + 8 + 4 * i);
+            u32 lowBits = (qh >> (4 * i)) & 15;
+            u32 highBits = (qh >> (16 + 4 * i)) & 15;
+            u32 lowTop = ((lowBits & 1) << 4) | ((lowBits & 2) << 11) | ((lowBits & 4) << 18) | ((lowBits & 8) << 25);
+            u32 highTop = ((highBits & 1) << 4) | ((highBits & 2) << 11) | ((highBits & 4) << 18) | ((highBits & 8) << 25);
+            w[i] = (int)((raw & 0x0F0F0F0Fu) | lowTop);
+            w[i + 4] = (int)(((raw >> 4) & 0x0F0F0F0Fu) | highTop);
+        }
+        low = d;
+        high = d;
+        offset = -half(word(block + 2));
+        return;
+    }
+
+    #pragma unroll
+    for(int i = 0; i < 8; i++) w[i] = 0;
+    low = 0.0f;
+    high = 0.0f;
+}
 )";
 
 inline bool launchRows(KernelModule& module, int type, uint64_t weights, uint64_t rowBytes, uint64_t input, uint64_t output, int rows, int cols, GridTables& tables) {

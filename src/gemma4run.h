@@ -335,45 +335,7 @@ inline bool GpuModel::loadGemma(const std::string& path, int threads) {
         else reads.push_back({t->file, t->offset, t->bytes, arena + used});
         used += (weightBytes(t) + 255) / 256 * 256;
     }
-    // las matrices en losas se leen por grupos de medio giga y mientras se lee uno se ordenan y suben los anteriores
-    uint64_t stoneBytes = 0, stoneDone = 0;
-    for(auto& m : stones) stoneBytes += m.first->bytes;
-    std::deque<std::future<bool>> going;
-    for(size_t from = 0; from < stones.size();){
-        size_t to = from;
-        uint64_t size = 0;
-        while(to < stones.size() && (to == from || size + stones[to].first->bytes <= 512ULL << 20)) size += stones[to++].first->bytes;
-        std::shared_ptr<uint8_t[]> raw(new uint8_t[size]);
-        std::vector<std::array<uint64_t, 4>> group;
-        uint64_t at = 0;
-        for(size_t i = from; i < to; i++){
-            const TensorInfo* t = stones[i].first;
-            group.push_back({t->file, t->offset, t->bytes, (uint64_t)(raw.get() + at)});
-            at += t->bytes;
-        }
-        bool fine = fetchAll(group, true, nullptr, stoneDone, stoneBytes);
-        if(fine) going.push_back(std::async(std::launch::async, [&stones, raw, from, to]{
-            cudaLink().setCurrent(cudaLink().context);
-            uint64_t at = 0;
-            for(size_t i = from; i < to; i++){
-                const TensorInfo* t = stones[i].first;
-                auto wall = slabWall(raw.get() + at, t->type, (int)t->dims[0], (int)t->dims[1]);
-                if(cudaLink().copyUp(stones[i].second, wall.data(), wall.size()) != 0) return false;
-                at += t->bytes;
-            }
-            return true;
-        }));
-        stoneDone += size;
-        from = to;
-        while(!going.empty() && (!fine || going.size() > 2 || from == stones.size())){
-            if(!going.front().get()){
-                if(problem.empty()) problem = "cannot copy the weights to the gpu";
-                fine = false;
-            }
-            going.pop_front();
-        }
-        if(!fine) return false;
-    }
+    if(!loadSlabs(stones)) return false;
     if(!fetchAll(reads)) return false;
     for(GemmaLayer& L : gemmaLayers){
         if(!L.sliding) L.ropeFactors = ropeFactors;
@@ -497,6 +459,50 @@ inline int GpuModel::gemmaSplits(const GemmaLayer& L, int n, int top) {
     int whole = 1;
     while(whole * 2 <= splits) whole *= 2;
     return whole;
+}
+
+// lee las matrices que van en losas y las sube ya ordenadas, stones trae cada una con su lugar en la tarjeta
+inline bool GpuModel::loadSlabs(const std::vector<std::pair<const TensorInfo*, uint64_t>>& stones) {
+    // las matrices en losas se leen por grupos de medio giga y mientras se lee uno se ordenan y suben los anteriores
+    uint64_t stoneBytes = 0, stoneDone = 0;
+    for(auto& m : stones) stoneBytes += m.first->bytes;
+    std::deque<std::future<bool>> going;
+    for(size_t from = 0; from < stones.size();){
+        size_t to = from;
+        uint64_t size = 0;
+        while(to < stones.size() && (to == from || size + stones[to].first->bytes <= 512ULL << 20)) size += stones[to++].first->bytes;
+        std::shared_ptr<uint8_t[]> raw(new uint8_t[size]);
+        std::vector<std::array<uint64_t, 4>> group;
+        uint64_t at = 0;
+        for(size_t i = from; i < to; i++){
+            const TensorInfo* t = stones[i].first;
+            group.push_back({t->file, t->offset, t->bytes, (uint64_t)(raw.get() + at)});
+            at += t->bytes;
+        }
+        bool fine = fetchAll(group, true, nullptr, stoneDone, stoneBytes);
+        if(fine) going.push_back(std::async(std::launch::async, [&stones, raw, from, to]{
+            cudaLink().setCurrent(cudaLink().context);
+            uint64_t at = 0;
+            for(size_t i = from; i < to; i++){
+                const TensorInfo* t = stones[i].first;
+                auto wall = slabWall(raw.get() + at, t->type, (int)t->dims[0], (int)t->dims[1]);
+                if(cudaLink().copyUp(stones[i].second, wall.data(), wall.size()) != 0) return false;
+                at += t->bytes;
+            }
+            return true;
+        }));
+        stoneDone += size;
+        from = to;
+        while(!going.empty() && (!fine || going.size() > 2 || from == stones.size())){
+            if(!going.front().get()){
+                if(problem.empty()) problem = "cannot copy the weights to the gpu";
+                fine = false;
+            }
+            going.pop_front();
+        }
+        if(!fine) return false;
+    }
+    return true;
 }
 
 // multiplica la entrada que esta en rebanadas por varias matrices en losas, gated saca el producto de la compuerta y la subida

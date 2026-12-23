@@ -1,5 +1,6 @@
 #pragma once
 #include "losas.h"
+#include <future>
 
 inline bool GpuModel::loadGemma(const std::string& path, int threads) {
     gemma = true;
@@ -93,7 +94,8 @@ inline bool GpuModel::loadGemma(const std::string& path, int threads) {
         if(!gate || gate->type != t.type) slabs = false;
     }
     std::string source = sizes + quantKernelSource + modelKernelSource + gemmaKernelSource;
-    if(slabs) source += "#define SLABS 1\n#define ONLY_SLABS 1\n#define GATE(x) gemmaGeluOf(x)\n#define LEAST " + std::to_string(s.eps) + "f\n" + std::string(slabSource);
+    // las marcas van al principio: con eso cada gemma guarda sus programas aparte y cambiar de una a otra no los borra
+    if(slabs) source = "#define SLABS 1\n#define ONLY_SLABS 1\n#define GATE(x) gemmaGeluOf(x)\n#define LEAST " + std::to_string(s.eps) + "f\n" + source + slabSource;
     if(!buildModule(source, module)){
         problem = "kernel build failed: " + module.log;
         return false;
@@ -321,17 +323,52 @@ inline bool GpuModel::loadGemma(const std::string& path, int threads) {
     if(!arena) return false;
     uint64_t used = 0;
     std::vector<std::array<uint64_t, 4>> reads;
+    std::vector<std::pair<const TensorInfo*, uint64_t>> stones;
     for(auto& w : wanted){
         const TensorInfo* t = w.first;
         *w.second = arena + used;
-        if(slabs && t->type != 0){
-            auto wall = slabWall(maps[t->file].base + t->offset, t->type, (int)t->dims[0], (int)t->dims[1]);
-            if(cudaLink().copyUp(arena + used, wall.data(), wall.size()) != 0){
-                problem = "cannot copy " + t->name + " to the gpu";
-                return false;
-            }
-        } else reads.push_back({t->file, t->offset, t->bytes, arena + used});
+        if(slabs && t->type != 0) stones.push_back({t, arena + used});
+        else reads.push_back({t->file, t->offset, t->bytes, arena + used});
         used += (weightBytes(t) + 255) / 256 * 256;
+    }
+    // las matrices en losas se leen por grupos de medio giga y mientras se lee uno se ordenan y suben los anteriores
+    uint64_t stoneBytes = 0, stoneDone = 0;
+    for(auto& m : stones) stoneBytes += m.first->bytes;
+    std::deque<std::future<bool>> going;
+    for(size_t from = 0; from < stones.size();){
+        size_t to = from;
+        uint64_t size = 0;
+        while(to < stones.size() && (to == from || size + stones[to].first->bytes <= 512ULL << 20)) size += stones[to++].first->bytes;
+        std::shared_ptr<uint8_t[]> raw(new uint8_t[size]);
+        std::vector<std::array<uint64_t, 4>> group;
+        uint64_t at = 0;
+        for(size_t i = from; i < to; i++){
+            const TensorInfo* t = stones[i].first;
+            group.push_back({t->file, t->offset, t->bytes, (uint64_t)(raw.get() + at)});
+            at += t->bytes;
+        }
+        bool fine = fetchAll(group, true, nullptr, stoneDone, stoneBytes);
+        if(fine) going.push_back(std::async(std::launch::async, [&stones, raw, from, to]{
+            cudaLink().setCurrent(cudaLink().context);
+            uint64_t at = 0;
+            for(size_t i = from; i < to; i++){
+                const TensorInfo* t = stones[i].first;
+                auto wall = slabWall(raw.get() + at, t->type, (int)t->dims[0], (int)t->dims[1]);
+                if(cudaLink().copyUp(stones[i].second, wall.data(), wall.size()) != 0) return false;
+                at += t->bytes;
+            }
+            return true;
+        }));
+        stoneDone += size;
+        from = to;
+        while(!going.empty() && (!fine || going.size() > 2 || from == stones.size())){
+            if(!going.front().get()){
+                if(problem.empty()) problem = "cannot copy the weights to the gpu";
+                fine = false;
+            }
+            going.pop_front();
+        }
+        if(!fine) return false;
     }
     if(!fetchAll(reads)) return false;
     for(GemmaLayer& L : gemmaLayers){
@@ -475,7 +512,9 @@ inline void GpuModel::gemmaSlabs(std::vector<std::pair<const GpuMatrix*, uint64_
     int crew = reading || slices > 2 ? 2 : gated ? 1 : kind == 12 ? 3 : kind == 13 ? 2 : 4;
     std::string name = (reading ? "museRead" : "museSlab") + std::string(gated ? "Gated" : "") + std::to_string(kind);
     if(!reading) name += "x" + std::to_string(slices);
-    go(name.c_str(), (unsigned int)((count + 8 * slices - 1) / (8 * slices)), (unsigned int)blocks, 32, (unsigned int)crew, wall, gemmaBuffers.slices, units, count);
+    unsigned int wide = (unsigned int)((count + 8 * slices - 1) / (8 * slices)), tall = (unsigned int)blocks;
+    if(reading) std::swap(wide, tall);
+    go(name.c_str(), wide, tall, 32, (unsigned int)crew, wall, gemmaBuffers.slices, units, count);
 }
 
 inline void GpuModel::gemmaRun(int l, int n, int top) {
@@ -510,7 +549,7 @@ inline void GpuModel::gemmaRun(int l, int n, int top) {
     // prompt con nucleos tensoriales: 64 filas por bloque, 32 tokens en las de ventana y 8 en las completas
     if(n > 16 && gemmaFlash && !legacy && !amdCards && cudaLink().funcAttribute){
         bool narrow = L.headSize == 256;
-        unsigned int bytes = narrow ? 67968 : 100000;
+        unsigned int bytes = narrow ? 34048 : 83104;
         int per = narrow ? 32 : 8;
         goShared(bytes, narrow ? "gemmaFlash256" : "gemmaFlash512", (unsigned int)L.kvHeads, (unsigned int)((n + per - 1) / per), narrow ? 128 : 256, 1, b.q, L.keys, L.values, b.positions, b.o, n, s.heads, L.kvHeads, ring, window);
         splits = 1;

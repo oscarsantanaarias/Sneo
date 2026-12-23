@@ -932,7 +932,7 @@ struct GpuModel {
         if(profile) cudaQueue().eventRecord(marks[markUsed++].second.second, stream);
     }
 
-    bool fetchAll(const std::vector<std::array<uint64_t, 4>>& wanted, bool toHost = false, void* context = nullptr) {
+    bool fetchAll(const std::vector<std::array<uint64_t, 4>>& wanted, bool toHost = false, void* context = nullptr, uint64_t before = 0, uint64_t whole = 0) {
         const uint64_t piece = 16ULL << 20;
         std::vector<std::array<uint64_t, 4>> list;
         for(const auto& w : wanted){
@@ -943,8 +943,9 @@ struct GpuModel {
         });
         uint64_t sum = 0;
         for(const auto& f : list) sum += f[2];
-        loadStatus.done = 0;
-        loadStatus.total = sum;
+        // quien lee por partes dice cuanto lleva y cuanto es todo
+        loadStatus.done = before;
+        loadStatus.total = whole ? whole : sum;
 
         while(staging.size() < 8){
             void* room = nullptr;

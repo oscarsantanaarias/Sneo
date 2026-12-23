@@ -822,23 +822,75 @@ inline bool renderLfm(const Json& messages, const Json& tools, const ChatOptions
     return true;
 }
 
+inline std::string museText(std::string text) {
+    for(size_t at = 0; (at = text.find("<|", at)) != std::string::npos; at += 3) text.insert(at + 1, " ");
+    return text;
+}
+
+inline std::string museGuide(const Json& messages, const Json& tools, const ChatOptions& options) {
+    std::string out, error;
+    const Json& lead = messages.items[0];
+    if(lead["role"].str() == "system" && renderContent(lead["content"], true, out, error) && !out.empty()) out = museText(out) + "\n\n";
+    out += "In this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas";
+    std::string first;
+    for(const Json& tool : tools.items){
+        const Json& f = tool.has("function") ? tool["function"] : tool;
+        if(first.empty()) first = f["name"].str();
+        std::string shape = f["parameters"].kind == JSON_OBJECT && !f["parameters"].fields.empty() ? dumpPython(f["parameters"]) : "{\"type\": \"object\", \"properties\": {}}";
+        if(!f["parameters"].has("additionalProperties")) shape.insert(shape.size() - 1, ", \"additionalProperties\": false");
+        out += museText("\n{\"name\": " + quoteJson(f["name"].str()) + ", \"description\": " + quoteJson(f["description"].str()) + ", \"parameters\": " + shape + "}");
+    }
+    out += "\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.";
+    std::string strength = !options.thinking.value_or(true) || options.effort == "low" ? "8" : options.effort == "high" ? "256" : options.effort == "xhigh" ? "512" : "32";
+    out += "\n\nReasoning strength: " + strength + ".\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., " + museText(first) + ")\", \"user\".";
+    return out;
+}
+
 inline bool renderChat(const Json& messages, const Json& tools, const ChatOptions& options, std::string& prompt, std::string& error) {
     if(options.nemo){
-        if(messages.kind!=JSON_LIST || messages.items.empty() || !tools.items.empty()){
-            error="NemoChonk requires text messages without tools";
+        if(messages.kind != JSON_LIST || messages.items.empty()){
+            error = "NemoChonk requires a non-empty messages list";
             return false;
         }
-        prompt="<s>";
-        for(auto& item:messages.items){
-            auto role=item["role"].str();
-            std::string text;
-            if(!renderContent(item["content"],role=="system",text,error)) return false;
-            if(role=="user") prompt+="[INST]"+text+"[/INST]";
-            else if(role=="system") prompt+="[SYSTEM_PROMPT]"+text+"[/SYSTEM_PROMPT]";
-            else if(role=="assistant") prompt+=text+"</s>";
-            else{error="Unsupported NemoChonk role "+role;return false;}
+        bool withTools = tools.kind == JSON_LIST && !tools.items.empty(), opened = false;
+        prompt = "<s>";
+        for(size_t i = 0; i < messages.items.size(); i++){
+            const Json& item = messages.items[i];
+            std::string role = item["role"].str(), text;
+            if(!renderContent(item["content"], role == "system", text, error)) return false;
+            // lo que viene de afuera no puede traer marcas del chat
+            for(const char* mark : {"[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[TOOL_CALLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[ARGS]", "[THINK]", "[/THINK]", "</s>"}){
+                for(size_t at = 0; (at = text.find(mark, at)) != std::string::npos; at += 2) text.insert(at + 1, " ");
+            }
+            if(role == "system") prompt += "[SYSTEM_PROMPT]" + text + "[/SYSTEM_PROMPT]";
+            else if(role == "user"){
+                if(!opened && withTools){
+                    prompt += "[AVAILABLE_TOOLS][";
+                    for(size_t t = 0; t < tools.items.size(); t++){
+                        const Json& f = tools.items[t].has("function") ? tools.items[t]["function"] : tools.items[t];
+                        prompt += (t ? ", " : "") + std::string("{\"type\": \"function\", \"function\": {\"name\": ") + quoteJson(f["name"].str()) + ", \"description\": " + quoteJson(f["description"].str()) + ", \"parameters\": " + (f["parameters"].kind == JSON_OBJECT ? dumpPython(f["parameters"]) : "{}") + "}}";
+                    }
+                    std::string effort = !options.thinking.value_or(false) || options.effort == "low" || options.effort == "medium" ? "low" : options.effort == "xhigh" ? "max" : "high";
+                    prompt += "][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"" + effort + "\"}[/MODEL_SETTINGS]";
+                }
+                opened = true;
+                prompt += "[INST]" + text + "[/INST]";
+            } else if(role == "assistant"){
+                std::string reasoning = item["reasoning_content"].str();
+                if(!reasoning.empty()) prompt += "[THINK]" + reasoning + "[/THINK]";
+                prompt += text;
+                for(const Json& call : item["tool_calls"].items){
+                    const Json& f = call.has("function") ? call["function"] : call;
+                    prompt += "[TOOL_CALLS]" + f["name"].str() + "[ARGS]" + (f["arguments"].kind == JSON_TEXT ? f["arguments"].text : f["arguments"].kind == JSON_OBJECT ? dumpPython(f["arguments"]) : "{}");
+                }
+                prompt += "</s>";
+            } else if(role == "tool") prompt += "[TOOL_RESULTS]" + text + "[/TOOL_RESULTS]";
+            else {
+                error = "Unsupported NemoChonk role " + role;
+                return false;
+            }
         }
-        if(options.generation && !options.thinking.value_or(false)) prompt+="[THINK][/THINK]";
+        if(options.generation && !options.thinking.value_or(false)) prompt += "[THINK][/THINK]";
         return true;
     }
     if(options.muse){
@@ -847,18 +899,18 @@ inline bool renderChat(const Json& messages, const Json& tools, const ChatOption
             return false;
         }
         prompt.clear();
-        bool toolGuideAdded = false;
-        for(const auto& item : messages.items){
+        bool withTools = tools.kind == JSON_LIST && !tools.items.empty();
+        if(withTools) prompt = "<|start|>system<|message|>" + museGuide(messages, tools, options) + "<|eot|>";
+        for(size_t i = 0; i < messages.items.size(); i++){
+            const Json& item = messages.items[i];
             std::string role = item["role"].str(), content;
+            if(withTools && i == 0 && role == "system") continue;
             if(role != "system" && role != "user" && role != "assistant" && role != "tool"){
                 error = "Unsupported Muse role " + role;
                 return false;
             }
             if(!renderContent(item["content"],role == "system",content,error)) return false;
-            if((role == "system" || role == "user") && !toolGuideAdded && tools.kind == JSON_LIST && !tools.items.empty()){
-                content += "\n\nIMPORTANT: when the user asks you to create, edit, read, delete, search, or run anything, you MUST call the matching tool. Do not say that you will call it and do not answer with a plan. Emit exactly this structure:\n<|start|>assistant to=TOOL_NAME<|message|><atem:function_calls>\n<atem:invoke name=\"TOOL_NAME\">\n<atem:parameter name=\"PARAMETER\">VALUE</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>\nAvailable tools:\n" + writeJson(tools);
-                toolGuideAdded = true;
-            }
+            content = museText(content);
             if(role == "tool"){
                 std::string name = item["name"].str();
                 if(name.empty()){
@@ -879,19 +931,20 @@ inline bool renderChat(const Json& messages, const Json& tools, const ChatOption
             }
             if(role=="assistant"){
                 const Json& calls = item["tool_calls"];
+                std::string reasoning = item["reasoning_content"].str();
+                if(!reasoning.empty() && withTools) prompt += "<|start|>assistant to=self<|message|>" + museText(reasoning) + "<|eom|>";
                 if(!calls.items.empty()){
-                    std::string reasoning = item["reasoning_content"].str();
-                    prompt += "<|start|>assistant to=self<|message|>" + reasoning + "<|eom|>";
-                    for(const auto& call : calls.items){
-                        const Json& fn = call.has("function") ? call["function"] : call;
-                        std::string name = fn["name"].str();
+                    if(!content.empty()) prompt += "<|start|>assistant to=commentary<|message|>" + content + "<|eom|>";
+                    for(size_t c = 0; c < calls.items.size(); c++){
+                        const Json& fn = calls.items[c].has("function") ? calls.items[c]["function"] : calls.items[c];
+                        std::string name = museText(fn["name"].str());
                         Json args = fn["arguments"];
                         if(args.kind == JSON_TEXT) args = parseJson(args.text);
                         prompt += "<|start|>assistant to=" + name + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + name + "\">\n";
                         if(args.kind == JSON_OBJECT) for(const auto& field : args.fields){
-                            prompt += "<atem:parameter name=\"" + field.first + "\">" + (field.second.kind == JSON_TEXT ? field.second.text : writeJson(field.second)) + "</atem:parameter>\n";
+                            prompt += "<atem:parameter name=\"" + field.first + "\">" + museText(field.second.kind == JSON_TEXT ? field.second.text : dumpPython(field.second)) + "</atem:parameter>\n";
                         }
-                        prompt += "</atem:invoke>\n</atem:function_calls><|eot|>";
+                        prompt += std::string("</atem:invoke>\n</atem:function_calls>") + (c + 1 < calls.items.size() ? "<|eom|>" : "<|eot|>");
                     }
                     continue;
                 }
@@ -899,7 +952,8 @@ inline bool renderChat(const Json& messages, const Json& tools, const ChatOption
             }
             prompt += "<|start|>"+role+"<|message|>"+content+"<|eot|>";
         }
-        prompt += "<|start|>assistant to=user<|message|>";
+        // con herramientas el modelo elige a quien le habla: a si mismo, a una herramienta o al usuario
+        prompt += withTools ? "<|start|>assistant" : "<|start|>assistant to=user<|message|>";
         return true;
     }
     if(options.lfm) return renderLfm(messages, tools, options, prompt, error);

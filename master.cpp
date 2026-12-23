@@ -2122,6 +2122,8 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     Tokenizer& tokenizer = *words;
     int boundaryMark = tokenizer.find(gemmaModel ? "<turn|>" : hyModel ? hyEnd() : inkModel ? "<|end_message|>" : options.muse ? "<|eot|>" : "<|im_end|>");
     int glmUser = glmModel ? tokenizer.find("<|user|>") : -1, glmTool = glmModel ? tokenizer.find("<|observation|>") : -1;
+    std::vector<int> nemoMarks;
+    if(options.nemo) for(const char* mark : {"</s>", "[/SYSTEM_PROMPT]", "[/MODEL_SETTINGS]", "[/INST]", "[/TOOL_RESULTS]"}) nemoMarks.push_back(tokenizer.find(mark));
     bool side = body["sneo_side"].truthy();
     TextStream stream;
     bool first = true;
@@ -2165,10 +2167,46 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
         hooks.toolClose = hyMark("tool_calls", true);
         hooks.closeThinking = hyMark("think", true);
     }
+    bool withTools = request.tools.kind == JSON_LIST && !request.tools.items.empty(), nemoCalling = false, museHeader = true;
+    std::string museTarget;
     if(options.muse){
         hooks.toolOpen = "<atem:function_calls>";
         hooks.toolClose = "</atem:function_calls>";
         hooks.closeThinking = "<|eom|>";
+        hooks.thinkClose = "<|eom|>";
+        if(withTools){
+            // cada mensaje empieza diciendo a quien va, eso no se muestra
+            int start = tokenizer.find("<|start|>"), body = tokenizer.find("<|message|>"), next = tokenizer.find("<|eom|>");
+            hooks.piece = [&, start, body, next](int id){
+                if(id == start){
+                    museHeader = true;
+                    museTarget.clear();
+                    return std::string();
+                }
+                if(id == body && museHeader){
+                    museHeader = false;
+                    return museTarget.find("to=self") != std::string::npos ? stream.push("<think>") : std::string();
+                }
+                if(museHeader){
+                    museTarget += tokenizer.tokenText(id);
+                    return std::string();
+                }
+                if(id == next) return stream.push(museTarget.find("to=self") != std::string::npos ? "<|eom|>" : museTarget.find("to=commentary") != std::string::npos ? "\n\n" : "");
+                return stream.push(tokenizer.tokenText(id));
+            };
+        }
+    }
+    if(options.nemo){
+        hooks.thinkOpen = "[THINK]";
+        hooks.thinkClose = hooks.closeThinking = "[/THINK]";
+        hooks.toolOpen = "[TOOL_CALLS]";
+        int call = tokenizer.find("[TOOL_CALLS]");
+        hooks.piece = [&, call](int id){
+            if(id != call) return stream.push(tokenizer.tokenText(id));
+            bool again = nemoCalling;
+            nemoCalling = true;
+            return stream.push(again ? "</tool_call>[TOOL_CALLS]" : "[TOOL_CALLS]");
+        };
     }
     if(glmModel){
         hooks.closeThinking = "</think>";
@@ -2241,9 +2279,10 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
             std::vector<int>& held = brain.tokens();
             size_t have = held.size();
             size_t firstCut = 0, lastCut = 0;
-            for(size_t i = 0; i < ids.size() && (boundaryMark >= 0 || glmUser >= 0); i++){
+            for(size_t i = 0; i < ids.size() && (boundaryMark >= 0 || glmUser >= 0 || options.nemo); i++){
                 bool ends = boundaryMark >= 0 && ids[i] == boundaryMark && !(inkModel && i + 1 == ids.size());
                 bool opens = i > 0 && (ids[i] == glmUser || ids[i] == glmTool);
+                if(options.nemo) ends = i + 1 < ids.size() && std::find(nemoMarks.begin(), nemoMarks.end(), ids[i]) != nemoMarks.end();
                 if(!ends && !opens) continue;
                 size_t cut = opens ? i : i + 1;
                 if(!firstCut) firstCut = cut;
@@ -2271,15 +2310,18 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
                 at = boundary.size();
             } else {
                 brain.reset();
-                if(brain.gpu && !kept && ids.size() <= (size_t)brain.gpu->kvStart && brain.gpu->kvRoom > brain.gpu->kvStart){
+                // al empezar de cero se pisan las celdas viejas, lo guardado de otra charla ya no sirve
+                if(!kept){
                     boundary.clear();
                     turnBoundary.clear();
+                }
+                if(brain.gpu && !kept && ids.size() <= (size_t)brain.gpu->kvStart && brain.gpu->kvRoom > brain.gpu->kvStart){
                     brain.gpu->trimContext();
                 }
                 fresh = true;
             }
-            bool systemPiece = fresh && brain.gpu && !brain.gpu->muse && !brain.gpu->nemo && !side && firstCut >= 256 && firstCut < ids.size();
-            bool turnPiece = brain.gpu && !brain.gpu->muse && !brain.gpu->nemo && !side && lastCut > at && lastCut >= 256 && lastCut < ids.size();
+            bool systemPiece = fresh && brain.gpu && !side && firstCut >= 256 && firstCut < ids.size();
+            bool turnPiece = brain.gpu && !side && lastCut > at && lastCut >= 256 && lastCut < ids.size();
             bool marking = (systemPiece || turnPiece) && brain.gpu->canMark(ids.size() - at);
             if(systemPiece && !marking){
                 if(!run(std::vector<int>(ids.begin(), ids.begin() + firstCut))) return false;
@@ -2318,10 +2360,14 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     uint64_t helperRowsBefore = brain.gpu ? brain.gpu->helper.rows : 0;
     double helperWaitBefore = brain.gpu ? brain.gpu->helperWaitMs : 0;
     std::string helperProblem = brain.gpu ? brain.gpu->helper.problem : "";
-    if(brain.gpu && !brain.gpu->nemo && engine.speculate && body["speculate"].truthy(brain.gpu->file.arch == "qwen4exp" || brain.gpu->drafting || brain.gpu->museFlash || brain.gpu->hy4)){
+    if(brain.gpu && engine.speculate && body["speculate"].truthy(brain.gpu->file.arch == "qwen4exp" || brain.gpu->drafting || brain.gpu->museFlash || brain.gpu->hy4 || brain.gpu->nemo)){
         hooks.guessStart = brain.gpu->tiedDraft || brain.gpu->hy4 ? 2 : 0;
         hooks.contextLimit = brain.gpu->contextLimit;
         hooks.verifyLimit = brain.gpu->hy4 ? brain.gpu->hyBuffers.everyCap : brain.gpu->drafting || brain.gpu->flash.ready ? brain.gpu->relayLimit : brain.gpu->verifyLimit;
+        if(brain.gpu->nemo){
+            hooks.verifyLimit = GpuModel::NEMO_TRAIL;
+            hooks.copyLeast = 8;
+        }
         if(brain.gpu->remote && frontLink.relayLimit > 1) hooks.verifyLimit = std::min(hooks.verifyLimit, frontLink.relayLimit);
         // el gemma 4 acierta mas con borrador corto: medido 3 en el 26b y 4 en el 31b contra 16
         int gemmaDraft = brain.gpu->gemmaShape.experts > 0 ? 3 : 4;

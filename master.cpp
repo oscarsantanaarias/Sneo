@@ -2328,7 +2328,49 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
         hooks.draftLimit = brain.gpu->gemma ? std::min(engine.draftLength, gemmaDraft) : engine.draftLength;
         if(brain.gpu->museFlash){
             hooks.draftLimit=15;
-            hooks.measureDraft=true;
+        }
+        if(brain.gpu->museFlash){
+            static DraftPlanner planner;
+            hooks.planner = &planner;
+            hooks.tree = [&](int token, DraftTree& tree, std::mt19937_64& random){
+                if(brain.tokens().size() + 32 > (size_t)brain.gpu->contextLimit) return false;
+                uint64_t asked = nowMicros();
+                bool ok = brain.gpu->museLattice(token);
+                static const std::array<float, 3> grow = []{
+                    std::array<float, 3> g = {0.01f, 0.03f, 0.05f};
+                    if(const char* text = std::getenv("SNEO_TREE_GROW")) sscanf(text, "%f,%f,%f", &g[0], &g[1], &g[2]);
+                    return g;
+                }();
+                std::vector<int> past = brain.tokens();
+                past.push_back(token);
+                if(ok) tree = planner.build(token, brain.gpu->museIds.data(), brain.gpu->museScores.data(), request.temperature, 32, grow, random, past);
+                proposeMs += (nowMicros() - asked) / 1000.0;
+                return ok;
+            };
+            hooks.treeRows = [&](const DraftTree& tree, std::vector<float>& rows){
+                uint64_t asked = nowMicros();
+                std::vector<int> ids, positions, depths, masks;
+                for(size_t i = 0; i < tree.nodes.size(); i++){
+                    const DraftNode& node = tree.nodes[i];
+                    ids.push_back(node.id);
+                    depths.push_back(node.depth);
+                    positions.push_back((int)brain.tokens().size() + node.depth);
+                    masks.push_back((int)((node.parent < 0 ? 0u : (unsigned)masks[node.parent]) | (1u << i)));
+                }
+                if(!brain.gpu->markRows((int)ids.size())) return false;
+                brain.gpu->museDepths = depths;
+                brain.gpu->museMasks = masks;
+                rows = brain.gpu->forwardAll(ids, positions);
+                brain.gpu->museDepths.clear();
+                verifyMs += (nowMicros() - asked) / 1000.0;
+                return !rows.empty();
+            };
+            hooks.treeKeep = [&](const std::vector<int>& path){
+                uint64_t asked = nowMicros();
+                bool ok = brain.gpu->museKeep(path);
+                commitMs += (nowMicros() - asked) / 1000.0;
+                return ok;
+            };
         }
         hooks.copyLimit = engine.copyReach;
         if(brain.gpu->hy4 || brain.gpu->muse) hooks.copyLeast = 8;
@@ -2338,7 +2380,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
             proposeMs+=(nowMicros()-asked)/1000.0;
             return ids;
         };
-        hooks.steady = brain.gpu->flash.ready;
+        hooks.steady = brain.gpu->flash.ready || brain.gpu->museFlash;
         if(brain.gpu->flash.ready) hooks.draftLimit = brain.gpu->flash.block - 1;
         if(brain.gpu->drafting || brain.gpu->flash.ready) hooks.propose = [&](int token, int most){
             uint64_t asked = nowMicros();

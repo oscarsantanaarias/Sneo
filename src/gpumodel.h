@@ -331,13 +331,20 @@ struct GpuModel {
     std::vector<InkLayer> inkLayers;
     std::vector<InkRun> inkRuns;
     int inkTop = 0;
-    bool muse = false, museFlash = false;
+    bool muse = false, museFlash = false, museHalf = false;
     ModelFile museAssistant;
     int museMask=-1;
     std::map<int,int> museTapIndex;
     std::vector<uint64_t> museDraftCache;
     uint64_t museTaps=0,museDelta=0,museChoices=0;
     std::vector<int> musePropose(int anchor,int count);
+    // arbol de borradores: profundidad y ancestros de cada fila, vacios cuando se lee una sola linea
+    std::vector<int> museDepths, museMasks;
+    std::vector<int> museIds;
+    std::vector<float> museScores;
+    uint64_t museTree=0, museLatticePtr=0, museShort=0, museLean=0, museLeanColumns=0, museAimPtr=0, museBids=0;
+    bool museLattice(int anchor);
+    bool museKeep(const std::vector<int>& path);
     bool nemo=false;
     double nemoUploadMs=0,nemoExpertMs=0,nemoDenseMs=0;
     uint64_t nemoIn=0,nemoOut=0,nemoStage=0;
@@ -881,7 +888,7 @@ struct GpuModel {
         start(name, gridX, gridY, blockX, blockY, shared, args);
     }
 
-    void start(const char* name, unsigned int gridX, unsigned int gridY, unsigned int blockX, unsigned int blockY, unsigned int shared, void** args) {
+    void start(const char* name, unsigned int gridX, unsigned int gridY, unsigned int blockX, unsigned int blockY, unsigned int shared, void** args, unsigned int gridZ = 1) {
         void* fn = fp4Tensor && name[0] == 'f' && name[1] == 'p' && name[2] == '4'
             ? kernelFunction(fp4Module, name)
             : kernelFunction(nvTiles && name[0] == 'n' && name[1] == 'v' && name[2] == 'T' ? nvTileModule : module, name);
@@ -902,7 +909,7 @@ struct GpuModel {
                 : phase + " " + name;
             cudaQueue().eventRecord(marks[markUsed].second.first, stream);
         }
-        int launched = fn ? cudaLink().launch(fn, gridX, gridY, 1, blockX, blockY, 1, shared, stream, args, nullptr) : -1;
+        int launched = fn ? cudaLink().launch(fn, gridX, gridY, gridZ, blockX, blockY, 1, shared, stream, args, nullptr) : -1;
         if(launched != 0 && !failed) launchProblem = std::string(name) + " (" + std::to_string(launched) + ", grid " + std::to_string(gridX) + "x" + std::to_string(gridY) + ", shared " + std::to_string(shared) + ")";
         if(launched != 0) failed = true;
         if(profile) cudaQueue().eventRecord(marks[markUsed++].second.second, stream);

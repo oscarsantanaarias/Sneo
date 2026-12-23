@@ -82,11 +82,35 @@ For focused fixes the agent uses search and replacement or a patch. Sneo hides t
 
 Sneo keeps an undo backup. For same-size edits it writes the byte range between the first and last differences. When the length changes, it rewrites the suffix starting at the first difference.
 
+### Muse Glimmer 1.5 30B — RTX 3090, INT4 and DFlash 2
+
+Sneo drafts several continuations of the text at once as a tree, and Muse checks them all in one pass. One word in each branch is drawn and accepted by its probability, so the draft does not change how the text is chosen: `tools/sorteocheck.cpp` checks this. The network that shapes the tree was fitted with text written by Sneo.
+
+- **Model (recommended):** [`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (15.69 GB)
+- **Draft model:** [`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (1.88 GB). Put it in the same folder as the model and turn on drafts: Sneo loads it by itself.
+
+| What it writes | Tokens per second |
+|---|---:|
+| Changes to existing code | 447–508 |
+| JSON | 343–369 |
+| New code | 314–398 |
+| Math | 315–347 |
+| Shell commands | 227–233 |
+| Explaining code | 178–224 |
+| Advice | 127–154 |
+| Prose | 115–116 |
+| **All eight together** | **230** |
+| The same eight without the draft | 54 |
+| Answer after a 25,014-token prompt | 156–169 |
+| Reading that 25,014-token prompt | 1,785 |
+
+Windows, one RTX 3090 24 GB, vision off, temperature 1, up to 700 tokens per answer. The first eight rows are the slowest and fastest of three runs with different seeds, and the total is the mean of those runs. The long prompt was run twice, and the test without the draft once. Speed depends on the text: code repeats patterns, so more guesses are right than in prose. The first load builds the GPU kernels and can take a minute or two.
+
 ### Experimental model support
 
 | Model | Current status |
 |---|---|
-| Muse Glimmer 1.5 | CUDA text generation, graph replay, batched prefill and optional DFlash 2. Performance work continues on verification, draft projections and acceptance. Direct decoding was faster in our initial comparison. |
+| Muse Glimmer 1.5 | CUDA text generation with INT4 Tensor Cores for uniform `Q4_K` files and tree drafts with DFlash 2: **230 tok/s** on average over eight tasks at temperature 1 with `INT4-Q4_K`. Other quantizations run on the standard path. |
 | Mistral 5 Nano / NemoChonk Nano 95B-A7B Preview | Experimental text generation with the tested UD-IQ3_XXS layout, including Q2_K expert projections. Limited to 2,048 tokens total, without tools or MTP. Performance work continues on batching and expert transfers. |
 | DeepSeek V4.1 Flash | GGUF inspection and shard validation. Native inference and performance work are still in progress. No generation benchmark yet. |
 | ERNIE 5.5 Flash | GGUF inspection and shard validation only. Generation is pending. |

@@ -1,6 +1,7 @@
 #pragma once
 #include "net.h"
 #include "json.h"
+#include "drafttree.h"
 #include <functional>
 #include <random>
 #include <algorithm>
@@ -52,6 +53,11 @@ struct GenerateHooks {
     std::function<bool(const std::vector<int>&)> settle;
     std::function<std::vector<int>(int, int)> propose;
     std::function<bool(const std::vector<int>&)> commit;
+    // arbol de borradores: armarlo, revisar todas sus filas de una vez y quedarse con el camino aceptado
+    std::function<bool(int, DraftTree&, std::mt19937_64&)> tree;
+    std::function<bool(const DraftTree&, std::vector<float>&)> treeRows;
+    std::function<bool(const std::vector<int>&)> treeKeep;
+    DraftPlanner* planner = nullptr;
     std::function<std::string()> problem;
     int verifyLimit = 0;
     int draftLimit = 0;
@@ -947,7 +953,36 @@ inline GenerateResult runGenerate(SOCKET client, const GenerateRequest& req, Gen
         int matched = 0;
         bool copied = false;
         uint64_t roundStart=hooks.measureDraft?nowMs():0;
-        if(drafting && quiet == 0 && (!hooks.measureDraft || serialSamples>=4)){
+        if(drafting && hooks.tree){
+            draft = longest > 0 ? index.propose(reach, matched) : std::vector<int>();
+            if(matched < 12) draft.clear();
+            copied = !draft.empty();
+            DraftTree tree;
+            std::vector<float> rows;
+            if(!copied && hooks.tree(token, tree, random)){
+                if(!hooks.treeRows(tree, rows) || rows.size() % tree.nodes.size() != 0){
+                    result.finish = "error";
+                    break;
+                }
+                size_t width = rows.size() / tree.nodes.size();
+                result.drafted += tree.nodes.size() - 1;
+                std::vector<int> path;
+                for(int at = 0; at >= 0 && state == 0;){
+                    path.push_back(at);
+                    std::vector<float> row(rows.begin() + at * width, rows.begin() + (at + 1) * width);
+                    token = hooks.planner->choose(tree, at, buildChoices(row, req, recent), random);
+                    at = tree.find(at, token);
+                    if(at >= 0) result.kept++;
+                    state = emit(token);
+                }
+                if(!hooks.treeKeep(path)){
+                    result.finish = "error";
+                    break;
+                }
+                continue;
+            }
+        }
+        else if(drafting && quiet == 0 && (!hooks.measureDraft || serialSamples>=4)){
             std::vector<int> copy = longest > 0 ? index.propose(reach, matched) : std::vector<int>();
             if(hooks.copyLeast > 0 && matched < hooks.copyLeast) copy.clear();
             std::vector<int> guess = hooks.propose && matched < 12 ? hooks.propose(token, depth) : std::vector<int>();

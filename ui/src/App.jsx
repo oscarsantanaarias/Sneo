@@ -12,7 +12,7 @@ import useLiveRun from './useLiveRun.js';
 import useChatScroll from './useChatScroll.js';
 import ModelStore from './ModelStore.jsx';
 import { FileIcon } from './fileIcons.jsx';
-import CodeEditor from './CodeEditor.jsx';
+import EditorFrame from './EditorFrame.jsx';
 import { tr, setLanguage } from './i18n.js';
 
 const apiUrl = import.meta.env.DEV
@@ -3436,7 +3436,8 @@ function App(){
           />
         </section>
       ) : (
-        <CodeEditor
+        <EditorFrame
+          language={settings.language}
           apiUrl={apiUrl}
           project={project || projects[0]?.name || ''}
           files={files}

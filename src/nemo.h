@@ -149,8 +149,37 @@ __device__ __forceinline__ float nemoSum(float* share,float v){
     return share[0];
 }
 
+struct NemoLeaf{u64 weights,stride,out;int rows,type,start,pad;};
+
+// varias matrices que leen la misma entrada en una sola llamada
+extern "C" __global__ void nemoFan(const NemoLeaf* leaves,const float* x,const i8* packed,const float* scales,const int* sums,int cols,GridTables t){
+    int b=blockIdx.x,n=blockIdx.y;
+    while(b>=leaves->start+(leaves->rows+7)/8) leaves++;
+    NemoLeaf m=*leaves;
+    int row=(b-m.start)*8+threadIdx.y;
+    if(row>=m.rows) return;
+    const u8* line=(const u8*)m.weights+m.stride*row;
+    u64 at=(u64)cols*n;
+    x+=at;packed+=at;scales+=at/32;sums+=at/32;
+    float v=m.type==114?nemoLine<114>(line,cols,x,packed,scales,sums,t):m.type==108?nemoLine<108>(line,cols,x,packed,scales,sums,t):
+        m.type==30?nemoLine<30>(line,cols,x,packed,scales,sums,t):nemoLine<0>(line,cols,x,packed,scales,sums,t);
+    if(!threadIdx.x) ((float*)m.out)[(u64)m.rows*n+row]=v;
+}
+
+// deja listos en 8 bits los 32 numeros que tiene este grupo de hilos, at es el lugar del primero
+__device__ __forceinline__ void nemoTight(float v,u64 at,i8* packed,float* scales,int* sums){
+    int lane=threadIdx.x&31;
+    float peak=fabsf(v);
+    for(int n=16;n;n>>=1) peak=fmaxf(peak,__shfl_xor_sync(0xffffffff,peak,n));
+    float d=peak/127;
+    int q=d>0?__float2int_rn(v/d):0,sum=q;
+    packed[at+lane]=(i8)q;
+    for(int n=16;n;n>>=1) sum+=__shfl_xor_sync(0xffffffff,sum,n);
+    if(!lane){scales[at/32]=d;sums[at/32]=sum;}
+}
+
 // junta los tres canales y normaliza
-extern "C" __global__ void nemoRead(const float* lanes,float a,float b,float c,const float* gain,float* out){
+extern "C" __global__ void nemoRead(const float* lanes,float a,float b,float c,const float* gain,float* out,i8* packed,float* scales,int* sums){
     __shared__ float share[256];
     const float* x=lanes+(u64)blockIdx.x*9216;
     out+=(u64)blockIdx.x*3072;
@@ -161,7 +190,11 @@ extern "C" __global__ void nemoRead(const float* lanes,float a,float b,float c,c
         sum+=v[i]*v[i];
     }
     float r=1/sqrtf(nemoSum(share,sum)/3072+1e-5f);
-    for(int i=0;i<12;i++) out[i*256+threadIdx.x]=v[i]*r*gain[i*256+threadIdx.x];
+    for(int i=0;i<12;i++){
+        float y=v[i]*r*gain[i*256+threadIdx.x];
+        out[i*256+threadIdx.x]=y;
+        nemoTight(y,(u64)blockIdx.x*3072+i*256+(threadIdx.x&~31),packed,scales,sums);
+    }
 }
 
 extern "C" __global__ void nemoWrite(float* lanes,const float* y,const float* extra,float3 keep,float3 put){
@@ -205,7 +238,7 @@ extern "C" __global__ void nemoRoute(const float* scores,const float* bias,int* 
     if(!t) for(int k=0;k<10;k++) shares[r*10+k]=got[k]*3.16f/fmaxf(sum,1e-10f);
 }
 
-extern "C" __global__ void nemoGather(const float* parts,const float* shares,const float* gain,float* out){
+extern "C" __global__ void nemoGather(const float* parts,const float* shares,const float* gain,float* out,i8* packed,float* scales,int* sums){
     __shared__ float share[256];
     int r=blockIdx.x;
     float v[3]={0,0,0},sum=0;
@@ -214,7 +247,11 @@ extern "C" __global__ void nemoGather(const float* parts,const float* shares,con
         sum+=v[i]*v[i];
     }
     float n=1/sqrtf(nemoSum(share,sum)/768+1e-5f);
-    for(int i=0;i<3;i++) out[r*768+i*256+threadIdx.x]=v[i]*n*gain[i*256+threadIdx.x];
+    for(int i=0;i<3;i++){
+        float y=v[i]*n*gain[i*256+threadIdx.x];
+        out[r*768+i*256+threadIdx.x]=y;
+        nemoTight(y,(u64)r*768+i*256+(threadIdx.x&~31),packed,scales,sums);
+    }
 }
 
 // cada canal mezcla su valor con los tres anteriores, past guarda esos tres para la proxima vez
@@ -266,7 +303,7 @@ extern "C" __global__ void nemoRemember(float* memory,const float* mixed,const f
     for(int i=0;i<4;i++) home[i*32]=p[i];
 }
 
-extern "C" __global__ void nemoGate(const float* gate,float* out,const float* gain){
+extern "C" __global__ void nemoGate(const float* gate,float* out,const float* gain,i8* packed,float* scales,int* sums){
     int at=(blockIdx.x*4+threadIdx.y)*64+threadIdx.x;
     const float* g=gate+blockIdx.y*1536+at;
     float* o=out+blockIdx.y*1536+at;
@@ -275,6 +312,9 @@ extern "C" __global__ void nemoGate(const float* gate,float* out,const float* ga
     float r=1/sqrtf(sum/64+1e-5f);
     o[0]=a*r*gain[at];
     o[32]=b*r*gain[at+32];
+    u64 first=(u64)blockIdx.y*1536+at-threadIdx.x;
+    nemoTight(o[0],first,packed,scales,sums);
+    nemoTight(o[32],first+32,packed,scales,sums);
 }
 
 __device__ __forceinline__ u16 nemoHalf(float v){
@@ -380,7 +420,7 @@ extern "C" __global__ void nemoPick(const float* scores,const int* place,int roo
     }
 }
 
-extern "C" __global__ void nemoLook(const float* ask,const u16* cells,const int* list,const int* place,float* out){
+extern "C" __global__ void nemoLook(const float* ask,const u16* cells,const int* list,const int* place,float* out,i8* packed,float* scales,int* sums){
     int at=*place;
     __shared__ float score[2048],share[256];
     int t=threadIdx.x,r=blockIdx.y,count=min(at+r+1,2048);
@@ -409,6 +449,7 @@ extern "C" __global__ void nemoLook(const float* ask,const u16* cells,const int*
     float all=nemoSum(share,sum),v=0;
     for(int i=0;i<count;i++) v+=score[i]*half(cells[(u64)(list?list[r*2048+i]:i)*512+256+t]);
     out[r*4096+blockIdx.x*256+t]=v/all;
+    nemoTight(v/all,(u64)r*4096+blockIdx.x*256+(t&~31),packed,scales,sums);
 }
 )";
 
@@ -419,8 +460,15 @@ struct NemoRun {
         int type = 0, rows = 0, cols = 0;
     };
     struct Trio { float x, y, z; };
+    struct Leaf { uint64_t weights, stride, out; int rows, type, start, pad; };
+    // las matrices que se calculan juntas
+    struct Fan {
+        uint64_t leaves = 0;
+        int blocks = 0;
+    };
     struct Layer {
         Matrix q, k, v, gate, alpha, beta, out, router, latentDown, latentUp, up, down, askMark, mark, lift;
+        Fan ask, choose;
         uint64_t attnNorm, ffnNorm, moeNorm, routedNorm, bias, conv, a, dt, memoryNorm, markGain, markBias, askGain, askBias;
         uint64_t memory = 0, past = 0, cells = 0, marks = 0;
         Trio attnRead, attnPut, attnKeep, ffnRead, ffnPut, ffnKeep, moeRead;
@@ -688,6 +736,30 @@ inline bool GpuModel::loadNemo(){
         return false;
     }
 
+    bool joined=true;
+    auto join=[&](std::vector<std::pair<NemoRun::Matrix*,uint64_t>> all){
+        std::vector<NemoRun::Leaf> leaves;
+        NemoRun::Fan f;
+        for(auto& a : all){
+            const NemoRun::Matrix& m=*a.first;
+            if(m.type!=0 && m.type!=30 && m.type!=108 && m.type!=114) joined=false;
+            leaves.push_back({m.at,m.stride,a.second,m.rows,m.type,f.blocks,0});
+            f.blocks+=(m.rows+7)/8;
+        }
+        f.leaves=grab(leaves.size()*sizeof(NemoRun::Leaf));
+        if(!f.leaves || cu.copyUp(f.leaves,leaves.data(),leaves.size()*sizeof(NemoRun::Leaf))) joined=false;
+        return f;
+    };
+    for(NemoRun::Layer& L : run.layers){
+        if(L.remembers) L.ask=join({{&L.k,run.k},{&L.v,run.v},{&L.q,run.q},{&L.gate,run.gate},{&L.beta,run.beta},{&L.alpha,run.alpha}});
+        else L.ask=join({{&L.q,run.q},{&L.k,run.k},{&L.v,run.v},{&L.mark,run.marks},{&L.lift,run.lift}});
+        if(L.routed) L.choose=join({{&L.latentDown,run.latent},{&L.router,run.scores}});
+    }
+    if(!joined){
+        problem="This NemoChonk quantization is not supported yet";
+        return false;
+    }
+
     // el resto de la tarjeta es para los expertos, el mismo numero de puestos en cada capa
     size_t freeNow=0,total=0;
     cu.info(&freeNow,&total);
@@ -779,8 +851,11 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
     auto mul=[&](const NemoRun::Matrix& m,uint64_t from,uint64_t to,bool bend=false){
         go(("nemoMul"+std::to_string(m.type)).c_str(),(m.rows+7)/8,n,32,8,m.at,m.stride,from,run.packed,run.scales,run.sums,to,m.rows,m.cols,(int)bend,tables);
     };
+    auto fan=[&](const NemoRun::Fan& f,uint64_t from){
+        go("nemoFan",f.blocks,n,32,8,f.leaves,from,run.packed,run.scales,run.sums,3072,tables);
+    };
     auto read=[&](const NemoRun::Trio& w,uint64_t gain,uint64_t to){
-        go("nemoRead",n,1,256,1,run.lanes,w.x,w.y,w.z,gain,to);
+        go("nemoRead",n,1,256,1,run.lanes,w.x,w.y,w.z,gain,to,run.packed,run.scales,run.sums);
     };
     auto write=[&](const NemoRun::Trio& keep,const NemoRun::Trio& put,uint64_t extra){
         go("nemoWrite",12,n,256,1,run.lanes,run.y,extra,keep,put);
@@ -801,43 +876,32 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
             // primero se decide que expertos hacen falta, y se traen mientras corre la atencion
             if(L.routed){
                 read(L.moeRead,L.moeNorm,run.z);
-                mul(L.router,run.z,run.scores);
+                fan(L.choose,run.z);
                 go("nemoRoute",n,1,512,1,run.scores,L.bias,run.ids,run.shares);
                 queue.copyDown(run.idsHost+i*NemoRun::BATCH*10,run.ids,n*40,stream);
-                pack(run.z,3072,n);
-                mul(L.latentDown,run.z,run.latent);
             }
             read(L.attnRead,L.attnNorm,run.x);
-            pack(run.x,3072,n);
-            mul(L.q,run.x,run.q);
-            mul(L.k,run.x,run.k);
-            mul(L.v,run.x,run.v);
+            fan(L.ask,run.x);
             if(L.remembers){
-                mul(L.gate,run.x,run.gate);
-                mul(L.alpha,run.x,run.alpha);
-                mul(L.beta,run.x,run.beta);
                 go("nemoConv",66,1,256,1,run.q,run.k,run.v,L.conv,L.past,run.mixed,n);
                 go("nemoUnit",12,n,32,8,run.mixed);
                 go("nemoRemember",192,1,32,8,L.memory,run.mixed,run.alpha,run.beta,L.a,L.dt,run.answer,n);
-                go("nemoGate",6,n,32,4,run.gate,run.answer,L.memoryNorm);
+                go("nemoGate",6,n,32,4,run.gate,run.answer,L.memoryNorm,run.packed,run.scales,run.sums);
             }else{
                 uint64_t none=0;
-                mul(L.mark,run.x,run.marks);
                 go("nemoCenter",n,1,256,1,run.marks,L.markGain,L.markBias,128,none,L.marks,run.place);
                 go("nemoStore",n,1,256,1,run.k,run.v,L.cells,run.place);
                 bool choose=at+n>2048;
                 if(choose){
                     int span=n==1?std::min(contextLimit,(at/4096+1)*4096):at+n;
-                    mul(L.lift,run.x,run.lift);
                     go("nemoCenter",n,1,256,1,run.x,L.askGain,L.askBias,3072,run.marks,none,run.place);
                     pack(run.marks,3072,n);
                     mul(L.askMark,run.marks,run.ask);
                     go("nemoScan",(span+255)/256,n,256,1,run.ask,run.lift,L.marks,run.place,run.notes,span);
                     go("nemoPick",n,1,1024,1,run.notes,run.place,span,run.list);
                 }
-                go("nemoLook",16,n,256,1,run.q,L.cells,choose?run.list:none,run.place,run.answer);
+                go("nemoLook",16,n,256,1,run.q,L.cells,choose?run.list:none,run.place,run.answer,run.packed,run.scales,run.sums);
             }
-            pack(run.answer,L.out.cols,n);
             mul(L.out,run.answer,run.y);
             write(L.attnKeep,L.attnPut,0);
         };
@@ -853,13 +917,11 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
         auto after=[&](int i){
             NemoRun::Layer& L=run.layers[i];
             if(L.routed){
-                go("nemoGather",n,1,256,1,run.parts,run.shares,L.routedNorm,run.latent);
-                pack(run.latent,768,n);
+                go("nemoGather",n,1,256,1,run.parts,run.shares,L.routedNorm,run.latent,run.packed,run.scales,run.sums);
                 mul(L.latentUp,run.latent,run.extra);
             }
             if(L.dense){
                 read(L.ffnRead,L.ffnNorm,run.x);
-                pack(run.x,3072,n);
                 mul(L.up,run.x,run.gate,true);
                 pack(run.gate,L.up.rows,n);
                 mul(L.down,run.gate,run.y);
@@ -868,7 +930,7 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
         };
         auto speech=[&]{
             read(run.headRead,run.headNorm,run.x);
-            pack(run.x+(uint64_t)skip*3072*4,3072,many);
+            if(skip) pack(run.x+(uint64_t)skip*3072*4,3072,many);
             int all=n;
             n=many;
             mul(run.head,run.x+(uint64_t)skip*3072*4,run.logits);

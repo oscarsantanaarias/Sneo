@@ -1,7 +1,9 @@
 import { makeProject, waitFor, writeSettings } from './setup.js';
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'fs';
 import http from 'http';
+import path from 'path';
 import express from 'express';
 import { startModel } from './mockModel.js';
 import { readSettings, startData } from '../storage.js';
@@ -308,4 +310,19 @@ test('a long chat is sent in pieces and saving a piece keeps the rest', async ()
   const saved = (await call('/chats')).chats.find(item => item.id === chat.id).messages;
   assert.deepEqual(saved.slice(0, 75), all);
   assert.equal(saved.length, 77);
+});
+
+test('a project image is served as an image and nothing else is', async () => {
+  const dir = makeProject('pictures', {'notes.txt': 'hello', 'draw.svg': '<svg></svg>'});
+  const bytes = Buffer.from('89504e470d0a1a0a00ff', 'hex');
+  fs.writeFileSync(path.join(dir, 'shot.png'), bytes);
+  const get = (file) => fetch(`${base}/api/projects/pictures/image?path=${encodeURIComponent(file)}`);
+
+  const res = await get('shot.png');
+  assert.equal(res.headers.get('content-type'), 'image/png');
+  assert.deepEqual(Buffer.from(await res.arrayBuffer()), bytes);
+  assert.equal((await get('notes.txt')).status, 415);
+  assert.equal((await get('draw.svg')).status, 415);
+  assert.equal((await get('gone.png')).status, 404);
+  assert.equal((await get('../../outside.png')).status, 500);
 });

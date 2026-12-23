@@ -44,6 +44,8 @@ monaco.editor.defineTheme('sneo-dark', {
   }
 });
 
+const isImage = (path) => /\.(png|jpe?g|gif|webp|bmp|avif|ico)$/i.test(path);
+
 const baseName = (path) => path.split(/[\\/]/).pop();
 
 const languageOf = (path) => {
@@ -99,6 +101,8 @@ export default function CodeEditor({apiUrl, project, files, request, refreshKey,
   const [wrap, setWrap] = useState(false);
   const [palette, setPalette] = useState(null);
   const [preview, setPreview] = useState('');
+  const [pictureLoad, setPictureLoad] = useState(0);
+  const [pictureSize, setPictureSize] = useState('');
 
   const url = (path, tail = 'file') => `${apiUrl}/api/projects/${encodeURIComponent(project)}/${tail}?path=${encodeURIComponent(path)}`;
 
@@ -150,7 +154,7 @@ export default function CodeEditor({apiUrl, project, files, request, refreshKey,
     if(entry.state) editor.current.restoreViewState(entry.state);
     if(entry.view === 'preview') setPreview(entry.model.getValue());
     if(entry.view === 'changes') setTimeout(() => showDiff(entry), 0);
-    else setTimeout(() => editor.current?.focus(), 0);
+    else if(entry.view !== 'picture') setTimeout(() => editor.current?.focus(), 0);
     const position = editor.current.getPosition();
     setCursor({line: position?.lineNumber || 1, column: position?.column || 1, picked: 0});
   };
@@ -163,12 +167,14 @@ export default function CodeEditor({apiUrl, project, files, request, refreshKey,
       return;
     }
     try {
-      const req = await fetch(url(path));
-      const res = await req.json();
-      if(!req.ok) throw new Error(res.message);
+      const picture = isImage(path);
+      const req = picture ? null : await fetch(url(path));
+      const res = picture ? {} : await req.json();
+      if(req && !req.ok) throw new Error(res.message);
       const content = res.content ?? '';
+      if(content.includes('\0')) throw new Error(tr('{0} is not a text file, so it cannot be opened here.', baseName(path)));
       const model = monaco.editor.createModel(content, languageOf(path));
-      const entry = {model, saved: model.getAlternativeVersionId(), before: await fetchBefore(path, content), view: /\.html?$/i.test(path) ? 'preview' : 'code', state: null};
+      const entry = {model, saved: model.getAlternativeVersionId(), before: picture ? null : await fetchBefore(path, content), view: picture ? 'picture' : /\.html?$/i.test(path) ? 'preview' : 'code', state: null};
       model.onDidChangeContent(() => markChanged(path));
       entries.current.set(path, entry);
       tabsRef.current = [...tabsRef.current, path];
@@ -177,6 +183,7 @@ export default function CodeEditor({apiUrl, project, files, request, refreshKey,
       if(line > 0) reveal(line);
     } catch(e) {
       await alert(e.message);
+      if(!tabsRef.current.length) onEmpty?.();
     }
   };
 
@@ -189,7 +196,7 @@ export default function CodeEditor({apiUrl, project, files, request, refreshKey,
 
   const save = async (path = activeRef.current) => {
     const entry = entries.current.get(path);
-    if(!entry || !project) return;
+    if(!entry || !project || entry.view === 'picture') return;
     const version = entry.model.getAlternativeVersionId();
     try {
       const req = await fetch(`${apiUrl}/api/projects/${encodeURIComponent(project)}/file`, {
@@ -320,10 +327,6 @@ export default function CodeEditor({apiUrl, project, files, request, refreshKey,
   }, [wrap]);
 
   useEffect(() => {
-    if(request?.path) openPath(request.path, request.line || 0);
-  }, [request?.nonce]);
-
-  useEffect(() => {
     for(const entry of entries.current.values()) entry.model.dispose();
     entries.current.clear();
     tabsRef.current = [];
@@ -334,12 +337,18 @@ export default function CodeEditor({apiUrl, project, files, request, refreshKey,
     editor.current?.setModel(null);
   }, [project]);
 
+  // va despues de la limpieza: una foto se abre al momento y se borraria
+  useEffect(() => {
+    if(request?.path) openPath(request.path, request.line || 0);
+  }, [request?.nonce]);
+
   useEffect(() => {
     if(!refreshKey) return;
+    setPictureLoad(refreshKey);
     const refresh = async () => {
       for(const path of [...tabsRef.current]){
         const entry = entries.current.get(path);
-        if(!entry || entry.model.getAlternativeVersionId() !== entry.saved) continue;
+        if(!entry || entry.view === 'picture' || entry.model.getAlternativeVersionId() !== entry.saved) continue;
         try {
           const req = await fetch(url(path));
           if(!req.ok){
@@ -470,6 +479,17 @@ export default function CodeEditor({apiUrl, project, files, request, refreshKey,
       <div className="studio-body">
         <div ref={holder} className="studio-editor" style={{display: view === 'code' ? 'block' : 'none'}}></div>
         <div ref={diffHolder} className="studio-editor" style={{display: view === 'changes' ? 'block' : 'none'}}></div>
+        {view === 'picture' && entry && (
+          <div className="studio-picture">
+            <img
+              key={active}
+              src={`${url(active, 'image')}&v=${pictureLoad}`}
+              alt={baseName(active)}
+              onLoad={(e) => setPictureSize(`${e.currentTarget.naturalWidth} × ${e.currentTarget.naturalHeight}`)}
+              onError={() => setPictureSize(tr('This image could not be shown'))}
+            />
+          </div>
+        )}
         {view === 'preview' && (
           <iframe title={tr('preview')} className="preview-frame" sandbox="allow-scripts allow-forms allow-modals" srcDoc={preview} />
         )}
@@ -543,11 +563,13 @@ export default function CodeEditor({apiUrl, project, files, request, refreshKey,
         <span>{active || tr('No file')}</span>
         <span className="editor-spacer"></span>
         {dirtyCount > 0 && <span>{tr('{0} unsaved', dirtyCount)}</span>}
+        {view === 'picture' && entry ? <span>{pictureSize}</span> : <>
         {entry && <span>{tr('Ln {0}, Col {1}', cursor.line, cursor.column)}{cursor.picked ? tr(' ({0} selected)', cursor.picked) : ''}</span>}
         {options && <span>{options.insertSpaces ? tr('Spaces') : tr('Tab Size')}: {options.tabSize}</span>}
         {entry && <span>{tr('UTF-8')}</span>}
         {entry && <span>{entry.model.getEOL() === '\r\n' ? tr('CRLF') : tr('LF')}</span>}
         {entry && <span>{languageName(language)}</span>}
+        </>}
       </div>
     </section>
   );

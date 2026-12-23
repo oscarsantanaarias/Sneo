@@ -11,19 +11,34 @@ How each speed was measured. All of them on one RTX 3090 24 GB unless the text s
 | Muse Glimmer 1.5 30B | INT4-Q4_K | 257 | 131 | 1,922 |
 | Qwen3.6 35B-A3B | Q4_K_M | 255 | 201 | 5,442 |
 | Qwen4 35B-A3B | UD-IQ3_S | 252 | 170 | 4,408 |
-| Gemma 4 26B | Q4_K_M | 202 | 161 | 4,725 |
-| Qwen3.5 4B | Q4_K_M | 199 | 201 | 6,194 |
+| Gemma 4 26B | Q4_K_M | 246 | 208 | 5,563 |
+| Qwen3.5 4B | Q4_K_M | 202 | 201 | 7,104 |
 | Muse Glimmer 1.5 30B | UD-Q5_K_M | 191 | 93 | 1,305 |
 | Qwen4 35B-A3B | UD-Q6_K_XL, 50 GB | 185 | 126 | 1,530 |
+| Qwen3.6 27B | Q4_K_M | 131 | 83 | 1,316 |
+| Qwen3.8 27B | Q4_K_M | 128 | 78 | 1,324 |
 | Gemma 4 31B | Q4_K_M | 111 | 69 | 1,037 |
 | NemoChonk Nano 95B-A7B | UD-IQ3_XXS, 41 GB | 110 | 95 | 1,166 |
-| Qwen3.6 27B | Q4_K_M | 95 | 63 | 1,139 |
-| Qwen3.8 27B | Q4_K_M | 93 | 63 | 1,138 |
 
 - **Code** is four answers: an LRU cache in Python and a CSV parser in JavaScript, two seeds each. **Text** is four more: an explanation of hash maps and a short story, two seeds each. Up to 300 tokens per answer.
 - **Reading** is one prompt of about 8,000 tokens (8,885 for NemoChonk and 9,501 for Gemma, which split the same text in more tokens) with nothing reused.
 - Windows, Intel i9-12900K, 96 GB of RAM, vision off, thinking off, temperature 1, top_p 0.95, 32K of context, draft of each model on. Qwen3.5 4B has no draft.
 - It is a short test: four answers of each kind show the size of a model's speed, not its exact average. The sections below measure some of these models with other prompts and settings, so their numbers are different.
+
+## December 23, 2026 • Gemma 4 26B and the dense Qwen models
+
+| Tokens per second | Code | Text | Reading |
+|---|---:|---:|---:|
+| Gemma 4 26B | 202 → **246** | 161 → **208** | 4,725 → **5,563** |
+| Qwen3.6 27B | 95 → **131** | 63 → **83** | 1,139 → **1,316** |
+| Qwen3.8 27B | 93 → **128** | 63 → **78** | 1,138 → **1,324** |
+| Qwen3.5 4B | 199 → 202 | 201 → 201 | 6,194 → **7,104** |
+
+- The dense Qwen models now use the fast path that Gemma 4 31B already had, on NVIDIA cards from the RTX 30 series on. Checking 8 tokens at once takes about 28 ms and checking one takes 22, so the draft now offers up to 7 tokens.
+- Gemma 4 26B keeps part of its weights in 8 bits. They have their own fast path now, at up to 787 GB/s in a test of its own.
+- When two tokens of Gemma 4 26B need the same expert, their reads now happen together and the memory works once. With everything together, checking 4 tokens went from 13.2 to 10.2 ms.
+- Its router reads a long text about three times as fast.
+- The first load builds the new GPU kernels and takes about a minute and a half more, only once.
 
 ## December 23, 2026 • Gemma 4 writes and reads faster
 

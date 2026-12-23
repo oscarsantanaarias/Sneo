@@ -85,18 +85,18 @@ Sneo drafts several continuations of the text at once as a tree, and Muse checks
 
 Windows, one RTX 3090 24 GB, vision off, temperature 1, up to 700 tokens per answer. Muse answers directly, without a reasoning part, as it does in the app; with reasoning the drafts are right less often and it writes slower. The first eight rows are the slowest and fastest of four runs with different seeds, and the total is the mean of those runs. The long prompt was run twice, and the test without the draft once. Speed depends on the text: code repeats patterns, so more guesses are right than in prose. The first load builds the GPU kernels and can take a minute or two.
 
-**With finer weights.** The [`UD-Q5_K_M`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) file (19.2 GB) has its own fast path on NVIDIA cards from the RTX 20 series on. It uses the same draft as the INT4 file, and the app downloads both. Every value in the file is kept as it is.
+**With finer weights.** The [`UD-Q5_K_M`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) file (19.2 GB) has its own fast path on NVIDIA cards from the RTX 30 series on. It uses the same draft as the INT4 file, and the app downloads both. Every value in the file is kept as it is.
 
 | `UD-Q5_K_M` | Tokens per second |
 |---|---:|
-| JSON | 285 |
-| New code | 169 |
-| Explaining | 95 |
-| Prose | 73 |
-| **All four together** | **124** |
-| Reading an 8,085-token prompt | 800 |
+| JSON | 306 |
+| New code | 186 |
+| Explaining | 108 |
+| Prose | 80 |
+| **All four together** | **135** |
+| Reading an 8,085-token prompt | 1,080 |
 
-One RTX 3090 24 GB on Windows, vision off, temperature 1, three seeds for each kind of text and up to 300 tokens per answer. In this same test INT4 averages 179, so it is still the fastest file. With the draft and a 64K context `UD-Q5_K_M` takes 22.2 GB of video memory. Other files with `Q4_K`, `Q5_K` and `Q6_K` weights use the same path, but only this one has been measured.
+One RTX 3090 24 GB on Windows, vision off, with the settings recommended for Muse (temperature 1, top_p 0.95, top_k 64), three seeds for each kind of text and up to 300 tokens per answer. Release v0.5.1 averages 124 and reads at 800; the build with these numbers is newer. In this same test INT4 averages 177, so it is still the fastest file. With the draft and a 64K context `UD-Q5_K_M` takes 22.2 GB of video memory. Other files with `Q4_K`, `Q5_K` and `Q6_K` weights use the same path, but only this one has been measured.
 
 ## Two models and two PCs
 

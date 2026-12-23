@@ -32,7 +32,7 @@ Tokens per second on one RTX 3090 24 GB, with drafts on:
 |---|---:|---|
 | Qwen4 35B-A3B UD-IQ3_S | 307 / 204 | HTML / prose |
 | Muse Glimmer 1.5 30B INT4-Q4_K | 225 | average of eight tasks |
-| Muse Glimmer 1.5 30B UD-Q5_K_M | 124 | average of four tasks |
+| Muse Glimmer 1.5 30B UD-Q5_K_M | 135 | average of four tasks |
 | Qwen3.8-Flash-Next IQ3_S (78 GB) | 124 | HTML |
 | NemoChonk Nano 95B-A7B UD-IQ3_XXS (41 GB) | 106 | short chats |
 

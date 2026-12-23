@@ -33,5 +33,16 @@ int main(int argc,char** argv){
     std::vector<int> pos(n);std::iota(pos.begin(),pos.end(),0);
     auto all=gpu->forward(ids,pos);
     if(all.empty()){std::cerr<<gpu->problem<<std::endl;return 1;}
-    std::cout<<"juntas: misma palabra "<<same(all,last,e)<<" error "<<e<<std::endl;
+    std::cout<<"juntas: misma palabra "<<same(all,want.back(),e)<<" error "<<e<<std::endl;
+    // el camino de los textos largos con cada trozo del texto
+    gpu->nemoRun->least=2;
+    equal=0;worst=mean=0;
+    for(int i=2;i<=n;i++){
+        gpu->reset();
+        auto got=gpu->forward(std::vector<int>(ids.begin(),ids.begin()+i),std::vector<int>(pos.begin(),pos.begin()+i));
+        if(got.empty()){std::cerr<<gpu->problem<<std::endl;return 1;}
+        equal+=same(got,want[i-1],e);
+        worst=std::max(worst,e);mean+=e/(n-1);
+    }
+    std::cout<<"lectura larga: misma palabra "<<equal<<" de "<<n-1<<" error medio "<<mean<<" peor "<<worst<<std::endl;
 }

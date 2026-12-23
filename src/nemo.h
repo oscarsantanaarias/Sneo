@@ -1,5 +1,10 @@
 #pragma once
 #include <numeric>
+#include <condition_variable>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <thread>
 
 // nemo: 40 capas con tres canales. 32 capas llevan una memoria de tamano fijo y 8 miran el texto anterior
 // los expertos viven en la ram y los mas usados se quedan en la tarjeta
@@ -628,8 +633,231 @@ extern "C" __global__ void nemoBlend(const float* parts,float* out,i8* packed,fl
 }
 )";
 
+// lectura de textos largos: cada peso se abre una vez a media precision y sirve para 64 palabras
+const char* nemoWideSource = R"(
+// w son 32 pesos de 8 bits con signo, cada mitad con su escala y su resta
+template<int T> __device__ __forceinline__ void nemoOpen(const u8* line,int cols,int u,int* w,float2& scale,float2& less,const GridTables& t){
+    less=make_float2(0,0);
+    if(T==108){
+        uint4 a=((const uint4*)line)[2*u],b=((const uint4*)line)[2*u+1];
+        w[0]=a.x;w[1]=a.y;w[2]=a.z;w[3]=a.w;w[4]=b.x;w[5]=b.y;w[6]=b.z;w[7]=b.w;
+        scale.x=scale.y=half(((const u16*)(line+cols))[u]);
+    }else if(T==113 || T==114){
+        uint4 all=((const uint4*)line)[u];
+        u32 lows[4]={all.x,all.y,all.z,all.w};
+        uint2 top=make_uint2(0,0);
+        if(T==113) top.x=((const u32*)(line+cols/2))[u];
+        else top=((const uint2*)(line+cols/2))[u];
+        #pragma unroll
+        for(int i=0;i<8;i++){
+            u32 v=(lows[i/2]>>(4*(i%2)))&0x0F0F0F0Fu;
+            if(T==113) w[i]=(int)(v|(((top.x>>i)&0x01010101u)<<4));
+            else w[i]=(int)__vsub4(v|((((i<4?top.x:top.y)>>(2*(i%4)))&0x03030303u)<<4),0x20202020u);
+        }
+        if(T==113){
+            const u8* step=line+cols/2+cols/8;
+            const u16* factor=(const u16*)(step+cols/16);
+            scale.x=scale.y=half(factor[u/8*2])*step[2*u];
+            less.x=less.y=half(factor[u/8*2+1])*step[2*u+1];
+        }else{
+            const i8* mark=(const i8*)(line+cols/2+cols/4);
+            float d=half(((const u16*)(mark+cols/16))[u/8]);
+            scale=make_float2(d*mark[2*u],d*mark[2*u+1]);
+        }
+    }else if(T==118){
+        uint2 code=((const uint2*)line)[u];
+        u32 mark=((const u32*)(line+cols/4))[u];
+        #pragma unroll
+        for(int i=0;i<8;i++) w[i]=signed4(t.iq3xxs[((i<4?code.x:code.y)>>(8*(i%4)))&255],(u32)t.signs[(mark>>(7*(i/2)))&127]>>(4*(i%2)));
+        scale.x=scale.y=half(((const u16*)(line+cols/4+cols/8))[u/8])*(0.5f+(mark>>28))*0.5f;
+    }else if(T==10){
+        const u8* block=line+(u64)(u/8)*84;
+        int g=u%8;
+        #pragma unroll
+        for(int i=0;i<8;i++) w[i]=(int)((load32(block+16+(g/4)*32+4*i)>>(2*(g%4)))&0x03030303u);
+        float d=half(word(block+80)),m=half(word(block+82));
+        scale=make_float2(d*(block[2*g]&15),d*(block[2*g+1]&15));
+        less=make_float2(m*(block[2*g]>>4),m*(block[2*g+1]>>4));
+    }else{
+        const int per=groupsPerBlock(T);
+        unpackGroup(T,line+(u64)(u/per)*blockBytes(T),u%per,w,scale.x,scale.y,less.x,t);
+        less.y=less.x;
+    }
+}
+
+__device__ __forceinline__ u32 nemoPair(float a,float b){
+    a=fminf(fmaxf(a,-65504.f),65504.f);
+    b=fminf(fmaxf(b,-65504.f),65504.f);
+    return (u32)nemoHalf(a)|((u32)nemoHalf(b)<<16);
+}
+
+// dos numeros de 0 a 255 escritos encima de 1024 en media precision: quita 1152, multiplica y suma
+__device__ __forceinline__ u32 nemoTwo(u32 v,u32 scale,u32 more){
+    u32 r;
+    asm("add.rn.f16x2 %0, %1, %2;":"=r"(r):"r"(v),"r"(0xE480E480u));
+    asm("fma.rn.f16x2 %0, %1, %2, %3;":"=r"(r):"r"(r),"r"(scale),"r"(more));
+    return r;
+}
+
+extern "C" __global__ void nemoNarrow(const float* x,u32* out,int pairs){
+    int i=blockIdx.x*256+threadIdx.x;
+    if(i<pairs) out[i]=nemoPair(x[2*i],x[2*i+1]);
+}
+
+struct NemoTile{u64 weights;int first,have;};
+// mode 0: matriz normal, 1: matriz con su curva, 2: subida de expertos, 3: bajada de expertos
+struct NemoTask{u64 weights,stride;const u32* x;const NemoTile* tiles;const int *rowOf,*homeOf;void* out;int rows,cols,mode,count,from;};
+
+// filas de 128 bytes, cada una empieza en otro sitio para que los hilos no choquen al leer
+__device__ __forceinline__ int nemoSpot(int row,int cell){return row*128+(((cell^row)&7)<<4);}
+
+// un bloque hace 128 filas por 64 palabras: 8 grupos de 32 filas por 32 palabras
+template<int T> __device__ __forceinline__ void nemoWide(const NemoTask& job,const GridTables& t){
+    __shared__ __align__(16) u8 room[192*128];
+    int tid=threadIdx.x,warp=tid/32,gid=(tid&31)/4,tig=tid&3,own=tid/2,rows=job.rows,cols=job.cols;
+    int base=blockIdx.x*128,mineRow=warp/2*32,mineWord=warp%2*32;
+    NemoTile tile;
+    if(job.mode>1) tile=job.tiles[blockIdx.y];
+    else{
+        tile.weights=job.weights;
+        tile.first=blockIdx.y*64;
+        tile.have=min(64,job.count-tile.first);
+    }
+    const u8* line=(const u8*)tile.weights+(job.mode>1?job.weights:0)+job.stride*(base+own);
+    bool real=base+own<rows,asks=own<tile.have;
+    u64 word=0;
+    if(asks) word=job.mode==2?job.rowOf[tile.first+own]:tile.first-(job.mode==3?job.from:0)+own;
+    const u32* source=job.x+word*(cols/2);
+    float sum[2][4][4];
+    #pragma unroll
+    for(int i=0;i<32;i++) sum[i/16][i/4%4][i%4]=0;
+    for(int k=0;k<cols;k+=64){
+        int u=k/32+(tid&1);
+        u32 pairs[16];
+        #pragma unroll
+        for(int i=0;i<16;i++) pairs[i]=0;
+        if(real && (T==0 || T==30)){
+            #pragma unroll
+            for(int i=0;i<16;i++){
+                if(T==0) pairs[i]=nemoPair(((const float*)line)[32*u+2*i]*16,((const float*)line)[32*u+2*i+1]*16);
+                else{
+                    u32 two=((const u32*)line)[16*u+i];
+                    pairs[i]=nemoPair(__uint_as_float(two<<16)*16,__uint_as_float(two&0xFFFF0000u)*16);
+                }
+            }
+        }else if(real){
+            int w[8];
+            float2 scale,less;
+            nemoOpen<T>(line,cols,u,w,scale,less,t);
+            u32 d[2]={nemoPair(scale.x*16,scale.x*16),nemoPair(scale.y*16,scale.y*16)};
+            u32 m[2]={nemoPair(less.x*-16,less.x*-16),nemoPair(less.y*-16,less.y*-16)};
+            #pragma unroll
+            for(int i=0;i<8;i++){
+                u32 v=(u32)w[i]^0x80808080u;
+                pairs[2*i]=nemoTwo(__byte_perm(v,0x64,0x4140),d[i/4],m[i/4]);
+                pairs[2*i+1]=nemoTwo(__byte_perm(v,0x64,0x4342),d[i/4],m[i/4]);
+            }
+        }
+        #pragma unroll
+        for(int c=0;c<4;c++) *(uint4*)(room+nemoSpot(own,4*(tid&1)+c))=make_uint4(pairs[4*c],pairs[4*c+1],pairs[4*c+2],pairs[4*c+3]);
+        if(own<64){
+            #pragma unroll
+            for(int c=0;c<4;c++) *(uint4*)(room+nemoSpot(128+own,4*(tid&1)+c))=asks?((const uint4*)(source+16*u))[c]:make_uint4(0,0,0,0);
+        }
+        __syncthreads();
+        u32 part[2][4][2];
+        #pragma unroll
+        for(int i=0;i<16;i++) part[i/8][i/2%4][i%2]=0;
+        #pragma unroll
+        for(int step=0;step<4;step++){
+            const u8 *a0=room+mineRow*128+nemoSpot(gid,2*step)+4*tig,*a1=room+mineRow*128+nemoSpot(gid,2*step+1)+4*tig;
+            const u8 *b0=room+(128+mineWord)*128+nemoSpot(gid,2*step)+4*tig,*b1=room+(128+mineWord)*128+nemoSpot(gid,2*step+1)+4*tig;
+            u32 b[4][2];
+            #pragma unroll
+            for(int j=0;j<4;j++){
+                b[j][0]=*(const u32*)(b0+j*1024);
+                b[j][1]=*(const u32*)(b1+j*1024);
+            }
+            #pragma unroll
+            for(int i=0;i<2;i++){
+                u32 a[4]={*(const u32*)(a0+i*2048),*(const u32*)(a0+i*2048+1024),*(const u32*)(a1+i*2048),*(const u32*)(a1+i*2048+1024)};
+                #pragma unroll
+                for(int j=0;j<4;j++) if(mineWord+8*j<tile.have)
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1},{%2,%3,%4,%5},{%6,%7},{%0,%1};":"+r"(part[i][j][0]),"+r"(part[i][j][1]):"r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(b[j][0]),"r"(b[j][1]));
+            }
+        }
+        // solo cuatro sumas seguidas en media precision, el total va en 32 bits
+        #pragma unroll
+        for(int i=0;i<16;i++){
+            u32 two=part[i/8][i/2%4][i%2];
+            sum[i/8][i/2%4][2*(i%2)]+=half((u16)two);
+            sum[i/8][i/2%4][2*(i%2)+1]+=half((u16)(two>>16));
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for(int i=0;i<32;i++){
+        int row=base+mineRow+i/16*16+(i%4/2)*8+gid,at=mineWord+i/4%4*8+2*tig+i%2;
+        if(row>=rows || at>=tile.have) continue;
+        // los pesos entran 16 veces mas grandes, los muy chicos pierden cifras en media precision
+        float v=sum[i/16][i/4%4][i%4]/16;
+        if(job.mode==1 || job.mode==2) v=nemoBent(v);
+        if(job.mode==2) ((u16*)job.out)[(u64)(tile.first-job.from+at)*rows+row]=nemoHalf(v);
+        else ((float*)job.out)[(u64)(job.mode==3?job.homeOf[tile.first+at]:tile.first+at)*rows+row]=v;
+    }
+}
+#define NEMO_WIDE(T) extern "C" __global__ void __launch_bounds__(256,3) nemoWide##T(NemoTask job,GridTables t){nemoWide<T>(job,t);}
+NEMO_WIDE(0) NEMO_WIDE(30) NEMO_WIDE(8) NEMO_WIDE(10) NEMO_WIDE(11) NEMO_WIDE(12) NEMO_WIDE(13) NEMO_WIDE(14) NEMO_WIDE(16) NEMO_WIDE(17) NEMO_WIDE(18) NEMO_WIDE(20) NEMO_WIDE(21) NEMO_WIDE(22) NEMO_WIDE(23) NEMO_WIDE(39)
+NEMO_WIDE(108) NEMO_WIDE(113) NEMO_WIDE(114) NEMO_WIDE(118)
+)";
+
 struct NemoRun {
-    static constexpr int BATCH = 64;
+    // las palabras que entran juntas: de LEAST en adelante se lee por el camino ancho
+    static constexpr int BATCH = 2048, SMALL = 64, CROWD = 4096, SETS = 6;
+    bool wide = false;
+    int least = SMALL + 1;
+    uint64_t narrow = 0, thin = 0;   // la entrada en media precision, y la de los expertos aparte
+    void* moved[SETS] = {};
+    void* freed[SETS] = {};
+    void* cleared = nullptr;
+    // cuantas veces se pidio cada experto. Un hilo aparte lo guarda cada 20 segundos y al cerrar
+    static constexpr size_t EXPERTS = 40 * 512;
+    std::vector<std::atomic<uint32_t>> heat = std::vector<std::atomic<uint32_t>>(EXPERTS);
+    std::string heatFile;
+    std::thread keeper;
+    std::mutex door;
+    std::condition_variable bell;
+    bool leaving = false;
+    void count(int layer, int expert, uint32_t times) {
+        std::atomic<uint32_t>& h = heat[layer * 512 + expert];
+        h.store(h.load(std::memory_order_relaxed) + times, std::memory_order_relaxed);
+    }
+    void keepHeat() {
+        std::vector<uint32_t> last(heat.begin(), heat.end()), now;
+        std::unique_lock<std::mutex> lock(door);
+        for(bool end = false; !end;){
+            end = bell.wait_for(lock, std::chrono::seconds(20), [&]{ return leaving; });
+            now.assign(heat.begin(), heat.end());
+            if(now == last) continue;
+            // primero a un archivo aparte, asi un corte de luz no deja el mapa a medias
+            std::string part = heatFile + ".part";
+            std::ofstream out(part, std::ios::binary);
+            out.write((const char*)now.data(), EXPERTS * 4);
+            out.close();
+            std::error_code e;
+            if(out) std::filesystem::rename(part, heatFile, e);
+            if(out && !e) last = now;
+        }
+    }
+    ~NemoRun() {
+        if(!keeper.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(door);
+            leaving = true;
+        }
+        bell.notify_all();
+        keeper.join();
+    }
     struct Matrix {
         uint64_t at = 0, stride = 0;
         int type = 0, rows = 0, cols = 0;
@@ -640,6 +868,7 @@ struct NemoRun {
     struct Fan {
         uint64_t leaves = 0;
         int blocks = 0;
+        std::vector<std::pair<const Matrix*, uint64_t>> all;
     };
     struct Layer {
         Matrix q, k, v, gate, alpha, beta, out, router, latentDown, latentUp, up, down, askMark, mark, lift;
@@ -754,7 +983,8 @@ inline bool GpuModel::loadNemo(){
     contextLimit=std::min(contextLimit,131072);
     CudaLink& cu=cudaLink();
     CudaQueue& queue=cudaQueue();
-    if(!useCuda() || !queue.ready || !buildModule(std::string(quantKernelSource)+(std::getenv("SNEO_NEMO_EXACT")?"\n#define NEMO_EXACT\n":"")+nemoSource,module)){
+    bool wide=!amdCards && !legacy && cu.major>=8 && !std::getenv("SNEO_NEMO_EXACT");
+    if(!useCuda() || !queue.ready || !buildModule(std::string(quantKernelSource)+(std::getenv("SNEO_NEMO_EXACT")?"\n#define NEMO_EXACT\n":"")+nemoSource+(wide?nemoWideSource:""),module)){
         problem="Nemo CUDA failed "+module.log;
         return false;
     }
@@ -956,18 +1186,18 @@ inline bool GpuModel::loadNemo(){
         return false;
     }
 
-    const uint64_t N=NemoRun::BATCH;
+    const uint64_t N=wide?NemoRun::BATCH:NemoRun::SMALL,S=NemoRun::SMALL;
     auto room=[&](std::initializer_list<std::pair<uint64_t*,uint64_t>> all){
         for(auto& a : all) if(!(*a.first=grab(a.second*4))) return false;
         return true;
     };
     if(!room({{&run.words,N*3072},{&run.lanes,N*9216},{&run.x,N*3072},{&run.z,N*3072},{&run.q,N*4096},{&run.k,N*9216},{&run.v,N*4608},
               {&run.gate,N*12288},{&run.alpha,N*24},{&run.beta,N*72},{&run.mixed,N*16896},{&run.answer,N*4096},{&run.y,N*3072},{&run.extra,N*3072},
-              {&run.latent,N*768},{&run.scores,N*512},{&run.shares,N*10},{&run.parts,N*10*768},{&run.middle,N*10*4096},
-              {&run.jobs,N*60*40},{&run.marks,N*3072},{&run.ask,N*512},{&run.lift,N*4},{&run.notes,N*contextLimit},{&run.list,N*2048},{&run.glance,N*256*258},
-              {&run.packed,N*10*1024},{&run.scales,N*10*128},{&run.sums,N*10*128},{&run.place,1},{&run.logits,(uint64_t)std::max(1,verifyLimit)*262144}})) return false;
+              {&run.latent,N*768},{&run.scores,N*512},{&run.shares,N*10},{&run.parts,N*10*768},{&run.middle,std::max<uint64_t>(S*10*4096,NemoRun::CROWD*2048)},{&run.narrow,wide?N*6144:1},{&run.thin,wide?N*384:1},
+              {&run.jobs,N*60*40},{&run.marks,N*3072},{&run.ask,N*512},{&run.lift,N*4},{&run.notes,S*contextLimit},{&run.list,S*2048},{&run.glance,S*256*258},
+              {&run.packed,std::max(S*10,N)*1024},{&run.scales,std::max(S*10,N)*128},{&run.sums,std::max(S*10,N)*128},{&run.place,N/S},{&run.logits,(uint64_t)std::max(1,verifyLimit)*262144}})) return false;
     run.idsHost=(int*)pin(N*40*40);
-    run.placeHost=(int*)pin(4);
+    run.placeHost=(int*)pin(N/S*4);
     run.jobsHost=pin(N*240*40);
     run.wordsHost=(float*)pin(N*3072*4);
     if(!run.idsHost || !run.jobsHost || queue.hostDevice(&run.idsSeen,run.idsHost,0) || queue.hostDevice(&run.jobsSeen,run.jobsHost,0) || !run.placeHost || !run.jobsHost || !run.wordsHost || queue.streamCreate(&stream,0) || queue.streamCreate(&copyStream,0) ||
@@ -982,6 +1212,7 @@ inline bool GpuModel::loadNemo(){
         NemoRun::Fan f;
         for(auto& a : all){
             const NemoRun::Matrix& m=*a.first;
+            f.all.push_back(a);
             if(m.type!=0 && m.type!=30 && m.type!=108 && m.type!=114) joined=false;
             leaves.push_back({m.at,m.stride,a.second,m.rows,m.type,f.blocks,0});
             f.blocks+=(m.rows+7)/8;
@@ -1039,6 +1270,43 @@ inline bool GpuModel::loadNemo(){
         }
     });
     for(auto& r : readers) r.join();
+    // la tarjeta empieza llena con los expertos mas pedidos otras veces
+    if(!heatSave.empty()){
+        run.heatFile=std::filesystem::path(heatSave).replace_extension(".nemoheat").string();
+        std::error_code e;
+        std::filesystem::create_directories(std::filesystem::path(run.heatFile).parent_path(),e);
+        std::vector<uint32_t> saved(NemoRun::EXPERTS);
+        std::ifstream in(run.heatFile,std::ios::binary);
+        if(in.read((char*)saved.data(),NemoRun::EXPERTS*4)){
+            // lo viejo pesa menos que lo nuevo, asi se adapta si cambia el uso
+            uint32_t top=*std::max_element(saved.begin(),saved.end());
+            for(size_t i=0;i<saved.size();i++) run.heat[i]=top>65536?(uint32_t)((uint64_t)saved[i]*65536/top):saved[i];
+        }
+        run.keeper=std::thread([&run]{run.keepHeat();});
+    }
+    run.clock=run.slotCount+1;
+    bool learned=false;
+    for(int i=0;i<40;i++){
+        NemoRun::Layer& L=run.layers[i];
+        if(!L.ram) continue;
+        std::vector<int> order(512);
+        std::iota(order.begin(),order.end(),0);
+        std::stable_sort(order.begin(),order.end(),[&](int a,int b){return run.heat[i*512+a]>run.heat[i*512+b];});
+        learned=learned || run.heat[i*512+order[0]]>0;
+        const uint64_t one=L.upBytes+L.downBytes;
+        for(int s=0;s<run.slotCount;s++){
+            int e=order[s];
+            if(cu.copyUp(L.slots+s*one,L.ram+e*one,one)) break;
+            L.slotOf[e]=s;
+            L.owner[s]=e;
+            L.used[s]=run.slotCount-s;
+        }
+    }
+    std::cout<<"nemo: "<<(learned?"experts placed from the heat map":"no heat map yet, it learns while you use it")<<std::endl;
+    // con algun experto fuera de la ram se lee de a pocas palabras
+    run.wide=wide && std::all_of(run.layers.begin(),run.layers.end(),[](const NemoRun::Layer& L){return !L.routed || L.ram;});
+    for(int i=0;i<NemoRun::SETS;i++) if(queue.eventCreate(&run.moved[i],0) || queue.eventCreate(&run.freed[i],0)) run.wide=false;
+    if(queue.eventCreate(&run.cleared,0)) run.wide=false;
     std::cout<<"nemo: "<<run.slotCount<<" of 512 experts per layer on the card, "<<(held>>20)<<" MB of experts in pinned ram"<<std::endl;
     ready=true;
     nemoClear();
@@ -1053,6 +1321,8 @@ inline void GpuModel::nemoClose(){
         queue.eventDestroy(c.first);
         queue.eventDestroy(c.second);
     }
+    for(int i=0;i<NemoRun::SETS;i++) for(void* e : {nemoRun->moved[i],nemoRun->freed[i]}) if(e) queue.eventDestroy(e);
+    if(nemoRun->cleared) queue.eventDestroy(nemoRun->cleared);
     nemoRun.reset();
 }
 
@@ -1124,13 +1394,32 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
             run.timed.push_back(std::string(name)+" "+std::to_string(gridX));
         }
     };
+    struct Task{uint64_t weights,stride,x,tiles,rowOf,homeOf,out;int rows,cols,mode,count,from;};
+    auto big=[&]{return run.wide && n>=run.least;};
+    auto narrow=[&](uint64_t from,uint64_t to,int width){
+        go("nemoNarrow",(n*(width/2)+255)/256,1,256,1,from,to,n*(width/2));
+    };
+    auto tile=[&](const NemoRun::Matrix& m,uint64_t to,int mode){
+        go(("nemoWide"+std::to_string(m.type)).c_str(),(m.rows+127)/128,(n+63)/64,256,1,Task{m.at,m.stride,run.narrow,0,0,0,to,m.rows,m.cols,mode,n,0},tables);
+    };
     auto pack=[&](uint64_t from,int width,int many){
+        if(big()) return;
         go("quantizeInput",width*many/256,1,32,8,from,width*many,run.packed,run.scales,run.sums);
     };
     auto mul=[&](const NemoRun::Matrix& m,uint64_t from,uint64_t to,bool bend=false){
+        if(big()){
+            narrow(from,run.narrow,m.cols);
+            tile(m,to,bend);
+            return;
+        }
         go(((n>1?"nemoMany":"nemoMul")+std::to_string(m.type)).c_str(),(m.rows+7)/8,n>1?(n+7)/8:1,32,8,m.at,m.stride,from,run.packed,run.scales,run.sums,to,m.rows,m.cols,(int)bend,n,tables);
     };
     auto fan=[&](const NemoRun::Fan& f,uint64_t from){
+        if(big()){
+            narrow(from,run.narrow,3072);
+            for(auto& a : f.all) tile(*a.first,a.second,0);
+            return;
+        }
         go(n>1?"nemoFans":"nemoFan",f.blocks,n>1?(n+7)/8:1,32,8,f.leaves,from,run.packed,run.scales,run.sums,3072,n,tables);
     };
     // lo que falta por escribir en los canales, se une con la lectura que viene
@@ -1149,26 +1438,31 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
         owedExtra=extra;
     };
     for(size_t from=0;from<ids.size();from+=n){
-        n=(int)std::min<size_t>(NemoRun::BATCH,ids.size()-from);
+        n=(int)std::min<size_t>(run.wide?NemoRun::BATCH:NemoRun::SMALL,ids.size()-from);
         int at=(int)tokens.size();
         if(stopGenerating) broken="generation cancelled";
         queue.streamSync(stream);
         for(int r=0;r<n;r++) dequantRow(emb->type,maps[emb->file].base+emb->offset+ids[from+r]*(emb->bytes/262144),run.wordsHost+r*3072,3072);
-        *run.placeHost=at;
+        // cada 64 palabras tienen su lugar, para mirar atras por partes
+        const int places=(n+NemoRun::SMALL-1)/NemoRun::SMALL;
+        for(int s=0;s<places;s++) run.placeHost[s]=at+s*NemoRun::SMALL;
         owed=false;
-        std::fill(run.idsHost,run.idsHost+40*NemoRun::BATCH*10,-1);
+        std::fill(run.idsHost,run.idsHost+40*n*10,-1);
         bool last=from+n==ids.size(),speak=everyRow || last;
         uint64_t trail=run.marked && run.marked==n?run.trail:0;
         int skip=everyRow?0:n-1,many=n-skip;
         struct Job{uint64_t up,down;int row,at;};
-        auto before=[&](int i){
+        auto route=[&](int i){
             NemoRun::Layer& L=run.layers[i];
             // primero se decide que expertos hacen falta, y se traen mientras corre la atencion
             if(L.routed){
                 read(L.moeRead,L.moeNorm,run.z);
                 fan(L.choose,run.z);
-                go("nemoRoute",n,1,512,1,run.scores,L.bias,run.idsSeen+(uint64_t)i*NemoRun::BATCH*40,run.shares);
+                go("nemoRoute",n,1,512,1,run.scores,L.bias,run.idsSeen+(uint64_t)i*n*40,run.shares);
             }
+        };
+        auto attend=[&](int i){
+            NemoRun::Layer& L=run.layers[i];
             read(L.attnRead,L.attnNorm,run.x);
             fan(L.ask,run.x);
             if(L.remembers){
@@ -1182,23 +1476,33 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
                 go("nemoStore",n,1,256,1,run.k,run.v,L.cells,run.place);
                 bool choose=at+n>2048;
                 if(choose){
-                    int span=n==1?std::min(contextLimit,(at/4096+1)*4096):at+n;
                     go("nemoCenter",n,1,256,1,run.x,L.askGain,L.askBias,3072,run.marks,none,run.place);
                     pack(run.marks,3072,n);
                     mul(L.askMark,run.marks,run.ask);
-                    go("nemoScan",(span+255)/256,n,256,1,run.ask,run.lift,L.marks,run.place,run.notes,span);
-                    go("nemoPick",n,1,1024,1,run.notes,run.place,span,run.list);
                 }
-                go("nemoLook",256,n,256,1,run.q,L.cells,choose?run.list:none,run.place,run.glance);
-                go("nemoBlend",16,n,256,1,run.glance,run.answer,run.packed,run.scales,run.sums);
+                for(int s=0;s<places;s++){
+                    uint64_t skip=(uint64_t)s*NemoRun::SMALL*4,place=run.place+s*4;
+                    int some=std::min(NemoRun::SMALL,n-s*NemoRun::SMALL),end=at+s*NemoRun::SMALL+some;
+                    if(choose){
+                        int span=n==1?std::min(contextLimit,(at/4096+1)*4096):end;
+                        go("nemoScan",(span+255)/256,some,256,1,run.ask+skip*512,run.lift+skip*4,L.marks,place,run.notes,span);
+                        go("nemoPick",some,1,1024,1,run.notes,place,span,run.list);
+                    }
+                    go("nemoLook",256,some,256,1,run.q+skip*4096,L.cells,choose?run.list:none,place,run.glance);
+                    go("nemoBlend",16,some,256,1,run.glance,run.answer+skip*4096,run.packed+skip*1024,run.scales+skip*128,run.sums+skip*128);
+                }
             }
             mul(L.out,run.answer,run.y);
             write(L.attnKeep,L.attnPut,0);
         };
+        auto before=[&](int i){
+            route(i);
+            attend(i);
+        };
         auto experts=[&](int i,int first,int count){
             NemoRun::Layer& L=run.layers[i];
             uint64_t mine=run.jobs+first*sizeof(Job);
-            uint64_t told=run.jobsSeen+(i*NemoRun::BATCH*10+first)*sizeof(Job);
+            uint64_t told=run.jobsSeen+(i*n*10+first)*sizeof(Job);
             go("nemoCall",std::max((n*768+255)/256,(count+255)/256),1,256,1,told,mine,count,run.latent,n*24,run.packed,run.scales,run.sums);
             go(("nemoExpert"+std::to_string(L.upType)).c_str(),512,count,32,8,mine,0,L.upBytes/4096,run.latent,run.packed,run.scales,run.sums,run.middle,4096,768,tables);
             pack(run.middle,4096,count);
@@ -1220,9 +1524,9 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
         };
         auto speech=[&]{
             read(run.headRead,run.headNorm,run.x);
-            if(skip) pack(run.x+(uint64_t)skip*3072*4,3072,many);
             int all=n;
             n=many;
+            if(skip) pack(run.x+(uint64_t)skip*3072*4,3072,many);
             mul(run.head,run.x+(uint64_t)skip*3072*4,run.logits);
             n=all;
         };
@@ -1246,17 +1550,145 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
             }
             if(broken.empty() && queue.graphLaunch(graph,stream)) broken="graph launch";
         };
+        auto listen=[&](int* wanted){
+            auto began=std::chrono::steady_clock::now();
+            for(int k=0,turns=0;k<n*10;){
+                if(((std::atomic<int>*)wanted)[k].load(std::memory_order_acquire)>=0) k++;
+                else if(++turns%256==0){
+                    int state=queue.query(stream);
+                    if(state && state!=600){
+                        broken="the card stopped";
+                        break;
+                    }
+                }
+            }
+            run.waitMs+=since(began);
+        };
+        auto enter=[&]{
+            queue.copyUp(run.place,run.placeHost,places*4,stream);
+            queue.copyUp(run.words,run.wordsHost,n*3072*4,stream);
+            go("nemoEnter",12,n,256,1,run.words,run.lanes);
+        };
+        // texto largo: cada experto trabaja una vez para todas las palabras que lo pidieron. Primero los que ya estan
+        // en la tarjeta, y los demas van pasando por unos pocos puestos mientras la tarjeta sigue con lo suyo
+        struct Tile{uint64_t weights;int first,have;};
+        struct Crew{int tile,tiles,from,jobs;std::vector<std::pair<int,int>> bring;};
+        auto lead=[&](int i){
+            NemoRun::Layer& L=run.layers[i];
+            route(i);
+            if(!L.routed){
+                attend(i);
+                return;
+            }
+            int* wanted=run.idsHost+i*n*10;
+            listen(wanted);
+            if(!broken.empty()) return;
+            int asked[512]={},spot[512];
+            for(int k=0;k<n*10;k++) asked[wanted[k]]++;
+            std::vector<int> order,late;
+            for(int e=0;e<512;e++) if(asked[e]) (L.slotOf[e]>=0?order:late).push_back(e);
+            for(int e=0;e<512;e++) if(asked[e]) run.count(i,e,asked[e]);
+            run.hits+=order.size();
+            run.misses+=late.size();
+            const int team=std::min(16,run.slotCount/8);
+            std::vector<int> ring(run.slotCount);
+            std::iota(ring.begin(),ring.end(),0);
+            std::sort(ring.begin(),ring.end(),[&](int a,int b){return L.used[a]!=L.used[b]?L.used[a]<L.used[b]:a<b;});
+            ring.resize(std::min<size_t>(team*NemoRun::SETS,late.size()));
+            // los que ocupan esos puestos van delante, su lugar hace falta pronto
+            std::vector<char> leaves(run.slotCount);
+            for(int slot : ring) leaves[slot]=1;
+            int front=int(std::stable_partition(order.begin(),order.end(),[&](int e){return leaves[L.slotOf[e]]!=0;})-order.begin());
+            const uint64_t one=L.upBytes+L.downBytes;
+            char* desk=run.jobsHost+(uint64_t)i*n*240;
+            Tile* tiles=(Tile*)desk;
+            const int tileRoom=n*10/64+512;
+            int *rowOf=(int*)(tiles+tileRoom),*homeOf=rowOf+n*10,tileCount=0,jobCount=0;
+            std::vector<Crew> crews;
+            auto open=[&]{crews.push_back({tileCount,0,jobCount,0,{}});};
+            auto add=[&](int e,uint64_t home){
+                Crew& c=crews.back();
+                spot[e]=jobCount;
+                for(int f=0;f<asked[e];f+=64) tiles[tileCount++]={home,jobCount+f,std::min(64,asked[e]-f)};
+                jobCount+=asked[e];
+                c.tiles=tileCount-c.tile;
+                c.jobs=jobCount-c.from;
+            };
+            open();
+            int first=0;
+            for(int k=0;k<(int)order.size();k++){
+                if(k==front && k) {open();first=(int)crews.size()-1;}
+                else if(crews.back().jobs+asked[order[k]]>NemoRun::CROWD) open();
+                add(order[k],L.slots+L.slotOf[order[k]]*one);
+            }
+            if(front==(int)order.size()) first=(int)crews.size();
+            const int stay=(int)crews.size();
+            for(int e : late){
+                if((int)crews.size()==stay || (int)crews.back().bring.size()==team || crews.back().jobs+asked[e]>NemoRun::CROWD) open();
+                Crew& c=crews.back();
+                int slot=ring[(crews.size()-1-stay)%NemoRun::SETS*team+c.bring.size()];
+                c.bring.push_back({e,slot});
+                add(e,L.slots+slot*one);
+            }
+            for(int k=0;k<n*10;k++){
+                int at=spot[wanted[k]]++;
+                rowOf[at]=k/10;
+                homeOf[at]=k;
+            }
+            const uint64_t rowsAt=run.jobs+tileRoom*sizeof(Tile),homesAt=rowsAt+n*40;
+            queue.copyUp(run.jobs,desk,tileRoom*sizeof(Tile)+n*80,stream);
+            narrow(run.latent,run.thin,768);
+            auto work=[&](const Crew& c){
+                if(!c.jobs) return;
+                go(("nemoWide"+std::to_string(L.upType)).c_str(),32,c.tiles,256,1,Task{0,L.upBytes/4096,run.thin,run.jobs+c.tile*sizeof(Tile),rowsAt,homesAt,run.middle,4096,768,2,n,c.from},tables);
+                // la bajada de cada experto va justo detras de su subida
+                go(("nemoWide"+std::to_string(L.downType)).c_str(),6,c.tiles,256,1,Task{L.upBytes,L.downBytes/768,run.middle,run.jobs+c.tile*sizeof(Tile),rowsAt,homesAt,run.parts,768,4096,3,n,c.from},tables);
+            };
+            auto bring=[&](int c){
+                int set=(c-stay)%NemoRun::SETS;
+                if(c-stay>=NemoRun::SETS) queue.streamWait(copyStream,run.freed[set],0);
+                for(auto& b : crews[c].bring){
+                    if(L.owner[b.second]>=0) L.slotOf[L.owner[b.second]]=-1;
+                    L.owner[b.second]=b.first;
+                    L.slotOf[b.first]=b.second;
+                    if(queue.copyUp(L.slots+b.second*one,L.ram+b.first*one,one,copyStream)) broken="expert copy";
+                }
+                queue.eventRecord(run.moved[set],copyStream);
+                queue.query(copyStream);
+            };
+            for(int c=0;c<first;c++) work(crews[c]);
+            queue.eventRecord(run.cleared,stream);
+            queue.query(stream);
+            queue.streamWait(copyStream,run.cleared,0);
+            for(int c=stay;c<(int)crews.size() && c<stay+NemoRun::SETS;c++) bring(c);
+            attend(i);
+            for(int c=first;c<(int)crews.size();c++){
+                if(c>=stay) queue.streamWait(stream,run.moved[(c-stay)%NemoRun::SETS],0);
+                work(crews[c]);
+                if(c<stay) continue;
+                queue.eventRecord(run.freed[(c-stay)%NemoRun::SETS],stream);
+                if(c+NemoRun::SETS<(int)crews.size()) bring(c+NemoRun::SETS);
+            }
+            // los menos pedidos dejan su puesto primero la proxima vez
+            for(int slot=0;slot<run.slotCount;slot++) if(L.owner[slot]>=0 && asked[L.owner[slot]]) L.used[slot]=run.clock+asked[L.owner[slot]];
+        };
+        const bool ample=big();
+        if(ample){
+            enter();
+            for(int i=0;i<40 && broken.empty();i++){
+                lead(i);
+                after(i);
+            }
+            if(speak && broken.empty()) speech();
+            run.clock+=n+1;
+        }
         // cada tramo va desde los expertos de una capa hasta que la siguiente decide los suyos
         int waiting=-1;
-        for(int i=0;i<=40 && broken.empty();){
+        for(int i=ample?41:0;i<=40 && broken.empty();){
             int stop=i;
             while(stop<40 && !run.layers[stop].routed) stop++;
             play([&]{
-                if(!i){
-                    queue.copyUp(run.place,run.placeHost,4,stream);
-                    queue.copyUp(run.words,run.wordsHost,n*3072*4,stream);
-                    go("nemoEnter",12,n,256,1,run.words,run.lanes);
-                }
+                if(!i) enter();
                 if(waiting>=0){
                     if(replay) experts(waiting,0,10);
                     after(waiting);
@@ -1271,20 +1703,9 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
             waiting=stop;
             i=stop+1;
             NemoRun::Layer& L=run.layers[stop];
-            int* wanted=run.idsHost+stop*NemoRun::BATCH*10;
-            auto began=std::chrono::steady_clock::now();
-            for(int k=0,turns=0;k<n*10;){
-                if(((std::atomic<int>*)wanted)[k].load(std::memory_order_acquire)>=0) k++;
-                else if(++turns%256==0){
-                    int state=queue.query(stream);
-                    if(state && state!=600){
-                        broken="the card stopped";
-                        break;
-                    }
-                }
-            }
-            run.waitMs+=since(began);
-            Job* jobs=(Job*)run.jobsHost+stop*NemoRun::BATCH*10;
+            int* wanted=run.idsHost+stop*n*10;
+            listen(wanted);
+            Job* jobs=(Job*)run.jobsHost+stop*n*10;
             // si no caben todos los que piden estas palabras se hace en varias tandas
             for(int done=0;done<n*10 && broken.empty();){
                 run.clock++;
@@ -1292,6 +1713,7 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
                 int first=done,sent=0;
                 for(;done<n*10;done++){
                     int e=wanted[done],slot=L.slotOf[e];
+                    run.count(stop,e,1);
                     if(slot<0){
                         slot=int(std::min_element(L.used.begin(),L.used.end())-L.used.begin());
                         if(L.used[slot]==run.clock) break;

@@ -104,7 +104,7 @@ Sneo drafts several continuations of the text at once as a tree, and Muse checks
 | Answer after a 25,014-token prompt | 156–169 |
 | Reading that 25,014-token prompt | 1,785 |
 
-Windows, one RTX 3090 24 GB, vision off, temperature 1, up to 700 tokens per answer. The first eight rows are the slowest and fastest of three runs with different seeds, and the total is the mean of those runs. The long prompt was run twice, and the test without the draft once. Speed depends on the text: code repeats patterns, so more guesses are right than in prose. The first load builds the GPU kernels and can take a minute or two.
+Windows, one RTX 3090 24 GB, vision off, temperature 1, up to 700 tokens per answer. Muse answers directly, without a reasoning part, as it does in the app; with reasoning the drafts are right less often and it writes slower. The first eight rows are the slowest and fastest of three runs with different seeds, and the total is the mean of those runs. The long prompt was run twice, and the test without the draft once. Speed depends on the text: code repeats patterns, so more guesses are right than in prose. The first load builds the GPU kernels and can take a minute or two.
 
 ### Experimental model support
 

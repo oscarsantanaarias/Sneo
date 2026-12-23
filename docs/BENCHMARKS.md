@@ -2,6 +2,42 @@
 
 How each speed was measured. All of them on one RTX 3090 24 GB unless the text says otherwise.
 
+**Work in progress:** we are still testing and optimizing each model, one at a time, so expect these numbers to keep improving.
+
+## December 23, 2026 • The same test for eleven models
+
+| Model | File | Code | Text | Reading |
+|---|---|---:|---:|---:|
+| Muse Glimmer 1.5 30B | INT4-Q4_K | 257 | 131 | 1,922 |
+| Qwen3.6 35B-A3B | Q4_K_M | 255 | 201 | 5,442 |
+| Qwen4 35B-A3B | UD-IQ3_S | 252 | 170 | 4,408 |
+| Gemma 4 26B | Q4_K_M | 201 | 165 | 4,088 |
+| Qwen3.5 4B | Q4_K_M | 199 | 201 | 6,194 |
+| Muse Glimmer 1.5 30B | UD-Q5_K_M | 190 | 92 | 987 |
+| Qwen4 35B-A3B | UD-Q6_K_XL, 50 GB | 185 | 126 | 1,530 |
+| Gemma 4 31B | Q4_K_M | 114 | 73 | 792 |
+| NemoChonk Nano 95B-A7B | UD-IQ3_XXS, 41 GB | 110 | 95 | 1,166 |
+| Qwen3.6 27B | Q4_K_M | 95 | 63 | 1,139 |
+| Qwen3.8 27B | Q4_K_M | 93 | 63 | 1,138 |
+
+- **Code** is four answers: an LRU cache in Python and a CSV parser in JavaScript, two seeds each. **Text** is four more: an explanation of hash maps and a short story, two seeds each. Up to 300 tokens per answer.
+- **Reading** is one prompt of about 8,000 tokens (8,885 for NemoChonk and 9,501 for Gemma, which split the same text in more tokens) with nothing reused.
+- Windows, Intel i9-12900K, 96 GB of RAM, vision off, thinking off, temperature 1, top_p 0.95, 32K of context, draft of each model on. Qwen3.5 4B has no draft.
+- It is a short test: four answers of each kind show the size of a model's speed, not its exact average. The sections below measure some of these models with other prompts and settings, so their numbers are different.
+
+## December 23, 2026 • Gemma 4 31B writes faster
+
+| Gemma 4 31B, tokens per second | Before | Now | Change |
+|---|---:|---:|---:|
+| Code | 71 | **114** | **+61%** |
+| Text | 51 | **73** | **+43%** |
+| Reading 9,501 tokens | 645 | **792** | **+23%** |
+
+- Its weights now use the same fast path as the finer Muse files, on NVIDIA cards from the RTX 30 series on. Checking 8 tokens at once went from 59.8 to 35.4 ms.
+- With checks that cheap, the draft now offers up to 7 tokens instead of 4. The model still checks every one.
+- The new path is also closer to the exact result: in one test with a made up input, its error against full precision was between 0.05% and 0.2%, and the old one had between 0.8% and 1%.
+- The first load builds the new GPU kernels and takes about a minute and a half more, only once.
+
 ## December 22, 2026 • Faster Qwen4 on RTX 30
 
 Qwen4 35B-A3B now writes HTML about 1.4 to 1.5 times as fast as with its MTP draft on the same card, and nothing changes in the model you download. Two things made the difference:

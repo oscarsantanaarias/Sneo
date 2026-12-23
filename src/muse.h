@@ -2246,7 +2246,7 @@ inline bool GpuModel::loadMuse(int threads) {
     museShort = grab(512ULL * verifyLimit);
     for(auto& ptr : museWork)
         ptr = grab(4ULL * work * chunk);
-    musePacked = grab((slabs ? 4ULL : 2ULL) * maxIn * chunk);
+    musePacked = grab((slabs ? 6ULL : 2ULL) * maxIn * chunk);
     museScalePtr = musePacked + maxIn * chunk;
     museSumPtr = museScalePtr + maxIn * chunk / 8;
     if(!musePos || !museInput || !museOutput || !musePacked || !museWork[0] || !museWork[1] || !museWork[2] || !museWork[3] || !museWork[4])

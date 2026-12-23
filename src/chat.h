@@ -915,7 +915,9 @@ inline bool renderChat(const Json& messages, const Json& tools, const ChatOption
                 std::string name = item["name"].str();
                 if(name.empty()){
                     std::string id = item["tool_call_id"].str();
-                    for(const auto& prior : messages.items){
+                    // solo mira hacia atras: si un id se repite despues, el nombre de este resultado no cambia
+                    for(size_t k = 0; k < i; k++){
+                        const Json& prior = messages.items[k];
                         if(prior["role"].str() != "assistant") continue;
                         for(const auto& call : prior["tool_calls"].items){
                             if(call["id"].str() == id){

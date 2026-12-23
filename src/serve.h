@@ -11,6 +11,7 @@
 #include <ctime>
 #include <thread>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <condition_variable>
 #include <cstring>
@@ -723,8 +724,11 @@ inline Json parseToolText(const std::string& text, int index, const Json& tools)
     }
 
     while(!name.empty() && (name.back() == ' ' || name.back() == '\n')) name.pop_back();
-    char id[32];
-    snprintf(id, sizeof(id), "call_%d_%04x", index, (unsigned)(rand() & 0xFFFF));
+    // rand empieza igual en cada hilo y repetia el id en todas las respuestas
+    static const long long born = std::chrono::system_clock::now().time_since_epoch().count();
+    static std::atomic<unsigned> made{0};
+    char id[64];
+    snprintf(id, sizeof(id), "call_%d_%llx_%x", index, (unsigned long long)born, made++);
 
     Json fn;
     fn.kind = JSON_OBJECT;

@@ -530,6 +530,22 @@ router.get('/projects/:project/file', async (req, res) => {
   }
 });
 
+// svg no: es texto y puede traer codigo dentro
+router.get('/projects/:project/image', async (req, res) => {
+  try {
+    const file = safeJoin(await getProjectPath(req.params.project), cleanText(req.query.path));
+
+    if(!/\.(png|jpe?g|gif|webp|bmp|avif|ico)$/i.test(file)){
+      return res.status(415).json({message: 'Not an image'});
+    }
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.sendFile(file, {dotfiles: 'allow', cacheControl: false}, err => err && !res.headersSent && res.status(404).json({message: 'Image not found'}));
+  } catch(err) {
+    return res.status(500).json({message: err.message});
+  }
+});
+
 router.get('/projects/:project/search', async (req, res) => {
   try {
     return res.status(200).json({matches: await toolGrepFiles({project: req.params.project, query: req.query.q, pattern: req.query.pattern})});

@@ -216,6 +216,8 @@
   "Open a folder or select a project.": "Abre una carpeta o elige un proyecto.",
   "Open project folder": "Abrir carpeta del proyecto",
   "Undo": "Deshacer",
+  "This image could not be shown": "No se pudo mostrar esta imagen",
+  "{0} is not a text file, so it cannot be opened here.": "{0} no es un archivo de texto, así que no se puede abrir aquí.",
   "Sandbox": "Sandbox",
   "EXPLORER": "EXPLORADOR",
   "Changes are kept when you press Save": "Los cambios se guardan cuando presionas Guardar",

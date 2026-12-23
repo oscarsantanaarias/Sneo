@@ -643,6 +643,11 @@ inline Json parseToolText(const std::string& text, int index, const Json& tools)
             at = vEnd == std::string::npos ? std::string::npos : vEnd + valueClose.size();
         }
         args = writeJson(params);
+    } else if(text.find("[ARGS]") != std::string::npos && text.find("[ARGS]") < text.find('{')){
+        size_t mark = text.find("[ARGS]");
+        name = trimText(text.substr(0, mark));
+        args = trimText(text.substr(mark + 6));
+        if(args.empty()) args = "{}";
     } else if(text.find("<atem:invoke") != std::string::npos){
         size_t invoke = text.find("<atem:invoke");
         size_t nameAt = text.find("name=\"", invoke);

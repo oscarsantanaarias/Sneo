@@ -1,3 +1,7 @@
+// el modelo no sabe donde corren sus comandos, si no se lo decimos mezcla bash y powershell con cmd
+const shellNote = process.platform === 'win32'
+  ? ' Runs in Windows cmd.exe, not bash or PowerShell: no $(...), no VAR=value, no Test-Path, no single quotes around arguments; join with &&, variables are %NAME%, check a path with: if exist path (echo yes) else (echo no). For anything longer write a .js file and run it with node.'
+  : ' Runs in sh.';
 const S = 'string';
 const N = 'number';
 const B = 'boolean';
@@ -30,7 +34,7 @@ const defs = [
   def('delete_path', 'Delete a project file or folder', {project: S, target: S}, ['target']),
   def('create_folder', 'Create a folder in the project', {project: S, folder: S}, ['folder']),
   def('rename_path', 'Rename or move a file/folder', {project: S, from: S, to: S}, ['from', 'to']),
-  def('run_command', 'Run a terminal command inside the project (npm.cmd install X, pip install X, node script.js, etc). 5 min timeout. Do NOT use dev servers (npm run dev/start) here, they hang', {project: S, command: S}, ['command']),
+  def('run_command', 'Run a terminal command inside the project (npm.cmd install X, pip install X, node script.js, etc). 5 min timeout. Do NOT use dev servers (npm run dev/start) here, they hang' + shellNote, {project: S, command: S}, ['command']),
   def('visual_check', 'Render an HTML page in a real browser and return how it LOOKS: screenshot, JS console errors, elements overflowing the screen, and design critique from a vision model. Use it AFTER editing a web page to confirm it looks good and fix what is broken. file = project file (e.g. index.html) or url = http://localhost:PORT', {project: S, file: S, url: S, question: S}, []),
   def('ghidra', 'Query Ghidra for reverse engineering via the TCP server (default port 5093). Commands: HELP, CURRENT, FUNC <addr>, DECOMP <addr>, XREF <addr>, XFROM <addr>, STR <ascii text>, WSTR <utf16 text>, BYTES <hex bytes>, DECOMP_XREF <addr>, TRACE <addr>, NEARSTR <addr>, READPTR <addr> [count], WRITERS <addr>, READERS <addr>, CALLERS <addr>, FINDPTR <addr>, STRUCT <addr> [n], VTABLE <funcaddr>, PCODE <addr>, RETYPE <func> <var> <type>, DEFSTRUCT <name> [size], SETFIELD <struct> <off> <type> [field], VTDUMP <addr> [count], MKPTRS <addr> [count], RTTI <addr|Clase|Ns::Clase>, SETCONV <func> <convention>, PATCH <addr> <hex bytes>, MAKEFUNC <addr>, RENAME_FUNC <addr> <name>, RENAME_SYMBOL <addr> <name>, RENAME_LABEL <addr> <name>, RENAME_LOCAL <func_addr> <old_name> <new_name>, IMPORTXREF <name>. Addresses in hex without 0x, e.g. FUNC 01b25f2a', {command: S, port: N}, ['command']),
   def('ida', 'Query IDA Pro through ida_bridge.py on port 5073. Commands: PING, NAME <addr>, RENAME <addr> <name>, DECOMPILE <addr>, DISASM <addr> [count], FIND <text>, XREFS <addr>, STR <text>, EXPORT [path], QUIT. Use this when the user says IDA or asks about the IDA database.', {command: S, port: N}, ['command']),
@@ -44,7 +48,7 @@ const defs = [
   def('sandbox_start', 'Start a long-running process in a sandbox and return an id', {project: S, command: S, timeoutMs: N}, ['command']),
   def('sandbox_read', 'Read the accumulated output of a started sandbox', {id: S}),
   def('sandbox_stop', 'Stop a started sandbox', {id: S}),
-  def('terminal_start', 'Start a persistent terminal session in the project (use for dev servers/long processes)', {project: S, command: S}, ['command']),
+  def('terminal_start', 'Start a persistent terminal session in the project (use for dev servers/long processes)' + shellNote, {project: S, command: S}, ['command']),
   def('terminal_read', 'Read the output of a terminal session', {id: S}),
   def('terminal_stop', 'Stop a terminal session', {id: S}),
   def('terminal_list', 'List the active terminal sessions', {}),

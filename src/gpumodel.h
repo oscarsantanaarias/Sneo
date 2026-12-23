@@ -351,6 +351,13 @@ struct GpuModel {
     bool nemo=false;
     std::shared_ptr<NemoRun> nemoRun;
     void nemoClear();
+    void nemoMark(int rows);
+    static constexpr int NEMO_TRAIL = 8;
+    bool nemoKeep(int slot, bool keep);
+    bool nemoAccept(int count);
+    // muse: hasta donde se escribio y cuantas palabras se puede volver atras sin haber pisado lo que mira
+    size_t museTop = 0;
+    static constexpr int museBack = 8192, museDraftSpan = 2560 + museBack;
     void nemoClose();
     bool loadNemo();
     std::vector<float> forwardNemo(const std::vector<int>& ids,const std::vector<int>& positions);
@@ -3228,7 +3235,10 @@ struct GpuModel {
             nemoClear();
             return;
         }
-        if(muse) return;
+        if(muse){
+            museTop = 0;
+            return;
+        }
         if(lfm){
             lfmReset();
             return;
@@ -4675,6 +4685,7 @@ struct GpuModel {
             return true;
         }
         int count = (int)accepted.size();
+        if(nemo) return nemoAccept(count);
         if(gemma){
             if(count < 1 || count > gemmaBuffers.everyCap) return false;
             tokens.resize(std::min(tokens.size(), savedTokens[1]));
@@ -4730,6 +4741,12 @@ struct GpuModel {
     }
 
     bool markRows(int rows) {
+        if(nemo){
+            if(rows < 1 || rows > NEMO_TRAIL || (int)tokens.size() + rows > contextLimit) return false;
+            savedTokens[1] = tokens.size();
+            nemoMark(rows);
+            return true;
+        }
         if(muse){
             if(rows<1 || rows>verifyLimit || tokens.size()+rows>contextLimit) return false;
             savedTokens[1]=tokens.size();
@@ -4757,6 +4774,10 @@ struct GpuModel {
 
     bool settleRows(const std::vector<int>& rows) {
         if(muse) return true;
+        if(nemo){
+            nemoMark(0);
+            return true;
+        }
         if(hy4){
             if(!rows.empty() && (int)rows.size() <= hyBuffers.everyCap){
                 hyDraft.from = hyBuffers.normedRows + 4ULL * (rows.size() - 1) * hyShape.hidden;
@@ -7793,7 +7814,18 @@ struct GpuModel {
         if(hy4) return moveHy4(slot, keep);
         if(glm) return moveGlm(slot, keep);
         if(ink) return moveInk(slot, keep);
-        if(muse || nemo) return false;
+        if(nemo) return nemoKeep(slot, keep);
+        if(muse){
+            if(!ready || slot < 0 || slot >= 4) return false;
+            if(keep){
+                savedTokens[slot] = tokens.size();
+                return true;
+            }
+            museTop = std::max(museTop, tokens.size() + 32);
+            if(savedTokens[slot] > tokens.size() || museTop > savedTokens[slot] + museBack) return false;
+            tokens.resize(savedTokens[slot]);
+            return true;
+        }
         if(lfm) return moveLfm(slot, keep);
         if(!ready || slot < 0 || slot >= 4 || !useCuda()) return false;
         settleTail();

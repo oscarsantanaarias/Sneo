@@ -1854,7 +1854,7 @@ inline bool GpuModel::loadMuse(int threads) {
     if(!musePos || !museInput || !museOutput || !musePacked || !museWork[0] || !museWork[1] || !museWork[2] || !museWork[3] || !museWork[4])
         return false;
     for(unsigned i = 0; i < file.layers; i++) {
-        int span = museLocal[i] ? std::min<int64_t>(contextLimit, int64_t(museWindow) + chunk) : contextLimit;
+        int span = museLocal[i] ? std::min<int64_t>(contextLimit, int64_t(museWindow) + chunk + museBack) : contextLimit;
         uint64_t ptr = grab((museHalf ? 4ULL : 8ULL) * kv * span);
         if(!ptr) return false;
         museCache.push_back(ptr);
@@ -1923,7 +1923,7 @@ inline bool GpuModel::loadMuse(int threads) {
                !read(b + "ffn_gate.weight", width, 19968, 12) || !read(b + "ffn_up.weight", width, 19968, 12) ||
                !read(b + "ffn_down.weight", 19968, width, 12))
                 return false;
-            auto ptr = grab(8ULL * 1024 * 2560);
+            auto ptr = grab(8ULL * 1024 * museDraftSpan);
             if(!ptr) return false;
             museDraftCache.push_back(ptr);
         }
@@ -2126,15 +2126,15 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
                     }
                     if(museHalf) {
                         go("museReady", 40, n, 64, 1, query, matrix(b + "attn_q_norm"), key, matrix(b + "attn_k_norm"), value, museDraftCache[i], musePos, none, 32, 8,
-                           2560, -500000.f, 1e-5f);
-                        go("museGlance", 8, 8, 256, 1, query, museDraftCache[i], musePos, z, key, 2560, 2048);
+                           museDraftSpan, -500000.f, 1e-5f);
+                        go("museGlance", 8, 8, 256, 1, query, museDraftCache[i], musePos, z, key, museDraftSpan, 2048);
                         go("museGather", n * 2, 1, 32, 8, z, key, none, musePacked, n, 16);
                         multiply(b + "attn_output", query, z, n, true);
                     } else {
-                        go("musePrepare", 32, n, 64, 1, query, matrix(b + "attn_q_norm"), none, none, musePos, 32, 4096, 2560, -500000.f, 1e-5f);
-                        go("musePrepare", 8, n, 64, 1, key, matrix(b + "attn_k_norm"), museDraftCache[i], value, musePos, 8, 1024, 2560, -500000.f,
+                        go("musePrepare", 32, n, 64, 1, query, matrix(b + "attn_q_norm"), none, none, musePos, 32, 4096, museDraftSpan, -500000.f, 1e-5f);
+                        go("musePrepare", 8, n, 64, 1, key, matrix(b + "attn_k_norm"), museDraftCache[i], value, musePos, 8, 1024, museDraftSpan, -500000.f,
                            1e-5f);
-                        go("museAttend", 32, n, 32, 8, query, none, museDraftCache[i], musePos, 32, 8, 4096, 2560, 2048);
+                        go("museAttend", 32, n, 32, 8, query, none, museDraftCache[i], musePos, 32, 8, 4096, museDraftSpan, 2048);
                         pack(query, 4096, n);
                         multiply(b + "attn_output", query, z, n);
                     }
@@ -2192,7 +2192,7 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
                     multiply(b + "attn_gate", z, gate, n, bricks);
                 }
                 int window = museLocal[i] ? museWindow : contextLimit;
-                int span = std::min<int64_t>(contextLimit, int64_t(window) + chunk);
+                int span = std::min<int64_t>(contextLimit, int64_t(window) + chunk + museBack);
                 float theta = museLocal[i] ? museTheta : 0.f;
                 if(museHalf) {
                     int eights = (n + 7) / 8, pieces = n > 32 ? 2 : (distant ? 40 : 24) / eights;
@@ -2269,9 +2269,9 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
                     multiply(b + "attn_k", gate, key, n, bricks && i > 0);
                     multiply(b + "attn_v", gate, value, n, bricks);
                     if(museHalf) go("museReady", 8, n, 64, 1, none, none, key, matrix(b + "attn_k_norm"), value, museDraftCache[i], musePos, tree ? museTree : none, 0, 8,
-                                    2560, -500000.f, 1e-5f);
-                    else if(tree) go("museTreePrepare", 8, n, 64, 1, key, matrix(b + "attn_k_norm"), museDraftCache[i], value, musePos, museTree, 8, 1024, 2560, -500000.f, 1e-5f);
-                    else go("musePrepare", 8, n, 64, 1, key, matrix(b + "attn_k_norm"), museDraftCache[i], value, musePos, 8, 1024, 2560, -500000.f,
+                                    museDraftSpan, -500000.f, 1e-5f);
+                    else if(tree) go("museTreePrepare", 8, n, 64, 1, key, matrix(b + "attn_k_norm"), museDraftCache[i], value, musePos, museTree, 8, 1024, museDraftSpan, -500000.f, 1e-5f);
+                    else go("musePrepare", 8, n, 64, 1, key, matrix(b + "attn_k_norm"), museDraftCache[i], value, musePos, 8, 1024, museDraftSpan, -500000.f,
                        1e-5f);
                 }
             }
@@ -2352,10 +2352,10 @@ inline bool GpuModel::museKeep(const std::vector<int>& path) {
     if(cudaLink().copyUp(museTree + 256, list.data(), 4 * list.size())) return false;
     auto step = [&] {
         for(unsigned i = 0; i < file.layers; i++){
-            int span = museLocal[i] ? std::min<int64_t>(contextLimit, int64_t(museWindow) + chunk) : contextLimit;
+            int span = museLocal[i] ? std::min<int64_t>(contextLimit, int64_t(museWindow) + chunk + museBack) : contextLimit;
             go("museKeepPath", museGroups, 1, 256, 1, museCache[i], musePos, museTree + 256, museHalf ? museGroups * 128 : museGroups * 256, span);
         }
-        for(uint64_t cache : museDraftCache) go("museKeepPath", 8, 1, 256, 1, cache, musePos, museTree + 256, museHalf ? 1024 : 2048, 2560);
+        for(uint64_t cache : museDraftCache) go("museKeepPath", 8, 1, 256, 1, cache, musePos, museTree + 256, museHalf ? 1024 : 2048, museDraftSpan);
     };
     if(!replay(tokenGraphs[300], step)) step();
     return waitStream() == 0 && !failed;

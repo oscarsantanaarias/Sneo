@@ -8,8 +8,16 @@ const repos = [
   {repo: 'ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF', family: 'Qwen3.8 Flash Next', kind: 'General', arch: 'qwen4exp', tuned: true, sneoDraft: true},
   {repo: 'unsloth/Qwen3.8-Flash-Next-GGUF', family: 'Qwen3.8 Flash Next', kind: 'General', arch: 'qwen4exp', tuned: false, base: 'Qwen3.8-Flash-Next-', sneoDraft: true},
   {repo: 'unsloth/Qwen4-35B-A3B-GGUF', family: 'Qwen4 35B-A3B', kind: 'General', arch: 'qwen4exp', tuned: false, base: 'Qwen4-35B-A3B-', sub: 'Qwen4-35B-A3B', mtp: true},
-  {repo: 'unsloth/Qwen3.6-35B-A3B-GGUF', family: 'Qwen3.6 35B-A3B', kind: 'General', arch: 'qwen35moe', tuned: false, base: 'Qwen3.6-35B-A3B-'}
+  {repo: 'unsloth/Qwen3.6-35B-A3B-GGUF', family: 'Qwen3.6 35B-A3B', kind: 'General', arch: 'qwen35moe', tuned: false, base: 'Qwen3.6-35B-A3B-'},
+  // only deja las versiones con pesos que el motor lee, tested es la que ya probamos
+  {repo: 'unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF', family: 'Mistral 5 Nano NemoChonk 95B-A7B', kind: 'General', arch: 'nemochonk', base: 'NemoChonk-Nano-95B-A7B-Preview-', sub: 'NemoChonk', only: ['UD-IQ3_XXS', 'UD-Q3_K_XL', 'UD-Q4_K_XL', 'UD-Q8_K_XL'], tested: 'UD-IQ3_XXS'},
+  {repo: 'Xylolabs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF', family: 'Mistral 5 Nano NemoChonk 95B-A7B', kind: 'General', arch: 'nemochonk', base: 'NemoChonk-Nano-95B-A7B-Preview-', sub: 'NemoChonk', only: ['GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XL', 'MXFP4_MOE']},
+  // el camino rapido de muse es solo para int4, en las demas su borrador no ayuda y no se baja
+  {repo: 'meta-models/Muse-Glimmer-1.5-30B-GGUF', family: 'Muse Glimmer 1.5 30B', kind: 'General', arch: 'muse-glimmer', base: 'Muse-Glimmer-1.5-30B-', sub: 'Muse-Glimmer-1.5-30B', only: ['INT4-Q4_K'], tested: 'INT4-Q4_K', ownDraft: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf'},
+  {repo: 'unsloth/Muse-Glimmer-1.5-30B-GGUF', family: 'Muse Glimmer 1.5 30B', kind: 'General', arch: 'muse-glimmer', base: 'Muse-Glimmer-1.5-30B-', sub: 'Muse-Glimmer-1.5-30B', only: ['UD-IQ2_XXS', 'UD-IQ3_M', 'UD-Q5_K_M', 'UD-Q6_K_XL', 'Q8_0']}
 ];
+// muse va entero en la tarjeta: ademas del modelo caben su borrador, el contexto y la memoria de trabajo
+const museRoom = 4 * 1024 ** 3;
 const knownTypes = new Set([0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 39, 42]);
 const valueSizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8};
 const gb = 1024 ** 3;
@@ -36,7 +44,7 @@ const readCatalog = async () => {
 
   const options = [];
 
-  for(const {repo, family, kind, arch, tuned, base, sub, sneoDraft, mtp} of repos){
+  for(const {repo, family, kind, arch, tuned, base, sub, sneoDraft, mtp, only, tested, ownDraft} of repos){
     const placed = (from) => sub ? path.posix.join(sub, from) : from;
     const info = await hubJson(`https://huggingface.co/api/models/${repo}`);
     const tree = await hubJson(`https://huggingface.co/api/models/${repo}/tree/${info.sha}?recursive=1`);
@@ -57,8 +65,12 @@ const readCatalog = async () => {
         continue;
       }
 
+      if(only && !only.includes(quant)){
+        continue;
+      }
+
       const id = `${repo}:${quant}`;
-      const group = groups.get(id) || {id, repo, revision: info.sha, family, kind, arch, tuned, sneoDraft, quant, label: `${kind} ${quant}`, files: [], total: 0};
+      const group = groups.get(id) || {id, repo, revision: info.sha, family, kind, arch, tuned: !!tuned, tested: tested === quant, sneoDraft, quant, label: `${kind} ${quant}`, files: [], total: 0};
       group.files.push({path: placed(entry.path), from: entry.path, name, size: entry.size || entry.lfs?.size || 0, oid: entry.lfs?.oid || entry.oid || ''});
       group.total += entry.size || entry.lfs?.size || 0;
       groups.set(id, group);
@@ -79,6 +91,12 @@ const readCatalog = async () => {
         group.reader = {path: path.posix.join(path.posix.dirname(group.files[0].path), name), from: reader.path, name, size: reader.size || reader.lfs?.size || 0, oid: reader.lfs?.oid || reader.oid || ''};
       }
       group.drafts = drafts.map(draft => ({path: placed(draft.path), from: draft.path, name: path.posix.basename(draft.path), size: draft.size || draft.lfs?.size || 0, oid: draft.lfs?.oid || draft.oid || ''}));
+      const own = ownDraft && tree.find(entry => entry.type === 'file' && entry.path === ownDraft);
+      if(own){
+        // muse busca su borrador al lado y con su mismo nombre
+        const name = `dflash-${group.files[0].name}`;
+        group.drafts = [{path: path.posix.join(path.posix.dirname(group.files[0].path), name), from: own.path, name, size: own.size || own.lfs?.size || 0, oid: own.lfs?.oid || own.oid || ''}];
+      }
       options.push(group);
     }
   }
@@ -156,6 +174,11 @@ const draftHome = (option, local) => {
   }
 
   const dir = path.dirname(have.full);
+
+  if(option.arch === 'muse-glimmer'){
+    return dir;
+  }
+
   return path.basename(dir) === path.posix.dirname(option.files[0].from) ? path.dirname(dir) : dir;
 };
 
@@ -186,7 +209,9 @@ export const modelCatalog = async (baseUrl) => {
       }
     }
 
-    const ratio = memory ? option.total / memory : 99;
+    const whole = option.arch === 'muse-glimmer';
+    const room = whole ? Math.max(0, facts.vramTotal - museRoom) : memory;
+    const ratio = room ? option.total / room : 99;
     const needed = option.total - present - shared;
     const readerThere = !option.reader || !facts.folder || [path.join(facts.folder, ...option.reader.path.split('/')), path.join(facts.folder, option.reader.name)].some(place => fs.existsSync(place) && fs.statSync(place).size === option.reader.size);
     const readerNeeded = readerThere ? 0 : option.reader.size;
@@ -215,7 +240,9 @@ export const modelCatalog = async (baseUrl) => {
       draftApart: !!option.sneoDraft,
       diskOk: needed + readerNeeded + (option.sneoDraft ? 0 : draftNeeded) <= Math.max(0, diskFree - 2 * gb),
       ratio,
+      tested: option.tested,
       runs:
+        whole ? ratio > 1 ? 'Needs a card with more video memory' : option.tested ? 'Runs whole on the card, the fastest one' : 'Runs whole on the card, much slower than INT4' :
         ratio <= 1 ? 'Runs from memory' :
         ratio <= 2.3 ? 'Hot experts stay in memory, the rest come from the SSD' :
         ratio <= 4 ? 'Reads many experts from the SSD each token (slower)' :
@@ -230,7 +257,7 @@ export const modelCatalog = async (baseUrl) => {
       const any = own.filter(item => item.ratio <= limit);
       return tuned.length ? tuned[tuned.length - 1] : any[any.length - 1];
     };
-    const pick = best(1) || best(2.3) || own[0];
+    const pick = own.find(item => item.tested && item.ratio <= 1) || best(1) || best(2.3) || own[0];
 
     if(pick){
       pick.recommended = true;
@@ -426,7 +453,7 @@ const runDownload = async (option, folder, baseUrl, part) => {
   job.note = '';
 
   for(const file of files){
-    const target = home && option.drafts.includes(file) ? path.join(home, 'MTP', file.name) : path.join(folder, ...file.path.split('/'));
+    const target = home && option.drafts.includes(file) ? path.join(home, option.arch === 'muse-glimmer' ? '' : 'MTP', file.name) : path.join(folder, ...file.path.split('/'));
     await fsp.mkdir(path.dirname(target), {recursive: true});
     job.file = file.name;
 

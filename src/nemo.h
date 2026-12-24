@@ -1076,6 +1076,8 @@ inline void nemoFetch(const TensorInfo* t,int type,const uint8_t* from,uint64_t 
     uint64_t each=t->bytes/512;
     if(type<100) memcpy(to,from+e*each,each);
     else for(int r=0;r<rows;r++) nemoReorder(t->type,from+e*each+r*(each/rows),cols,(uint8_t*)to+r*(bytes/rows));
+    // ya esta copiado: windows puede usar esa ram para otra cosa, y el archivo sigue en su cache mientras sobre
+    VirtualUnlock((LPVOID)(from+e*each),(SIZE_T)each);
 }
 
 inline bool GpuModel::loadNemo(int threads){
@@ -1325,7 +1327,8 @@ inline bool GpuModel::loadNemo(int threads){
     memory.dwLength=sizeof(memory);
     GlobalMemoryStatusEx(&memory);
     uint64_t ramRoom=memory.ullAvailPhys>(4ULL<<30)?memory.ullAvailPhys-(4ULL<<30):0;
-    if(hostBudget) ramRoom=std::min(ramRoom,hostBudget);
+    // el programa no puede pasar de hostBudget, y lo que se lee del disco tambien necesita sitio
+    if(hostBudget) ramRoom=std::min<uint64_t>(ramRoom,hostBudget>(3ULL<<30)?hostBudget-(3ULL<<30):0);
     const int keep=(int)std::min<uint64_t>(512,ramRoom/each);
     // cada tanda trae casi todos los que faltan, asi que las grandes leen mucho mas rapido: solo se achican si no queda sitio
     if(wide && slotsWith(NemoRun::BATCH*(400ULL<<10))<12) run.batch=512;
@@ -1396,6 +1399,8 @@ inline bool GpuModel::loadNemo(int threads){
         problem.clear();
     }
 
+    // las matrices fijas ya estan en la tarjeta, sus paginas del archivo sobran en la ram
+    for(const auto& t : file.tensors) if(maps[t.file].base) VirtualUnlock((LPVOID)(maps[t.file].base+t.offset),(SIZE_T)t.bytes);
     // el resto de la tarjeta es para los expertos, el mismo numero de puestos en cada capa
     run.slotCount=slotsWith(0);
     if(run.slotCount<12){
@@ -1465,11 +1470,6 @@ inline bool GpuModel::loadNemo(int threads){
         }
     });
     for(auto& r : readers) r.join();
-    // los expertos ya tienen su copia: la parte del archivo que se leyo se suelta y windows la puede dar a otros
-    for(int i : homes){
-        NemoRun::Layer& L=run.layers[i];
-        for(const TensorInfo* t : {L.upHome,L.downHome}) VirtualUnlock((LPVOID)(maps[t->file].base+t->offset),(SIZE_T)t->bytes);
-    }
     run.clock=run.slotCount+1;
     bool learned=false;
     for(int i=0;i<40;i++){
@@ -1490,6 +1490,8 @@ inline bool GpuModel::loadNemo(int threads){
         }
     }
     std::cout<<"nemo: "<<(learned?"experts placed from the heat map":"no heat map yet, it learns while you use it")<<std::endl;
+    // los de la tarjeta tambien tienen copia en la ram, el panel cuenta como del disco solo lo que falta aqui
+    warmPinnedBytes=held;
     // con expertos en el disco hace falta donde recibirlos, sin eso se lee de a pocas palabras
     run.wide=wide && (run.landing || std::all_of(run.layers.begin(),run.layers.end(),[](const NemoRun::Layer& L){return !L.routed || (int)L.lives.size()==512;}));
     for(int i=0;i<NemoRun::SETS;i++) if(queue.eventCreate(&run.moved[i],0) || queue.eventCreate(&run.freed[i],0)) run.wide=false;

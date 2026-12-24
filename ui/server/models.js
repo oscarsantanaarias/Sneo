@@ -10,14 +10,16 @@ const repos = [
   {repo: 'unsloth/Qwen4-35B-A3B-GGUF', family: 'Qwen4 35B-A3B', kind: 'General', arch: 'qwen4exp', tuned: false, base: 'Qwen4-35B-A3B-', sub: 'Qwen4-35B-A3B', mtp: true},
   {repo: 'unsloth/Qwen3.6-35B-A3B-GGUF', family: 'Qwen3.6 35B-A3B', kind: 'General', arch: 'qwen35moe', tuned: false, base: 'Qwen3.6-35B-A3B-'},
   // only deja las versiones con pesos que el motor lee, tested es la que ya probamos
-  {repo: 'unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF', family: 'Mistral 5 Nano NemoChonk 95B-A7B', kind: 'General', arch: 'nemochonk', base: 'NemoChonk-Nano-95B-A7B-Preview-', sub: 'NemoChonk', only: ['UD-IQ3_XXS', 'UD-Q3_K_XL', 'UD-Q4_K_XL', 'UD-Q8_K_XL'], tested: 'UD-IQ3_XXS'},
-  {repo: 'Xylolabs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF', family: 'Mistral 5 Nano NemoChonk 95B-A7B', kind: 'General', arch: 'nemochonk', base: 'NemoChonk-Nano-95B-A7B-Preview-', sub: 'NemoChonk', only: ['GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XL', 'MXFP4_MOE']},
+  {repo: 'unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF', family: 'Mistral 5 Nano NemoChonk 95B-A7B', kind: 'General', arch: 'nemochonk', base: 'NemoChonk-Nano-95B-A7B-Preview-', sub: 'NemoChonk', only: ['UD-IQ3_XXS', 'UD-Q3_K_XL', 'UD-Q4_K_XL', 'UD-Q8_K_XL'], tested: 'UD-IQ3_XXS', ownDraft: 'model.safetensors', draftRepo: 'TensorFold/NemoChonk-Nano-95B-A7B-DFlash2'},
+  {repo: 'Xylolabs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF', family: 'Mistral 5 Nano NemoChonk 95B-A7B', kind: 'General', arch: 'nemochonk', base: 'NemoChonk-Nano-95B-A7B-Preview-', sub: 'NemoChonk', only: ['GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XL', 'MXFP4_MOE'], ownDraft: 'model.safetensors', draftRepo: 'TensorFold/NemoChonk-Nano-95B-A7B-DFlash2'},
   // int4 y las de quick van por el camino rapido y bajan el borrador, en las demas no ayuda
   {repo: 'meta-models/Muse-Glimmer-1.5-30B-GGUF', family: 'Muse Glimmer 1.5 30B', kind: 'General', arch: 'muse-glimmer', base: 'Muse-Glimmer-1.5-30B-', sub: 'Muse-Glimmer-1.5-30B', only: ['INT4-Q4_K'], tested: 'INT4-Q4_K', ownDraft: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf'},
   {repo: 'unsloth/Muse-Glimmer-1.5-30B-GGUF', family: 'Muse Glimmer 1.5 30B', kind: 'General', arch: 'muse-glimmer', base: 'Muse-Glimmer-1.5-30B-', sub: 'Muse-Glimmer-1.5-30B', only: ['UD-IQ2_XXS', 'UD-IQ3_M', 'UD-Q5_K_M', 'UD-Q6_K_XL', 'Q8_0'], quick: ['UD-Q5_K_M'], ownDraft: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', draftRepo: 'meta-models/Muse-Glimmer-1.5-30B-GGUF'}
 ];
 // muse va entero en la tarjeta: ademas del modelo caben su borrador, el contexto y la memoria de trabajo
 const museRoom = 4 * 1024 ** 3;
+// el borrador de nemochonk ocupa 1.8 GB de la tarjeta, en las de menos de 12 rinden mas los expertos
+const nemoDraftCard = 11 * 1024 ** 3;
 const knownTypes = new Set([0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 39, 42]);
 const valueSizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8};
 const gb = 1024 ** 3;
@@ -89,6 +91,12 @@ const readCatalog = async () => {
       return own.find(entry => /q8_0/i.test(entry.path)) || own[0];
     }).filter(Boolean) : [];
 
+    if(draftRepo && !seen[draftRepo]){
+      const draftInfo = await hubJson(`https://huggingface.co/api/models/${draftRepo}`).catch(() => null);
+      const draftTree = draftInfo && await hubJson(`https://huggingface.co/api/models/${draftRepo}/tree/${draftInfo.sha}?recursive=1`).catch(() => null);
+      if(draftTree) seen[draftRepo] = {tree: draftTree, revision: draftInfo.sha};
+    }
+
     for(const group of groups.values()){
       group.files.sort((a, b) => a.name.localeCompare(b.name));
       if(reader && arch === 'qwen4exp'){
@@ -100,7 +108,7 @@ const readCatalog = async () => {
       const own = ownDraft && (!quick || group.quick) && from?.tree.find(entry => entry.type === 'file' && entry.path === ownDraft);
       if(own){
         // muse busca su borrador al lado: el de su mismo nombre o el de int4
-        const name = draftRepo ? ownDraft : `dflash-${group.files[0].name}`;
+        const name = arch === 'nemochonk' ? `DFlash2/${ownDraft}` : draftRepo ? ownDraft : `dflash-${group.files[0].name}`;
         group.drafts = [{repo: draftRepo || repo, revision: from.revision, path: path.posix.join(path.posix.dirname(group.files[0].path), name), from: own.path, name, size: own.size || own.lfs?.size || 0, oid: own.lfs?.oid || own.oid || ''}];
       }
       options.push(group);
@@ -124,14 +132,16 @@ const localFiles = async (folder) => {
         continue;
       }
 
-      if(!entry.isFile() || !entry.name.endsWith('.gguf')){
+      const chonkDraft = entry.name === 'model.safetensors' && path.basename(dir) === 'DFlash2';
+
+      if(!entry.isFile() || !(entry.name.endsWith('.gguf') || chonkDraft)){
         continue;
       }
 
       const stat = await fsp.stat(full).catch(() => null);
 
       if(stat){
-        found.set(entry.name.toLowerCase(), {full, size: stat.size});
+        found.set(chonkDraft ? 'dflash2/model.safetensors' : entry.name.toLowerCase(), {full, size: stat.size});
       }
     }
   };
@@ -175,13 +185,14 @@ const sameFile = (file, options, local) => {
 const draftHome = (option, local) => {
   const have = local.get(option.files[0].name.toLowerCase());
 
-  if(!have || have.size !== option.files[0].size){
+  // aunque en la tienda haya una subida mas nueva, el borrador sirve igual y va al lado del que hay
+  if(!have){
     return '';
   }
 
   const dir = path.dirname(have.full);
 
-  if(option.arch === 'muse-glimmer'){
+  if(['muse-glimmer', 'nemochonk'].includes(option.arch)){
     return dir;
   }
 
@@ -222,6 +233,7 @@ export const modelCatalog = async (baseUrl) => {
     const needed = option.total - present - shared;
     const readerThere = !option.reader || !facts.folder || [path.join(facts.folder, ...option.reader.path.split('/')), path.join(facts.folder, option.reader.name)].some(place => fs.existsSync(place) && fs.statSync(place).size === option.reader.size);
     const readerNeeded = readerThere ? 0 : option.reader.size;
+    const draftSmall = option.arch === 'nemochonk' && facts.vramTotal > 0 && facts.vramTotal < nemoDraftCard;
     const draftSize = option.sneoDraft ? sneoDraftBytes : option.drafts.reduce((sum, file) => sum + file.size, 0);
     const draftNeeded = option.sneoDraft
       ? facts.sneoDraft ? 0 : sneoDraftBytes
@@ -245,8 +257,9 @@ export const modelCatalog = async (baseUrl) => {
       readerSize: option.reader?.size || 0,
       draftNeeded,
       draftSize,
+      draftSmall,
       draftApart: !!option.sneoDraft,
-      diskOk: needed + readerNeeded + (option.sneoDraft ? 0 : draftNeeded) <= Math.max(0, diskFree - 2 * gb),
+      diskOk: needed + readerNeeded + (option.sneoDraft || draftSmall ? 0 : draftNeeded) <= Math.max(0, diskFree - 2 * gb),
       ratio,
       tested: option.tested,
       runs:
@@ -452,10 +465,10 @@ const fetchFile = async (url, file, target, signal) => {
   made.files.add(target);
 };
 
-const runDownload = async (option, folder, baseUrl, part) => {
+const runDownload = async (option, folder, baseUrl, part, vram = 0) => {
   const signal = stopper.signal;
   const link = (file) => `https://huggingface.co/${file.repo || option.repo}/resolve/${file.revision || option.revision}/${(file.from || file.path).split('/').map(encodeURIComponent).join('/')}`;
-  const files = part === 'draft' ? option.drafts : [...option.files, option.reader, ...option.drafts].filter(Boolean);
+  const files = part === 'draft' ? option.drafts : [...option.files, option.reader, ...(option.arch === 'nemochonk' && vram > 0 && vram < nemoDraftCard ? [] : option.drafts)].filter(Boolean);
   job = {state: 'checking', id: option.id, label: option.label, file: option.files[0].name, done: 0, total: files.reduce((sum, file) => sum + file.size, 0), speed: 0, problem: '', note: 'checking the model header'};
   const options = await readCatalog();
   const home = draftHome(option, await localFiles(folder));
@@ -465,7 +478,7 @@ const runDownload = async (option, folder, baseUrl, part) => {
   job.note = '';
 
   for(const file of files){
-    const target = home && option.drafts.includes(file) ? path.join(home, option.arch === 'muse-glimmer' ? '' : 'MTP', file.name) : path.join(folder, ...file.path.split('/'));
+    const target = home && option.drafts.includes(file) ? path.join(home, ['muse-glimmer', 'nemochonk'].includes(option.arch) ? '' : 'MTP', file.name) : path.join(folder, ...file.path.split('/'));
     await fsp.mkdir(path.dirname(target), {recursive: true});
     job.file = file.name;
 
@@ -533,7 +546,7 @@ export const startDownload = async (id, baseUrl, part) => {
     made = {id, files: new Set()};
   }
 
-  working = runDownload(option, facts.folder, baseUrl, part).catch(e => {
+  working = runDownload(option, facts.folder, baseUrl, part, facts.vramTotal).catch(e => {
     job.speed = 0;
     job.state = stopper?.signal.aborted ? 'paused' : 'error';
     job.problem = stopper?.signal.aborted ? '' : e.message;

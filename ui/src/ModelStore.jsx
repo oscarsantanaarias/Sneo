@@ -185,7 +185,7 @@ export default function ModelStore({apiUrl, onClose, onReady}) {
                       ? tr('No draft')
                       : !item.draftNeeded
                         ? tr('Draft on disk')
-                        : item.draftApart || item.installed ? tr('Draft apart') : tr('Draft included')}
+                        : item.draftSmall ? tr('Draft needs a 12 GB card') : item.draftApart || item.installed ? tr('Draft apart') : tr('Draft included')}
                   </span>
                   {item.installed && <span className="store-tag">{tr('On disk')}</span>}
                   {item.older && <span className="store-tag warn">{tr('Older upload on disk')}</span>}
@@ -211,7 +211,7 @@ export default function ModelStore({apiUrl, onClose, onReady}) {
                     {busy === item.id ? tr('Starting...') : tr('Get picture reader {0}', gb(item.readerNeeded))}
                   </button>
                 )}
-                {item.draftNeeded > 0 && (item.installed || item.draftApart) && (
+                {item.draftNeeded > 0 && (
                   <button
                     type="button"
                     className="btn btn-ghost"
@@ -237,7 +237,7 @@ export default function ModelStore({apiUrl, onClose, onReady}) {
                         ? tr('Starting...')
                         : !item.diskOk
                           ? tr('Not enough disk')
-                          : tr('Download {0}', gb(item.needed + item.readerNeeded + (item.draftApart ? 0 : item.draftNeeded || 0)))}
+                          : tr('Download {0}', gb(item.needed + item.readerNeeded + (item.draftApart || item.draftSmall ? 0 : item.draftNeeded || 0)))}
                     </button>
                   )}
               </div>

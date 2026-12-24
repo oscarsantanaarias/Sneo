@@ -94,10 +94,10 @@ button:disabled {
   align-items: center;
   justify-content: center;
   margin-bottom: 12px;
-  color: #1a1200;
-  background: linear-gradient(140deg, var(--accent-hi), var(--accent));
-  border-radius: 10px;
-  font-size: 15px;
+}
+
+.rail-logo img {
+  width: 100%;
 }
 
 .rail-btn {

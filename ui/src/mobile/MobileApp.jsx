@@ -1,3 +1,4 @@
+import mark from '../marca.svg';
 import React from 'react';
 import { useEffect, useState } from 'react';
 import { tr, setLanguage } from '../i18n.js';
@@ -48,7 +49,7 @@ function Pair({onDone}){
 
   return (
     <div className="m-pair">
-      <div className="m-logo"><i className="fa-solid fa-cube"></i></div>
+      <div className="m-logo"><img src={mark} alt="" /></div>
       <h1>{tr('Use Sneo from this phone')}</h1>
       <p>{tr('On the PC open Phone in Sneo and scan the code, or type the code here.')}</p>
       <input

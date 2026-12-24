@@ -52,10 +52,10 @@ body.phone-body textarea {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #1a1200;
-  background: linear-gradient(140deg, var(--accent-hi), var(--accent));
-  border-radius: 14px;
-  font-size: 22px;
+}
+
+.m-logo img {
+  width: 100%;
 }
 
 .m-code {

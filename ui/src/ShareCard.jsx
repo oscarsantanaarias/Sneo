@@ -60,6 +60,13 @@ export default function ShareCard({apiUrl}){
         </label>
       </div>
       <span className="agents-hint">{tr('Your friend uses the model loaded here from their own agent. They can only talk to the model: whatever their agent runs, runs on their PC.')}</span>
+      <label className="agents-field">
+        <span>{tr('Model to share')}</span>
+        <select value={state?.shared || 'first'} disabled={!state} onFocus={() => call()} onChange={(e) => call('POST', '/model', {shared: e.target.value})}>
+          <option value="first">{`${tr('First model')} · ${state?.models?.first || tr('not loaded')}`}</option>
+          <option value="second">{`${tr('Second model')} · ${state?.models?.second || tr('not loaded')}`}</option>
+        </select>
+      </label>
       {(notice || state?.problem) && <span className="agents-notice">{notice || state.problem}</span>}
       {state?.starting && <span className="agents-hint">{tr('Opening the connection, the first time it downloads the tunnel program...')}</span>}
       {state?.url && row('url', tr('API address'), state.url)}

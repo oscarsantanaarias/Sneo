@@ -19,6 +19,7 @@ let tunnel = null;
 let link = '';
 let starting = false;
 let problem = '';
+let shared = 'first';
 
 const newKey = () => `sneo-${crypto.randomBytes(24).toString('hex')}`;
 
@@ -93,9 +94,22 @@ export const buildGate = ({readKey: currentKey, engineUrl, log = writeShareLog})
 });
 
 // el motor escucha en ipv4, localhost en node puede irse a ::1
-const engineUrl = async () => {
+const secondUrl = 'http://127.0.0.1:8001';
+
+const firstUrl = async () => {
   const settings = await readSettings();
   return (settings.providerBaseUrl || 'http://127.0.0.1:8000').trim().replace('//localhost', '//127.0.0.1');
+};
+
+export const engineUrl = async () => shared === 'second' ? secondUrl : await firstUrl();
+
+const loadedName = async (url) => {
+  try {
+    const answer = await fetch(new URL('/v1/models', url), {signal: AbortSignal.timeout(2000)});
+    return String((await answer.json()).data?.[0]?.id || '');
+  } catch(e) {
+    return '';
+  }
 };
 
 const tunnelFile = async () => {
@@ -182,13 +196,19 @@ const startShare = async () => {
 
 process.on('exit', () => tunnel?.kill());
 
-const describe = async () => ({
-  enabled: Boolean(gate),
-  starting,
-  url: link ? `${link}/v1` : '',
-  key: await readKey(),
-  problem
-});
+const describe = async () => {
+  const [first, second] = await Promise.all([firstUrl().then(loadedName), loadedName(secondUrl)]);
+
+  return {
+    enabled: Boolean(gate),
+    starting,
+    url: link ? `${link}/v1` : '',
+    key: await readKey(),
+    problem,
+    shared,
+    models: {first, second}
+  };
+};
 
 export const shareAdmin = () => {
   const router = express.Router();
@@ -203,6 +223,15 @@ export const shareAdmin = () => {
       stopShare();
     }
 
+    return res.status(200).json(await describe());
+  });
+
+  router.post('/model', async (req, res) => {
+    if(!['first', 'second'].includes(req.body?.shared)){
+      return res.status(400).json({message: 'Pick the first or the second model'});
+    }
+
+    shared = req.body.shared;
     return res.status(200).json(await describe());
   });
 

@@ -988,6 +988,8 @@
   "Delete question and answer": "Borrar pregunta y respuesta",
   "Delete this question and its answer? Files it changed stay as they are.": "¿Borrar esta pregunta y su respuesta? Los archivos que cambió se quedan como están.",
   "This chat changed. Open it again and try once more.": "Este chat cambió. Ábrelo otra vez y vuelve a intentarlo.",
+  "Model to share": "Modelo a compartir",
+  "not loaded": "sin cargar",
   "Share with a friend": "Compartir con un amigo",
   "Your friend uses the model loaded here from their own agent. They can only talk to the model: whatever their agent runs, runs on their PC.": "Tu amigo usa el modelo cargado aquí desde su propio agente. Solo puede hablar con el modelo: lo que su agente ejecute, se ejecuta en su PC.",
   "Opening the connection, the first time it downloads the tunnel program...": "Abriendo la conexión, la primera vez descarga el programa del túnel...",

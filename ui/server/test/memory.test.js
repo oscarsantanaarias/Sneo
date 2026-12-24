@@ -14,7 +14,7 @@ let online = true;
 before(() => {
   globalThis.fetch = async (url, options) => {
     if(!online) throw new TypeError('fetch failed');
-    const text = JSON.parse(options.body).prompt;
+    const text = JSON.parse(options.body).text;
     return new Response(JSON.stringify({embedding: [/gato|felino/.test(text) ? 9 : 0, /carro/.test(text) ? 9 : 0, 1]}));
   };
 });
@@ -42,7 +42,7 @@ test('without the embedding model the text is kept and found by words, and by me
   assert.equal(saved.saved, true);
   const words = await vectorRecall({query: 'gato'});
   assert.equal(words.results[0].id, saved.id);
-  assert.match(words.note, /Ollama/);
+  assert.match(words.note, /search model/);
   online = true;
   assert.equal((await vectorRecall({query: 'felino'})).results[0].id, saved.id);
 });

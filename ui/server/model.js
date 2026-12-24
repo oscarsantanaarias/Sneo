@@ -602,25 +602,6 @@ export const askVision = async (prompt, imageBase64) => {
   return res.choices?.[0]?.message?.content || '';
 };
 
-export const getEmbedding = async (text) => {
-  const req = await fetch(`${runnerUrl}/api/embeddings`, {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({
-      model: process.env.EMBED_MODEL || 'nomic-embed-text',
-      prompt: String(text || '').slice(0, 8000)
-    })
-  });
-
-  const res = await req.json();
-
-  if(!req.ok || !Array.isArray(res.embedding)){
-    throw new Error(res.error || 'Error generando embedding. Esta bajado nomic-embed-text?');
-  }
-
-  return res.embedding;
-};
-
 export const askModelChat = async (messages, tools, run, modelOverride) => {
   const currentModel = cleanText(modelOverride) || await getCurrentModel();
   const provider = await getProvider();

@@ -2,7 +2,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { paths } from './config.js';
 import { getProjectPath, relativePath } from './projects.js';
-import { getEmbedding } from './model.js';
+import { getEmbedding } from './meaning.js';
 import { cleanText } from './storage.js';
 
 const indexFile = path.join(paths.dataDir, 'embeddings.json');

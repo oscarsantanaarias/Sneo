@@ -83,6 +83,10 @@ D:\Models\
         Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf
 ```
 
+## Search by meaning
+
+Agent memory and code search compare texts by meaning with a small extra model, nomic-embed-text v1.5. Sneo runs it on the processor, so it takes no video memory and Ollama is not needed. It is downloaded once, 274 MB, the first time an agent saves a memory or searches the code. It works best when the question and the saved text are in the same language.
+
 ## Models you already downloaded with Ollama or another app
 
 No need to download them again: Sneo runs them straight from the other app's files, so nothing is copied.

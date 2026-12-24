@@ -1,12 +1,12 @@
 import path from 'path';
 import { paths } from './config.js';
 import { wordScore } from './memory.js';
-import { getEmbedding } from './model.js';
+import { getEmbedding } from './meaning.js';
 import { cleanText, makeId, readJson, updateJson } from './storage.js';
 
 const storePath = path.join(paths.dataDir, 'vectormem.json');
 const pieceSize = 3000;
-const noVectors = 'Search by meaning is off: the embedding model did not answer (it needs Ollama running with nomic-embed-text). Matched by words instead.';
+const noVectors = 'Search by meaning is off: the search model did not answer (Sneo downloads it the first time, 274 MB, and the engine must be open). Matched by words instead.';
 
 const cosine = (a, b) => {
   let dot = 0;

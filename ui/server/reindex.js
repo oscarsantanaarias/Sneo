@@ -1,7 +1,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { paths } from './config.js';
-import { getEmbedding } from './model.js';
+import { getEmbedding } from './meaning.js';
 import { toolGhidra } from './tools.js';
 import { cleanText } from './storage.js';
 

@@ -2,12 +2,10 @@ import React from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { tr } from './i18n.js';
 import AgentChats from './AgentChats.jsx';
-import AgentTeam from './AgentTeam.jsx';
 import AgentModels from './AgentModels.jsx';
 
 const tabs = [
   {value: 'chats', label: 'Conversations', icon: 'fa-solid fa-comments'},
-  {value: 'team', label: 'Team run', icon: 'fa-solid fa-diagram-project'},
   {value: 'models', label: 'Models', icon: 'fa-solid fa-layer-group'}
 ];
 
@@ -122,10 +120,6 @@ export default function AgentsView({apiUrl, projects = [], project = ''}){
 
       <div className="agents-panel agents-fill" hidden={tab !== 'chats'}>
         <AgentChats apiUrl={apiUrl} routes={routes} projects={projects} project={project} saveFirst={saveRoutes} />
-      </div>
-
-      <div className="agents-panel" hidden={tab !== 'team'}>
-        <AgentTeam apiUrl={apiUrl} routes={routes} projects={projects} project={project} saveFirst={saveRoutes} />
       </div>
 
       <div className="agents-panel" hidden={tab !== 'models'}>

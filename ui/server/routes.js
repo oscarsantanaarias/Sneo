@@ -13,7 +13,7 @@ import { sandboxRead, sandboxStart, sandboxStop } from './sandbox.js';
 import { cleanText, makeId, pathExists, pushUndo, readChats, readPendingData, readProjectsData, readSettings, readUndoData, saveProjectsData, saveSettings, saveUndoData, updateChats, updatePending } from './storage.js';
 import { terminalList, terminalRead, terminalStart, terminalStop } from './terminal.js';
 import { getAgentAnswer, runSubAgent, toolParallelAgents } from './agents.js';
-import { askRoute, chatAgent, maskRoutes, readAgents, readRoutes, routeLabel, routePresets, runTeam, saveAgents, saveRoutes } from './teams.js';
+import { askRoute, chatAgent, maskRoutes, readAgents, readRoutes, routeLabel, routePresets, saveAgents, saveRoutes } from './teams.js';
 import { claudeModels } from './claude.js';
 import { claudeCodeModels, dropChatSession } from './claudecode.js';
 import { antigravityModels } from './antigravity.js';
@@ -1218,59 +1218,6 @@ router.post('/team/models', async (req, res) => {
     return res.status(200).json({models});
   } catch(e) {
     return res.status(200).json({models: [], message: String(e.message || e)});
-  }
-});
-
-router.post('/team/run', async (req, res) => {
-  const all = await readRoutes();
-  const used = [req.body?.planner, req.body?.lead, ...(Array.isArray(req.body?.workers) ? req.body.workers : [])]
-    .map(id => all.find(item => item.id === cleanText(id)))
-    .filter(Boolean);
-
-  for(const route of used){
-    if(!await routeLoaded(route)){
-      return res.status(409).json({message: `${route.name} has no model loaded yet. Load it in Agents, Models.`});
-    }
-  }
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
-
-  const stop = new AbortController();
-  const send = (data) => {
-    if(!res.writableEnded && !res.destroyed){
-      res.write(`data: ${JSON.stringify(data)}\n\n`);
-    }
-  };
-  const heartbeat = setInterval(() => send({type: 'ping'}), 15000);
-  res.on('close', () => {
-    if(!res.writableEnded){
-      stop.abort();
-    }
-  });
-
-  try {
-    const body = req.body ?? {};
-    const result = await runTeam({
-      task: body.task,
-      project: body.project,
-      mode: body.mode,
-      planner: body.planner,
-      workers: body.workers,
-      lead: body.lead,
-      maxAgents: body.maxAgents,
-      onEvent: send,
-      signal: stop.signal,
-      runWorker: runSubAgent
-    });
-    send({type: 'team-done', result});
-  } catch(e) {
-    send({type: 'team-error', message: stop.signal.aborted ? 'Stopped.' : String(e.message || e)});
-  } finally {
-    clearInterval(heartbeat);
-    res.end();
   }
 });
 

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { startModel } from './mockModel.js';
 import { startData } from '../storage.js';
 import { runSubAgent } from '../agents.js';
-import { chatAgent, maskRoutes, readAgents, readRoutes, runTeam, saveAgents, saveRoutes, slotOf } from '../teams.js';
+import { askRoute, chatAgent, maskRoutes, readAgents, readRoutes, saveAgents, saveRoutes, slotOf } from '../teams.js';
 
 let model = null;
 
@@ -31,37 +31,12 @@ test('routes keep their keys on the server and only show *** to the page', async
   assert.equal((await readRoutes()).find(item => item.id === 'local').apiKey, '');
 });
 
-test('a team plans, gives each agent a route, runs them and merges their answers', async () => {
-  model.reset([
-    {content: '[{"role": "Reader", "goal": "Read main.js"}, {"role": "Tester", "goal": "Say how to test add"}]'},
-    {content: 'main.js exports add.'},
-    {content: 'Test add(2, 3) === 5.'},
-    {content: 'Final: add sums two numbers, test it with add(2, 3).'}
-  ]);
-  const events = [];
-  const result = await runTeam({
-    task: 'Explain main.js and how to test it',
-    project: 'team',
-    mode: 'auto',
-    planner: 'local',
-    workers: ['local', 'api'],
-    lead: 'local',
-    maxAgents: 4,
-    onEvent: event => events.push(event),
-    runWorker: runSubAgent
-  });
-  const plan = events.find(event => event.type === 'team-plan');
-  const sent = events.filter(event => event.type === 'team-message' && event.from === 'planner');
-  const back = events.filter(event => event.type === 'team-message' && event.to === 'lead');
-
-  assert.equal(plan.agents.length, 2);
-  assert.deepEqual(plan.agents.map(item => item.kind), ['local', 'openai']);
-  assert.equal(sent.length, 2);
-  assert.equal(back.length, 2);
-  assert.ok(result.answer.startsWith('Final:'));
-  assert.ok(events.some(event => event.type === 'team-final'));
+test('an api route gets its own model and no engine-only fields', async () => {
+  model.reset([{content: 'hello'}]);
+  const route = (await readRoutes()).find(item => item.id === 'api');
+  assert.equal((await askRoute(route, [{role: 'user', content: 'hi'}], null, {})).content, 'hello');
   const apiRequest = model.state.requests.find(item => item.model === 'some-model');
-  assert.ok(apiRequest, 'the api route got its own model');
+  assert.ok(apiRequest);
   assert.equal(apiRequest.sneo_side, undefined);
   assert.equal(apiRequest.thinking_budget, undefined);
 });

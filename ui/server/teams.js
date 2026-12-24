@@ -169,31 +169,6 @@ export const askRoute = async (route, messages, tools, run) => {
   return await withSlot(route, () => runRoute(route, messages, tools, run));
 };
 
-const MODE_PLAN = {
-  audit: 'Split the review of this project into independent inspection subtasks (bugs, security, performance, tests, dead code, structure). Each subtask = one focused area.',
-  build: 'Split building this feature into independent pieces (each piece = one file or one clear component). Each subtask investigates the current code and DESIGNS its piece with concrete code, but does NOT write files.',
-  reverse: 'Split this reverse-engineering task into independent targets (each = one function, packet or address to investigate with ghidra or ida and follow to its root).',
-  research: 'Split this research into independent angles (each subtask covers one angle: code, decompilation, web, data) so together they answer the question.',
-  auto: 'Split this task into independent subtasks that different agents can do in parallel without depending on each other.'
-};
-
-const parsePlan = (text, most) => {
-  const match = String(text || '').match(/\[[\s\S]*\]/);
-
-  if(!match){
-    return [];
-  }
-
-  try {
-    const list = JSON.parse(match[0]);
-    return Array.isArray(list)
-      ? list.filter(item => item && (item.goal || item.role)).map((item, i) => ({role: cleanText(item.role) || `Agent ${i + 1}`, goal: cleanText(item.goal) || cleanText(item.role)})).slice(0, most)
-      : [];
-  } catch(e) {
-    return [];
-  }
-};
-
 // los agentes de la vista de conversaciones: cada uno con su papel y la ruta del modelo que le contesta,
 // tantos como se quiera (el tope solo evita que un archivo roto llene la pantalla)
 export const mostAgents = 100;
@@ -281,85 +256,4 @@ export const chatAgent = async ({agent, route, history, project, peers = [], rou
   const reply = await askRoute(route, [{role: 'system', content: persona}, ...past], null, run);
   const thinking = String(reply.reasoning || (String(reply.content || '').match(/<think>([\s\S]*?)(<\/think>|$)/i) || [])[1] || '').trim();
   return {content: dropThinking(reply.content), tools: [], thinking: thinking.slice(-4000)};
-};
-
-export const runTeam = async ({task, project, mode, planner, workers, lead, maxAgents, onEvent, signal, runWorker}) => {
-  const routes = await readRoutes();
-  const find = id => routes.find(item => item.id === id);
-  const plannerRoute = find(planner) || routes[0];
-  const leadRoute = find(lead) || plannerRoute;
-  const workerRoutes = (Array.isArray(workers) ? workers : []).map(find).filter(Boolean);
-  const kind = MODE_PLAN[mode] ? mode : 'auto';
-  const most = Math.min(Math.max(2, parseInt(maxAgents, 10) || 4), 32);
-  const cleanTask = cleanText(task);
-  const run = {signal, usage: null};
-  const say = event => onEvent?.(event);
-
-  if(!cleanTask){
-    throw new Error('Write the task for the team first');
-  }
-
-  if(!workerRoutes.length){
-    workerRoutes.push(plannerRoute);
-  }
-
-  say({type: 'team-start', planner: {id: 'planner', route: routeLabel(plannerRoute), kind: plannerRoute.kind}, lead: {id: 'lead', route: routeLabel(leadRoute), kind: leadRoute.kind}});
-  say({type: 'team-agent', id: 'planner', status: 'thinking'});
-
-  const planReply = await askRoute(plannerRoute, [
-    {role: 'system', content: `You are the planner of a multi-agent team. ${MODE_PLAN[kind]}\nProject: ${cleanText(project) || 'none'}.\nReturn ONLY a JSON array (at most ${most} items) of {"role": short name, "goal": one concrete instruction for that agent}. No prose, just the JSON array.`},
-    {role: 'user', content: cleanTask}
-  ], null, run);
-
-  let plan = parsePlan(planReply.content, most);
-
-  if(!plan.length){
-    plan = [
-      {role: 'Explorer', goal: `Map the structure and key files relevant to: ${cleanTask}`},
-      {role: 'Analyzer', goal: `Assess the implementation, the risks and what is missing for: ${cleanTask}`}
-    ];
-  }
-
-  const agents = plan.map((item, i) => ({...item, id: `w${i + 1}`, route: workerRoutes[i % workerRoutes.length]}));
-  say({type: 'team-agent', id: 'planner', status: 'done'});
-  say({type: 'team-plan', agents: agents.map(item => ({id: item.id, role: item.role, goal: item.goal, route: routeLabel(item.route), kind: item.route.kind}))});
-
-  for(const item of agents){
-    say({type: 'team-message', from: 'planner', to: item.id, text: item.goal});
-  }
-
-  const results = await Promise.all(agents.map(item => (async () => {
-    say({type: 'team-agent', id: item.id, status: 'working'});
-    const startedAt = Date.now();
-
-    try {
-      const result = await runWorker({
-        name: item.role,
-        role: item.role,
-        task: `${item.goal}\n\n(Overall goal: ${cleanTask}). You are READ-ONLY: investigate and report concrete findings; if this is a build task, include the exact code you would write. Do NOT write files.`,
-        project: cleanText(project),
-        route: item.route,
-        run,
-        onStep: step => say({type: 'team-agent', id: item.id, status: 'tool', tool: step.tool})
-      });
-      say({type: 'team-agent', id: item.id, status: 'done', ms: Date.now() - startedAt});
-      say({type: 'team-message', from: item.id, to: 'lead', text: String(result.answer || '').slice(0, 800)});
-      return {...result, id: item.id, route: routeLabel(item.route)};
-    } catch(e) {
-      const message = e.name === 'AbortError' ? 'stopped' : String(e.message || e);
-      say({type: 'team-agent', id: item.id, status: 'error', error: message});
-      return {id: item.id, name: item.role, role: item.role, answer: `error: ${message}`, tools: [], route: routeLabel(item.route)};
-    }
-  })()));
-
-  say({type: 'team-agent', id: 'lead', status: 'thinking'});
-  const findings = results.map((item, i) => `### Agent ${i + 1} - ${item.role} (${item.route})\n${String(item.answer || '').slice(0, 4000)}`).join('\n\n');
-  const final = await askRoute(leadRoute, [
-    {role: 'system', content: 'You are the lead of a multi-agent team. Merge the findings of the agents into ONE clear, concrete answer for the user, in the language of the task. Remove duplicates, resolve contradictions, give the conclusion and the next steps. If it was a build task, present the assembled code so it can be applied.'},
-    {role: 'user', content: `TASK: ${cleanTask}\n\nAGENT FINDINGS:\n${findings}`}
-  ], null, run);
-  say({type: 'team-agent', id: 'lead', status: 'done'});
-  say({type: 'team-final', answer: final.content || ''});
-
-  return {mode: kind, agents: results.map(item => ({id: item.id, role: item.role, route: item.route, answer: item.answer})), answer: final.content || ''};
 };

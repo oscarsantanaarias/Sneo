@@ -51,15 +51,17 @@ test('the store lists only the NemoChonk and Muse files the engine reads', async
   const gb = 1024 ** 3;
   const trees = {
     'unsloth/NemoChonk': ['NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf', 'NemoChonk-Nano-95B-A7B-Preview-UD-IQ3_XXS.gguf', 'UD-Q8_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf'].map(name => file(name, 40 * gb)),
+    'TensorFold/NemoChonk': [file('config.json', 1), file('model.safetensors', 7)],
     'unsloth/Muse': [file('Muse-Glimmer-1.5-30B-UD-Q5_K_M.gguf', 19 * gb), file('Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf', 13 * gb), file('Muse-Glimmer-1.5-30B-Q8_0.gguf', 29 * gb), file('Muse-Glimmer-1.5-30B-NVFP4.gguf', 16 * gb)],
     'meta-models/Muse': [file('Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', 15 * gb), file('dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', 5)]
   };
   const real = globalThis.fetch;
+  let card = 24;
   globalThis.fetch = async (url) => {
     const at = String(url);
     if(at.includes('/tree/')) return Response.json(trees[Object.keys(trees).find(key => at.includes(key))] || []);
     if(at.endsWith('/api/models')) return Response.json({folder, architectures: ['nemochonk', 'muse-glimmer']});
-    if(at.endsWith('/api/pool')) return Response.json({nodes: [{stats: {ramTotal: 96 * gb, gpu: {vramTotal: 24 * gb}}}]});
+    if(at.endsWith('/api/pool')) return Response.json({nodes: [{stats: {ramTotal: 96 * gb, gpu: {vramTotal: card * gb}}}]});
     return Response.json({sha: 'two'});
   };
   t.mock.timers.enable({apis: ['Date'], now: Date.now() + 3600000});
@@ -78,6 +80,15 @@ test('the store lists only the NemoChonk and Muse files the engine reads', async
   assert.equal(list.find(item => item.quant === 'UD-IQ3_M').draftSize, 0);
   assert.equal(list.find(item => item.quant === 'INT4-Q4_K').recommended, true);
   assert.equal(list.find(item => item.quant === 'Q8_0').runs, 'Needs a card with more video memory');
+
+  // el borrador de nemochonk se ofrece, se reconoce cuando esta y no se ofrece en una tarjeta chica
+  const chonk = async () => (await modelCatalog('http://engine')).options.find(item => item.quant === 'UD-IQ3_XXS');
+  assert.equal((await chonk()).draftNeeded, 7);
+  fs.mkdirSync(path.join(folder, 'NemoChonk', 'DFlash2'), {recursive: true});
+  fs.writeFileSync(path.join(folder, 'NemoChonk', 'DFlash2', 'model.safetensors'), '1234567');
+  assert.equal((await chonk()).draftNeeded, 0);
+  card = 8;
+  assert.equal((await chonk()).draftSmall, true);
 });
 
 test('deleting a stopped download removes only what it brought', async (t) => {

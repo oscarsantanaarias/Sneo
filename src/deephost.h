@@ -140,20 +140,98 @@ inline void deepBitAndHalf(const uint8_t* row, int cols, const DeepInput& in, si
 
 inline bool deepHostType(int type) { return hostVnni() && (type == 41 || type == 19); }
 
-// en pedazos de 64 filas: con pedazos chicos los hilos se estorban al pedir el siguiente
-inline void deepMultiply(ThreadPool& pool, const std::vector<HostProduct>& list, const DeepInput& in) {
-    std::vector<std::pair<int, int>> parts;
-    for(size_t p = 0; p < list.size(); p++) for(int r = 0; r < list[p].weight.rows; r += 64) parts.push_back({(int)p, r});
-    pool.run((int)parts.size(), [&](int k){
-        const HostProduct& p = list[parts[k].first];
-        const Matrix& m = p.weight;
-        for(int r = parts[k].second; r < std::min(m.rows, parts[k].second + 64); r++) for(int t = 0; t < p.count; t += 2){
+// un experto con las palabras que lo piden, de la entrada a la salida.
+// cada hilo empieza por uno distinto y ayuda a los demas cuando acaba, asi nadie espera a que terminen todos
+struct DeepJob {
+    static constexpr int ROWS = 64;
+    Matrix up, down;                 // la puerta y el valor van juntos en up
+    std::vector<const float*> from;
+    std::vector<float*> to;
+    std::vector<float> words, both, gate, made;
+    DeepInput quick[2];
+    HostPacked slow[2];
+    std::atomic<int> stage{0}, next[2], left[2];
+
+    void enter(int side, const float* x, const Matrix& m) {
+        const int count = (int)from.size() * m.cols;
+        if(deepHostType(m.type)) quick[side].fill(x, count);
+        else slow[side].fill(x, count);
+        next[side] = 0;
+        left[side] = (m.rows + ROWS - 1) / ROWS;
+    }
+    void rows(int side, const Matrix& m, int first, float* out) {
+        const int end = std::min(m.rows, first + ROWS), many = (int)from.size();
+        if(!deepHostType(m.type)){
+            HostProduct p;
+            p.weight = m;
+            p.input = &slow[side];
+            p.output = out;
+            p.count = many;
+            if(hostVnni()) productRowsOf<false, true>(p, first, end);
+            else productRowsOf<false, false>(p, first, end);
+            return;
+        }
+        for(int r = first; r < end; r++) for(int t = 0; t < many; t += 2){
             const uint8_t* row = m.data + (uint64_t)r * m.stride;
-            const size_t at = (size_t)(p.first + t) * m.cols;
-            float* out = p.output + (size_t)t * m.rows + r;
-            const bool two = t + 1 < p.count;
-            if(m.type == 41) two ? deepOneBit<true>(row, m.cols, in, at, out, m.rows) : deepOneBit<false>(row, m.cols, in, at, out, m.rows);
-            else two ? deepBitAndHalf<true>(row, m.cols, in, at, out, m.rows) : deepBitAndHalf<false>(row, m.cols, in, at, out, m.rows);
+            const size_t at = (size_t)t * m.cols;
+            float* here = out + (size_t)t * m.rows + r;
+            const bool two = t + 1 < many;
+            if(m.type == 41) two ? deepOneBit<true>(row, m.cols, quick[side], at, here, m.rows) : deepOneBit<false>(row, m.cols, quick[side], at, here, m.rows);
+            else two ? deepBitAndHalf<true>(row, m.cols, quick[side], at, here, m.rows) : deepBitAndHalf<false>(row, m.cols, quick[side], at, here, m.rows);
+        }
+    }
+    // hace un pedazo si queda alguno por tomar
+    bool step() {
+        int now = stage.load(std::memory_order_acquire);
+        const size_t many = from.size(), wide = up.cols, half = up.rows / 2;
+        if(now == 0){
+            if(!stage.compare_exchange_strong(now, 1)) return false;
+            words.resize(many * wide);
+            both.resize(many * up.rows);
+            gate.resize(many * half);
+            made.resize(many * down.rows);
+            for(size_t t = 0; t < many; t++) memcpy(&words[t * wide], from[t], wide * 4);
+            enter(0, words.data(), up);
+            stage.store(2, std::memory_order_release);
+            return true;
+        }
+        if(now != 2 && now != 4) return false;
+        const int side = now == 4, first = next[side].fetch_add(1, std::memory_order_relaxed) * ROWS;
+        const Matrix& m = side ? down : up;
+        if(first >= m.rows) return false;
+        rows(side, m, first, side ? made.data() : both.data());
+        if(left[side].fetch_sub(1, std::memory_order_acq_rel) > 1) return true;
+        if(side) for(size_t t = 0; t < many; t++) memcpy(to[t], &made[t * down.rows], down.rows * 4);
+        else{
+            for(size_t t = 0; t < many; t++){
+                float* v = &both[t * up.rows];
+                for(size_t k = 0; k < half; k++){
+                    v[k] = std::min(v[k], 10.f);
+                    v[half + k] = std::min(std::max(v[half + k], -10.f), 10.f);
+                }
+                hostSwiglu(v, v + half, half);
+                memcpy(&gate[t * half], v, half * 4);
+            }
+            enter(1, gate.data(), down);
+        }
+        stage.store(side ? 5 : 4, std::memory_order_release);
+        return true;
+    }
+};
+
+inline void deepTogether(ThreadPool& pool, std::vector<std::unique_ptr<DeepJob>>& jobs, int count) {
+    pool.run((int)pool.threads.size() + 1, [&](int me){
+        for(bool open = true; open;){
+            open = false;
+            bool did = false;
+            for(int k = 0; k < count; k++){
+                DeepJob& job = *jobs[(me + k) % count];
+                while(job.step()) did = true;
+                open = open || job.stage.load(std::memory_order_acquire) != 5;
+                if(did && k) break;
+            }
+            if(open && !did) _mm_pause();
+            open = open || did;
         }
     });
 }

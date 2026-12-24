@@ -666,75 +666,33 @@ struct DeepRun : NemoRun {
     // los expertos que faltan en la tarjeta, calculados por la cpu
     struct Call { const uint8_t* at; const Block* block; int word; float* out; };
     std::vector<Call> away;
-    HostPacked entry, rows, bent;
-    DeepInput quick;
-    std::vector<float> inputs;
-    std::vector<float> both = std::vector<float>(FEW * USED * 2 * FF), gates = std::vector<float>(FEW * USED * FF), made = std::vector<float>(FEW * USED * WIDE);
-    void work(ThreadPool& pool, const float* words, int n) {
-        // las palabras que piden el mismo experto van seguidas, asi sus pesos se leen una sola vez
-        std::stable_sort(away.begin(), away.end(), [](const Call& a, const Call& b){ return a.at < b.at; });
-        const int all = (int)away.size();
-        const Block& mine = *away[0].block;
-        const bool quickUp = deepHostType(mine.upType), quickDown = deepHostType(mine.downType);
-        if(quickUp){
-            inputs.resize((size_t)all * WIDE);
-            for(int i = 0; i < all; i++) memcpy(&inputs[(size_t)i * WIDE], words + (size_t)away[i].word * WIDE, WIDE * 4);
-            quick.fill(inputs.data(), all * WIDE);
-        }else{
-            entry.fill(words, n * WIDE);
-            rows.levels.resize((size_t)all * 2 * WIDE);
-            rows.units.resize((size_t)all * WIDE / 16);
-            rows.sums.resize((size_t)all * WIDE / 16);
-        }
-        std::vector<HostProduct> list;
-        for(int i = 0; i < all; i++){
-            const size_t w = away[i].word;
-            if(!quickUp){
-                memcpy(&rows.levels[(size_t)i * 2 * WIDE], &entry.levels[w * 2 * WIDE], 2 * WIDE);
-                memcpy(&rows.units[(size_t)i * WIDE / 16], &entry.units[w * WIDE / 16], WIDE / 4);
-                memcpy(&rows.sums[(size_t)i * WIDE / 16], &entry.sums[w * WIDE / 16], WIDE / 4);
+    std::vector<std::unique_ptr<DeepJob>> hosted;
+    void work(ThreadPool& pool, const float* words) {
+        int count = 0;
+        std::sort(away.begin(), away.end(), [](const Call& a, const Call& b){ return a.at < b.at; });
+        for(size_t i = 0; i < away.size(); i++){
+            const Block& L = *away[i].block;
+            if(!i || away[i].at != away[i - 1].at){
+                if(count == (int)hosted.size()) hosted.emplace_back(new DeepJob);
+                DeepJob& job = *hosted[count++];
+                job.up.data = away[i].at;
+                job.up.type = L.upType;
+                job.up.rows = 2 * FF;
+                job.up.cols = WIDE;
+                job.up.stride = L.upBytes / (2 * FF);
+                job.down.data = away[i].at + L.upBytes;
+                job.down.type = L.downType;
+                job.down.rows = WIDE;
+                job.down.cols = FF;
+                job.down.stride = L.downBytes / WIDE;
+                job.from.clear();
+                job.to.clear();
+                job.stage = 0;
             }
-            if(i && away[i].at == away[i - 1].at){
-                list.back().count++;
-                continue;
-            }
-            HostProduct p;
-            p.weight.data = away[i].at;
-            p.weight.type = away[i].block->upType;
-            p.weight.rows = 2 * FF;
-            p.weight.cols = WIDE;
-            p.weight.stride = away[i].block->upBytes / (2 * FF);
-            p.input = &rows;
-            p.first = i;
-            p.output = both.data() + (size_t)i * 2 * FF;
-            list.push_back(p);
+            hosted[count - 1]->from.push_back(words + (size_t)away[i].word * WIDE);
+            hosted[count - 1]->to.push_back(away[i].out);
         }
-        if(quickUp) deepMultiply(pool, list, quick);
-        else hostMultiply(pool, list, false);
-        pool.run(all, [&](int i){
-            float *v = both.data() + (size_t)i * 2 * FF, *to = gates.data() + (size_t)i * FF;
-            for(int k = 0; k < FF; k++){
-                v[k] = std::min(v[k], 10.f);
-                v[FF + k] = std::min(std::max(v[FF + k], -10.f), 10.f);
-            }
-            hostSwiglu(v, v + FF, FF);
-            memcpy(to, v, FF * 4);
-        });
-        if(quickDown) quick.fill(gates.data(), all * FF);
-        else bent.fill(gates.data(), all * FF);
-        for(HostProduct& p : list){
-            const Block& L = *away[p.first].block;
-            p.weight.data += L.upBytes;
-            p.weight.type = L.downType;
-            p.weight.rows = WIDE;
-            p.weight.cols = FF;
-            p.weight.stride = L.downBytes / WIDE;
-            p.input = &bent;
-            p.output = made.data() + (size_t)p.first * WIDE;
-        }
-        if(quickDown) deepMultiply(pool, list, quick);
-        else hostMultiply(pool, list, false);
-        for(int i = 0; i < all; i++) memcpy(away[i].out, made.data() + (size_t)i * WIDE, WIDE * 4);
+        deepTogether(pool, hosted, count);
         away.clear();
     }
     // las filas que le tocan a la ultima palabra de words segun ella y las tres anteriores
@@ -1761,7 +1719,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                 queue.query(stream);
                 auto began=std::chrono::steady_clock::now();
                 run.helped+=run.away.size();
-                run.work(pool,run.latentHost,n);
+                run.work(pool,run.latentHost);
                 run.ready->store(1,std::memory_order_release);
                 run.handsMs+=since(began);
             }

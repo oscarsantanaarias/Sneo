@@ -912,6 +912,7 @@ struct NemoRun {
         int blocks = 0;
         std::vector<std::pair<const Matrix*, uint64_t>> all;
     };
+    static constexpr int LIFE = 240;
     struct Layer {
         Matrix q, k, v, gate, alpha, beta, out, router, latentDown, latentUp, up, down, askMark, mark, lift;
         Fan ask, choose;
@@ -927,17 +928,29 @@ struct NemoRun {
         int slotOf[512];
         std::vector<int> owner;
         std::vector<uint64_t> used;
-        uint8_t missed[512] = {};   // cuantas veces falto hace poco
+        float score[512] = {};   // cuanto lo piden, lo de hace unas 240 palabras ya casi no cuenta
+        void age(int words) {
+            float keep = std::exp(-words / float(NemoRun::LIFE));
+            for(float& s : score) s *= keep;
+        }
+        int weakest(uint64_t clock) const {
+            int at = -1;
+            for(int s = 0; s < (int)owner.size(); s++){
+                if(used[s] == clock) continue;
+                if(owner[s] < 0) return s;
+                if(at < 0 || score[owner[s]] < score[owner[at]]) at = s;
+            }
+            return at;
+        }
     };
     std::vector<Layer> layers;
-    // con pocas palabras, un experto que falta por primera vez lo hace la cpu y sube a la tarjeta si insiste
+    // con pocas palabras, un experto que falta lo hace la cpu, y sube a la tarjeta cuando lo piden mas que al que menos piden ahi
     static constexpr int FEW = 8;
-    int patience = 3;
     NemoHands hands;
     std::vector<NemoHands::Call> calls;
     float *latentHost = nullptr, *handsHost = nullptr;
     std::atomic<int>* ready = nullptr;
-    uint64_t latentSeen = 0, handsSeen = 0, readySeen = 0, passes = 0, helped = 0;
+    uint64_t latentSeen = 0, handsSeen = 0, readySeen = 0, helped = 0;
     Matrix head;
     Trio headRead;
     uint64_t headNorm = 0;
@@ -1296,7 +1309,9 @@ inline bool GpuModel::loadNemo(int threads){
     }
     run.readySeen=run.handsSeen+NemoRun::FEW*10*768*4;
     // con ocho hilos va igual de rapido que con dieciseis
-    pool.start(std::max(0,std::min(threads,8)-1));
+    // dos tercios de los hilos: con todos los lentos frenan a los rapidos
+    int crew=std::clamp((int)std::thread::hardware_concurrency()*2/3,8,16);
+    pool.start(std::max(0,std::min(threads,crew)-1));
     if(!run.idsHost || !run.jobsHost || queue.hostDevice(&run.idsSeen,run.idsHost,0) || queue.hostDevice(&run.jobsSeen,run.jobsHost,0) || !run.placeHost || !run.jobsHost || !run.wordsHost || queue.streamCreate(&stream,0) || queue.streamCreate(&copyStream,0) ||
        queue.eventCreate(&routed,0) || queue.eventCreate(&moved[0],0)){
         problem="Nemo could not prepare the card";
@@ -1402,6 +1417,9 @@ inline bool GpuModel::loadNemo(int threads){
         std::stable_sort(order.begin(),order.end(),[&](int a,int b){return run.heat[i*512+a]>run.heat[i*512+b];});
         learned=learned || run.heat[i*512+order[0]]>0;
         const uint64_t one=L.upBytes+L.downBytes;
+        double sum=1;
+        for(int e=0;e<512;e++) sum+=run.heat[i*512+e];
+        for(int e=0;e<512;e++) L.score[e]=float(run.heat[i*512+e]/sum*10*NemoRun::LIFE);
         for(int s=0;s<run.slotCount;s++){
             int e=order[s];
             if(cu.copyUp(L.slots+s*one,L.ram+e*one,one)) break;
@@ -1712,7 +1730,11 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
             for(int k=0;k<n*10;k++) asked[wanted[k]]++;
             std::vector<int> order,late;
             for(int e=0;e<512;e++) if(asked[e]) (L.slotOf[e]>=0?order:late).push_back(e);
-            for(int e=0;e<512;e++) if(asked[e]) run.count(i,e,asked[e]);
+            L.age(n);
+            for(int e=0;e<512;e++) if(asked[e]){
+                run.count(i,e,asked[e]);
+                L.score[e]+=asked[e]*std::min(1.f,NemoRun::LIFE/float(n));
+            }
             run.hits+=order.size();
             run.misses+=late.size();
             const int team=std::min(16,run.slotCount/8);
@@ -1808,7 +1830,6 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
             if(broken.empty()) learn();
             run.clock+=n+1;
         }
-        if(replay && ++run.passes%128==0) for(auto& L : run.layers) for(uint8_t& m : L.missed) m/=2;
         // cada tramo va desde los expertos de una capa hasta que la siguiente decide los suyos
         int waiting=-1;
         for(int i=ample?41:0;i<=40 && broken.empty();){
@@ -1841,9 +1862,10 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
             NemoRun::Layer& L=run.layers[stop];
             int* wanted=run.idsHost+stop*n*10;
             listen(wanted);
+            L.age(n);
+            for(int k=0;k<n*10;k++) L.score[wanted[k]]++;
             Job* jobs=(Job*)run.jobsHost+stop*n*10;
-            const bool share=replay && run.patience>1 && L.ram && NemoHands::knows(L.upType) && NemoHands::knows(L.downType);
-            if(share) for(int k=0;k<n*10;k++) if(L.slotOf[wanted[k]]<0 && L.missed[wanted[k]]<255) L.missed[wanted[k]]++;
+            const bool share=replay && L.ram && NemoHands::knows(L.upType) && NemoHands::knows(L.downType);
             // si no caben todos los que piden estas palabras se hace en varias tandas
             for(int done=0;done<n*10 && broken.empty();){
                 run.clock++;
@@ -1852,16 +1874,16 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
                 for(;done<n*10;done++){
                     int e=wanted[done],slot=L.slotOf[e];
                     run.count(stop,e,1);
-                    if(slot<0 && share && L.missed[e]<run.patience){
+                    int weak=slot<0?L.weakest(run.clock):-1;
+                    if(slot<0 && share && (weak<0 || (L.owner[weak]>=0 && L.score[e]<=L.score[L.owner[weak]]+1))){
                         const uint8_t* up=(const uint8_t*)L.ram+e*(L.upBytes+L.downBytes);
                         run.calls.push_back({up,up+L.upBytes,L.upType,L.downType,L.upBytes/4096,L.downBytes/768,done/10,run.handsHost+done*768});
                         jobs[done]={0,0,done/10,done};
                         continue;
                     }
                     if(slot<0){
-                        L.missed[e]=0;
-                        slot=int(std::min_element(L.used.begin(),L.used.end())-L.used.begin());
-                        if(L.used[slot]==run.clock) break;
+                        slot=weak;
+                        if(slot<0) break;
                         if(L.owner[slot]>=0) L.slotOf[L.owner[slot]]=-1;
                         L.owner[slot]=e;
                         L.slotOf[e]=slot;

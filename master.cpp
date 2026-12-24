@@ -2340,7 +2340,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
         int gemmaDraft = brain.gpu->gemmaShape.experts > 0 ? 3 : 4;
         hooks.draftLimit = brain.gpu->gemma ? std::min(engine.draftLength, gemmaDraft) : engine.draftLength;
         // en losas revisar 8 tokens cuesta casi lo mismo que uno: hasta 7 y la seguridad del borrador corta antes
-        if(brain.gpu->slabbed.size() || (brain.gpu->gemma && brain.gpu->gemmaBuffers.slices && brain.gpu->gemmaShape.experts == 0)) hooks.draftLimit = 7;
+        if((brain.gpu->dense && brain.gpu->slabbed.size()) || (brain.gpu->gemma && brain.gpu->gemmaBuffers.slices && brain.gpu->gemmaShape.experts == 0)) hooks.draftLimit = 7;
         if(brain.gpu->museFlash){
             hooks.draftLimit=15;
         }

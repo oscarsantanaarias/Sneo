@@ -3539,8 +3539,10 @@ struct GpuModel {
             go(name.c_str(), (unsigned int)((m.rows + 15) / 16), 1, 256, 1, m.data, m.stride, a.values, a.scales, a.sums, b.values, b.scales, b.sums, output, m.rows, m.cols, n, tables);
             return;
         }
-        if(typedRows && known && n <= fewRows && fine && !exact && (directRows || (pairRows && n >= 3) || m.stride <= 5104)){
+        if(typedRows && known && n <= fewRows && fine && !exact && (directRows || (pairRows && n >= 3) || m.stride <= 2 * 5104)){
             int stage = (int)((m.stride + 31) / 16 * 16);
+            // ocho filas largas no caben en los 48 KB compartidos de una tarjeta vieja: van de a cuatro (GTX 1070: de 20 a 145 GB/s)
+            int together = !directRows && m.stride > 5104 ? 4 : 8;
             // medido en la 3090 con las matrices de un 27B denso: Q4_K y Q5_K van mejor de a una fila hasta 5 tokens
             // (4 tokens 644 contra 500 GB/s) y Q6_K de a dos desde 2 tokens (555 contra 515)
             bool measured = !legacy && !amdCards;
@@ -3550,8 +3552,8 @@ struct GpuModel {
             std::string name = (paired ? "rowsPair" : directRows ? "rowsDirect" : "rowsType") + std::to_string(m.type) + "x" + std::to_string(counted);
             unsigned int blocks = paired
                 ? (unsigned int)((m.rows + 15) / 16)
-                : (unsigned int)((m.rows + 7) / 8);
-            goShared(directRows || paired ? 0 : 8 * stage, name.c_str(), blocks, 1, 256, 1, m.data, m.stride, a.values, a.scales, a.sums, b.values, b.scales, b.sums, output, m.rows, m.cols, stage, tables);
+                : (unsigned int)((m.rows + together - 1) / together);
+            goShared(directRows || paired ? 0 : together * stage, name.c_str(), blocks, 1, paired ? 256 : 32 * together, 1, m.data, m.stride, a.values, a.scales, a.sums, b.values, b.scales, b.sums, output, m.rows, m.cols, stage, tables);
             return;
         }
         if(n == 1 && m.stride <= 5104){

@@ -4,6 +4,17 @@ How each speed was measured. All of them on one RTX 3090 24 GB unless the text s
 
 **Work in progress:** we are still testing and optimizing each model, one at a time, so expect these numbers to keep improving.
 
+## December 24, 2026 • Inkling-2-Mini
+
+| Tokens per second | Before | Now |
+|---|---:|---:|
+| Reading 14,818 tokens | 758 | **2,037** |
+
+- The same test as the table below gives **111** in code, **121** in text and **2,035** reading a prompt of 10,426 tokens. It has no draft.
+- Each token no longer loads all the earlier ones on its own: 16 are compared with 16 at once, on NVIDIA cards from the RTX 30 series on, and prompts are read in blocks of 1,024 tokens when they fit in video memory.
+- With 131,072 tokens of context the blocks are smaller and it reads the same prompt at 1,514 tok/s.
+- Going back to a kept chat for the first time takes 0.4 s with thinking off, it was about 7 s with a prompt of 5,500 tokens.
+
 ## December 23, 2026 • The same test for twelve models
 
 | Model | File | Code | Text | Reading |

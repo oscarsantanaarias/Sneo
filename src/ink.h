@@ -34,6 +34,7 @@ struct InkShape {
     int runs = 0;
     int fewRows = 16;
     int attendRows = 64;
+    bool tiles = false;
 };
 
 struct InkBuffers {
@@ -42,7 +43,7 @@ struct InkBuffers {
     uint64_t dynK = 0, dynV = 0, proj = 0, resid = 0, mlpIn = 0, xn = 0, logits = 0, moe = 0;
     uint64_t ids = 0, weights = 0, pairs = 0, rowScale = 0, rowWeight = 0, guOut = 0, act = 0, downOut = 0;
     uint64_t scratch = 0, positions = 0, last = 0, vocab = 0, outNorm = 0, outQuery = 0, embNorm = 0;
-    uint64_t scratchFloats = 0, gates = 0;
+    uint64_t scratchFloats = 0, gates = 0, away = 0;
     float* hostEmbed = nullptr;
     float* hostLogits = nullptr;
     int* hostPositions = nullptr;
@@ -1683,6 +1684,136 @@ extern "C" __global__ void inkTopMerge(const float* candVal, const int* candId, 
     for(int j = tid; j < keep; j += blockDim.x){
         out[j] = values[j];
         out[keep + j] = __int_as_float(ids[j]);
+    }
+}
+)";
+
+// atencion al leer muchas palabras: 16 palabras contra 16 anteriores de una vez en los tensor cores de 16 bits (desde las rtx 30),
+// y lo que se carga de la memoria lo comparten las 3 cabezas del grupo
+inline const std::string inkTileSource = R"(
+__device__ __forceinline__ u32 inkHalves(float x, float y) { u32 r; asm("{ .reg .b16 l, h; cvt.rn.f16.f32 l, %1; cvt.rn.f16.f32 h, %2; mov.b32 %0, {l, h}; }" : "=r"(r) : "f"(x), "f"(y)); return r; }
+__device__ __forceinline__ void inkMma(float* d, const u32* a, u32 b0, u32 b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// cuanto suma la distancia, para cada palabra, cabeza y distancia
+extern "C" __global__ void inkFar(const float* rel, const float* bank, float* out, int extent, int reach) {
+    float4 r[4];
+    #pragma unroll
+    for(int i = 0; i < 4; i++) r[i] = __ldg((const float4*)rel + (u64)blockIdx.x * 4 + i);
+    for(int d = threadIdx.x; d < reach; d += blockDim.x){
+        float sum = 0.0f;
+        #pragma unroll
+        for(int i = 0; i < 4; i++){
+            float4 b = __ldg((const float4*)bank + (u64)d * 4 + i);
+            sum += r[i].x * b.x + r[i].y * b.y + r[i].z * b.z + r[i].w * b.w;
+        }
+        out[(u64)blockIdx.x * extent + d] = sum;
+    }
+}
+
+extern "C" __global__ void inkAttendTile(const float* q, const u16* kCache, const u16* vCache, int ring, const int* positions, const float* far, float* scratch, int window, int extent, float scale, int rows, int span, int splits) {
+    __shared__ __align__(16) u16 shK[16][128];
+    __shared__ __align__(16) u16 shV[128][16];
+    int tid = threadIdx.x, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
+    int g = blockIdx.x, h = g * 3 + (tid >> 5), tile = blockIdx.y / splits, part = blockIdx.y % splits;
+    int row[2] = {tile * 16 + gid, tile * 16 + gid + 8}, pos[2];
+    #pragma unroll
+    for(int s = 0; s < 2; s++) pos[s] = row[s] < rows ? positions[row[s]] : -1;
+    int lo = window > 0 ? max(0, positions[tile * 16] - window + 1) : 0;
+    int from = lo + part * span, to = min(positions[min(rows, tile * 16 + 16) - 1], from + span - 1);
+    u32 qa[8][4];
+    #pragma unroll
+    for(int c = 0; c < 8; c++){
+        #pragma unroll
+        for(int i = 0; i < 4; i++){
+            int s = i & 1;
+            float2 v = make_float2(0.0f, 0.0f);
+            if(pos[s] >= 0) v = __ldg((const float2*)q + ((u64)row[s] * 24 + h) * 64 + c * 8 + (i >> 1) * 4 + tig);
+            qa[c][i] = inkHalves(v.x, v.y);
+        }
+    }
+    float acc[16][4], best[2] = {-1e30f, -1e30f}, total[2] = {0.0f, 0.0f};
+    #pragma unroll
+    for(int c = 0; c < 16; c++) acc[c][0] = acc[c][1] = acc[c][2] = acc[c][3] = 0.0f;
+    for(int base = from; base <= to; base += 16){
+        for(int i = tid; i < 256; i += 96){
+            int key = i >> 4, w = i & 15, j = base + key;
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = kv;
+            if(j <= to){
+                u64 at = ((u64)(ring > 0 ? j % ring : j) * 8 + g) * 16 + w;
+                kv = __ldg((const uint4*)kCache + at);
+                vv = __ldg((const uint4*)vCache + at);
+            }
+            *(uint4*)(shK[key] + 8 * w) = kv;
+            u32 v[4] = {vv.x, vv.y, vv.z, vv.w};
+            #pragma unroll
+            for(int e = 0; e < 8; e++) shV[8 * w + e][key] = (u16)(v[e >> 1] >> (16 * (e & 1)));
+        }
+        __syncthreads();
+        float score[2][4], top[2], sum[2] = {0.0f, 0.0f};
+        #pragma unroll
+        for(int z = 0; z < 2; z++){
+            score[z][0] = score[z][1] = score[z][2] = score[z][3] = 0.0f;
+            const u16* key = shK[gid + 8 * z];
+            #pragma unroll
+            for(int c = 0; c < 8; c++) inkMma(score[z], qa[c], *(const u32*)(key + 16 * c + 2 * tig), *(const u32*)(key + 16 * c + 8 + 2 * tig));
+        }
+        top[0] = top[1] = -1e30f;
+        #pragma unroll
+        for(int z = 0; z < 2; z++){
+            #pragma unroll
+            for(int e = 0; e < 4; e++){
+                int s = e >> 1, j = base + 8 * z + 2 * tig + (e & 1), dist = pos[s] - j;
+                bool seen = j <= to && dist >= 0 && (window <= 0 || dist < window);
+                score[z][e] = seen ? score[z][e] * scale + (dist < extent ? __ldg(far + ((u64)row[s] * 24 + h) * extent + dist) : 0.0f) : -1e30f;
+                top[s] = fmaxf(top[s], score[z][e]);
+            }
+        }
+        #pragma unroll
+        for(int s = 0; s < 2; s++){
+            top[s] = fmaxf(top[s], __shfl_xor_sync(0xffffffff, top[s], 1));
+            top[s] = fmaxf(top[s], __shfl_xor_sync(0xffffffff, top[s], 2));
+            top[s] = fmaxf(top[s], best[s]);
+            float keep = __expf(best[s] - top[s]);
+            best[s] = top[s];
+            total[s] *= keep;
+            #pragma unroll
+            for(int c = 0; c < 16; c++){ acc[c][2 * s] *= keep; acc[c][2 * s + 1] *= keep; }
+        }
+        u32 pa[4];
+        #pragma unroll
+        for(int i = 0; i < 4; i++){
+            int s = i & 1, z = i >> 1;
+            float x = score[z][2 * s] > -1e29f ? __expf(score[z][2 * s] - top[s]) : 0.0f;
+            float y = score[z][2 * s + 1] > -1e29f ? __expf(score[z][2 * s + 1] - top[s]) : 0.0f;
+            sum[s] += x + y;
+            pa[i] = inkHalves(x, y);
+        }
+        #pragma unroll
+        for(int s = 0; s < 2; s++){
+            sum[s] += __shfl_xor_sync(0xffffffff, sum[s], 1);
+            sum[s] += __shfl_xor_sync(0xffffffff, sum[s], 2);
+            total[s] += sum[s];
+        }
+        #pragma unroll
+        for(int c = 0; c < 16; c++) inkMma(acc[c], pa, *(const u32*)(shV[8 * c + gid] + 2 * tig), *(const u32*)(shV[8 * c + gid] + 8 + 2 * tig));
+        __syncthreads();
+    }
+    #pragma unroll
+    for(int s = 0; s < 2; s++){
+        if(pos[s] < 0) continue;
+        float* dst = scratch + (((u64)row[s] * 24 + h) * splits + part) * 130;
+        if(tig == 0){
+            dst[0] = best[s];
+            dst[1] = total[s];
+        }
+        #pragma unroll
+        for(int c = 0; c < 16; c++){
+            dst[2 + 8 * c + 2 * tig] = acc[c][2 * s];
+            dst[2 + 8 * c + 2 * tig + 1] = acc[c][2 * s + 1];
+        }
     }
 }
 )";

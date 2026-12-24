@@ -5,7 +5,6 @@ import {replyHtml} from './replyHtml.js';
 import { tr } from './i18n.js';
 import useChatScroll from './useChatScroll.js';
 import { colorOf, readEvents, short, useLoaded } from './agentsShared.js';
-import AgentOffice from './AgentOffice.jsx';
 
 const storeKey = 'sneo.agentChats';
 const mostAgents = 100;
@@ -280,21 +279,6 @@ export default function AgentChats({apiUrl, routes, projects = [], project = '',
   const [steps, setSteps] = useState({});
   const [live, setLive] = useState({});
   const [speeds, setSpeeds] = useState({});
-  const [visits, setVisits] = useState([]);
-  const [view, setView] = useState(() => {
-    try {
-      return localStorage.getItem('sneo.agentView') === 'office' ? 'office' : 'panels';
-    } catch(e) {
-      return 'panels';
-    }
-  });
-
-  const pickView = (next) => {
-    setView(next);
-    try {
-      localStorage.setItem('sneo.agentView', next);
-    } catch(e) {}
-  };
   const liveRef = useRef({});
   const waiting = useRef({});
   const [drafts, setDrafts] = useState({});
@@ -495,9 +479,6 @@ export default function AgentChats({apiUrl, routes, projects = [], project = '',
       .map(item => ({role: item.role, content: item.content}));
     chatsRef.current = {...chatsRef.current, [id]: [...(chatsRef.current[id] || []), message]};
     push(id, message);
-    if(from){
-      setVisits(prev => [...prev, {id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, from, to: id, text: clean, kind}].slice(-30));
-    }
 
     const stop = new AbortController();
     stops.current[id] = stop;
@@ -708,10 +689,6 @@ export default function AgentChats({apiUrl, routes, projects = [], project = '',
               <option value="full">{tr('Whole')}</option>
             </select>
           </label>
-          <div className="segmented chats-view">
-            <button type="button" className={view === 'panels' ? 'active' : ''} onClick={() => pickView('panels')}><i className="fa-solid fa-table-columns"></i> {tr('Panels')}</button>
-            <button type="button" className={view === 'office' ? 'active' : ''} onClick={() => pickView('office')}><i className="fa-solid fa-building"></i> {tr('Office')}</button>
-          </div>
           <button type="button" className="agents-small" disabled={agents.length >= mostAgents} onClick={addAgent}><i className="fa-solid fa-plus"></i> {tr('Add agent')}</button>
           <button type="button" className="agents-small" title={tr('Stops every agent and clears the conversations of this project: they forget everything and start from zero')} onClick={clearLogs}>{tr('Clear logs')}</button>
         </div>
@@ -719,23 +696,7 @@ export default function AgentChats({apiUrl, routes, projects = [], project = '',
 
       {notice && <div className="view-alert alert-bad">{notice}</div>}
 
-      {view === 'office' && (
-        <AgentOffice
-          agents={agents}
-          routes={routes}
-          steps={steps}
-          live={live}
-          speeds={speeds}
-          chats={chats}
-          visits={visits}
-          readyOf={route => readyOf(route)}
-          labelOf={labelOf}
-          onSend={(id, text) => sendTo(id, text)}
-          onStop={id => stops.current[id]?.abort()}
-        />
-      )}
-
-      {view === 'panels' && <div className="chats-grid" style={{'--chat-cols': columns, '--chat-rows': Math.max(1, Math.ceil(agents.length / columns))}}>
+      <div className="chats-grid" style={{'--chat-cols': columns, '--chat-rows': Math.max(1, Math.ceil(agents.length / columns))}}>
         {agents.map((agent, i) => (
           <AgentCard
             key={agent.id}
@@ -763,7 +724,7 @@ export default function AgentChats({apiUrl, routes, projects = [], project = '',
             onClear={() => clearAgent(agent.id)}
           />
         ))}
-      </div>}
+      </div>
 
       <section className="card chats-command" title={tr('Send an instruction to the entire team or to one agent')}>
         <div className="agents-row">

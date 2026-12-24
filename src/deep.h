@@ -10,31 +10,45 @@ NEMO_TYPE(19) NEMO_TYPE(29) NEMO_TYPE(41)
 #define TINY 1e-20f
 
 // cuanto lee cada canal, cuanto recibe y como se mezclan entre ellos: 4 + 4 + 16 numeros por palabra
-extern "C" __global__ void deepMix(const float* h,const float* fn,const float* scale,const float* base,float* coef){
-    __shared__ float share[8],part[8][24];
-    int t=threadIdx.x,lane=t&31,warp=t/32;
-    h+=(u64)blockIdx.x*4*WIDE;
-    coef+=blockIdx.x*24;
-    float sum[24],power=0;
+extern "C" __global__ void deepWeigh(const float* h,const float* fn,float* out){
+    __shared__ float part[8][25];
+    int t=threadIdx.x,lane=t&31,from=blockIdx.x*1024+t;
+    h+=(u64)blockIdx.y*4*WIDE+from;
+    float sum[25];
     #pragma unroll
-    for(int m=0;m<24;m++) sum[m]=0;
-    for(int i=t;i<4*WIDE;i+=256){
+    for(int m=0;m<25;m++) sum[m]=0;
+    #pragma unroll
+    for(int i=0;i<1024;i+=256){
         float v=h[i];
-        power+=v*v;
+        sum[24]+=v*v;
         #pragma unroll
-        for(int m=0;m<24;m++) sum[m]+=v*fn[m*4*WIDE+i];
+        for(int m=0;m<24;m++) sum[m]+=v*fn[m*4*WIDE+from+i];
     }
     #pragma unroll
-    for(int m=0;m<24;m++){
+    for(int m=0;m<25;m++){
         for(int n=16;n;n>>=1) sum[m]+=__shfl_down_sync(0xffffffff,sum[m],n);
-        if(!lane) part[warp][m]=sum[m];
+        if(!lane) part[t/32][m]=sum[m];
     }
-    float r=1/sqrtf(nemoSum(share,power)/(4*WIDE)+TINY);
-    if(warp) return;
-    float mix=0,v=0;
-    if(lane<8) for(int w=0;w<8;w++) mix+=part[w][lane]*r;
-    int e=lane&15;
-    for(int w=0;w<8;w++) v+=part[w][8+e]*r;
+    __syncthreads();
+    if(t>=25) return;
+    float all=0;
+    for(int w=0;w<8;w++) all+=part[w][t];
+    out[(blockIdx.y*20+blockIdx.x)*32+t]=all;
+}
+
+extern "C" __global__ void deepMix(const float* sums,const float* scale,const float* base,float* coef){
+    int lane=threadIdx.x,e=lane&15;
+    sums+=blockIdx.x*640;
+    coef+=blockIdx.x*24;
+    float mix=0,v=0,power=0;
+    for(int k=0;k<20;k++){
+        mix+=sums[k*32+(lane&7)];
+        v+=sums[k*32+8+e];
+        power+=sums[k*32+24];
+    }
+    float r=1/sqrtf(power/(4*WIDE)+TINY);
+    mix*=r;
+    v*=r;
     if(lane<4) coef[lane]=1/(1+expf(-(mix*scale[0]+base[lane])))+1e-6f;
     else if(lane<8) coef[lane]=2/(1+expf(-(mix*scale[1]+base[lane])));
     v=v*scale[2]+base[8+e];
@@ -263,6 +277,57 @@ extern "C" __global__ void deepOpen(const float* tops,const int* place,int block
 }
 
 // cada grupo de 32 hilos hace una cabeza: mira la ventana y los resumenes elegidos, y suma segun se va leyendo
+// con pocas palabras sobran nucleos: cada cabeza reparte sus filas en 16 partes y luego se juntan
+extern "C" __global__ void deepGlance(const float* ask,const u16* ring,const u16* cells,const int* list,const float* sinks,const int* place,int ratio,float* out){
+    int r=blockIdx.y,h=(blockIdx.x&7)*8+threadIdx.x/32,part=blockIdx.x/8,lane=threadIdx.x&31,p=*place+r;
+    int near=min(p+1,128),far=ratio?min((p+1)/ratio,512):0;
+    ask+=((u64)r*64+h)*512;
+    out+=(((u64)r*64+h)*16+part)*514;
+    float q[16],v[16],k[16],top=part?-1e30f:sinks[h],all=part?0:1;
+    #pragma unroll
+    for(int j=0;j<16;j++){q[j]=ask[j*32+lane];v[j]=0;}
+    for(int n=part;n<near+far;n+=16){
+        const u16* row=(n<near?ring+(u64)((p-n)%RING)*512:cells+(u64)list[r*512+n-near]*512)+lane;
+        float dot=0;
+        #pragma unroll
+        for(int j=0;j<16;j++){k[j]=half(row[j*32]);dot+=q[j]*k[j];}
+        for(int w=16;w;w>>=1) dot+=__shfl_xor_sync(0xffffffff,dot,w);
+        dot/=sqrtf(512.f);
+        float less=dot>top?expf(top-dot):1;
+        top=fmaxf(top,dot);
+        float w=expf(dot-top);
+        all=all*less+w;
+        #pragma unroll
+        for(int j=0;j<16;j++) v[j]=v[j]*less+w*k[j];
+    }
+    #pragma unroll
+    for(int j=0;j<16;j++) out[j*32+lane]=v[j];
+    if(!lane){out[512]=top;out[513]=all;}
+}
+
+extern "C" __global__ void deepAgree(const float* parts,const int* place,const float* freq,float* out,i8* packed,float* scales,int* sums){
+    int r=blockIdx.y,h=blockIdx.x*8+threadIdx.x/32,lane=threadIdx.x&31;
+    u64 at=((u64)r*64+h)*512;
+    parts+=((u64)r*64+h)*16*514;
+    float top=-1e30f,all=0,v[16];
+    #pragma unroll
+    for(int j=0;j<16;j++) v[j]=0;
+    for(int k=0;k<16;k++) top=fmaxf(top,parts[k*514+512]);
+    for(int k=0;k<16;k++){
+        float w=expf(parts[k*514+512]-top);
+        all+=w*parts[k*514+513];
+        #pragma unroll
+        for(int j=0;j<16;j++) v[j]+=w*parts[k*514+j*32+lane];
+    }
+    #pragma unroll
+    for(int j=0;j<16;j++){
+        float y=v[j]/all;
+        if(j>13) y=deepTurn(y,__shfl_xor_sync(0xffffffff,y,1),lane&1,-(*place+r)*freq[(j-14)*16+lane/2]);
+        out[at+j*32+lane]=y;
+        nemoTight(y,at+j*32,packed,scales,sums);
+    }
+}
+
 extern "C" __global__ void deepLook(const float* ask,const u16* ring,const u16* cells,const int* list,const float* sinks,const int* place,int ratio,const float* freq,float* out,i8* packed,float* scales,int* sums){
     int r=blockIdx.y,h=blockIdx.x*8+threadIdx.x/32,lane=threadIdx.x&31,p=*place+r;
     int near=min(p+1,128),far=ratio?min((p+1)/ratio,512):0;
@@ -790,7 +855,7 @@ inline bool GpuModel::loadDeep(int threads){
     if(!room({{&run.words,N*H},{&run.lanes,M*4*H},{&run.coefA,N*24},{&run.coefF,M*24},{&run.x,N*H},{&run.y,M*H},{&run.narrow,wide?N*16384:1},{&run.thin,wide?M*H/2:1},{&run.qr,N*1280},{&run.q,N*32768},
               {&run.raw,N*512},{&run.rawNote,N*512},{&run.plain,N*512},{&run.marks,N*128},{&run.ask,N*4096},{&run.lift,N*32},{&run.notes,S*rows},{&run.list,M*512},
               {&run.tops,S*(rows/8+1)},{&run.cand,S*2048},{&run.open,contextLimit>16384?M*(rows/8+4)/4:1},{&run.answer,N*32768},{&run.low,N*8192},{&run.wide1,N*FF},{&run.wide2,N*FF},
-              {&run.scores,N*MANY},{&run.shares,M*DeepRun::USED},{&run.parts,std::max(U*H,M*DeepRun::USED*H/2)},{&run.middle,wide?crowd*FF:U*FF},{&run.fused,wide?crowd*FF/2:1},{&run.jobs,std::max(U*6,DeepRun::desk(M)/4)},{&run.place,(M/N+3)*(N/S)},
+              {&run.scores,N*MANY},{&run.shares,M*DeepRun::USED},{&run.parts,std::max(std::max<uint64_t>(U*H,8*64*16*514),M*DeepRun::USED*H/2)},{&run.middle,wide?crowd*FF:U*FF},{&run.fused,wide?crowd*FF/2:1},{&run.jobs,std::max(U*6,DeepRun::desk(M)/4)},{&run.place,(M/N+3)*(N/S)},
               {&run.packed,N*8192},{&run.scales,N*1024},{&run.sums,N*1024},{&run.told,N*5*H},{&run.logits,(uint64_t)std::max(1,verifyLimit)*129280}})) return false;
     run.idsHost=(int*)pin(40*M*DeepRun::USED*4);
     run.jobsHost=pin(40*std::max(U*24,DeepRun::desk(M)));
@@ -910,6 +975,7 @@ inline bool GpuModel::loadDeep(int threads){
 inline void GpuModel::deepClose(){
     if(!deepRun) return;
     for(auto& g : deepRun->graphs) if(g.second) cudaQueue().execDestroy(g.second);
+    for(auto& c : deepRun->clocks) for(void* e : {c.first,c.second}) cudaQueue().eventDestroy(e);
     for(int i=0;i<NemoRun::SETS;i++) for(void* e : {deepRun->moved[i],deepRun->freed[i]}) if(e) cudaQueue().eventDestroy(e);
     if(deepRun->cleared) cudaQueue().eventDestroy(deepRun->cleared);
     MappedFile& m=deepRun->bookMap;
@@ -961,6 +1027,8 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
     const TensorInfo* emb=findTensor(file,"token_embd.weight");
     std::string broken;
     std::vector<float> result;
+    static const char* profile=std::getenv("SNEO_DEEP_PROFILE");
+    static const bool measure=profile!=nullptr,pieceByPiece=measure && *profile=='2';
     int n=0,start=0;       // las palabras de este trozo y donde empieza dentro de la tanda
     bool ample=false;      // texto largo, por el camino ancho
     uint64_t slim=0;       // la entrada en media precision que leen las matrices
@@ -969,7 +1037,19 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
     auto go=[&](const std::string& name,int gridX,int gridY,int blockX,int blockY,auto... values){
         void* args[]={(void*)&values...};
         void* fn=kernelFunction(module,name.c_str());
+        if(pieceByPiece){
+            if(run.timed.size()==run.clocks.size()){
+                run.clocks.push_back({});
+                queue.eventCreate(&run.clocks.back().first,0);
+                queue.eventCreate(&run.clocks.back().second,0);
+            }
+            queue.eventRecord(run.clocks[run.timed.size()].first,stream);
+        }
         if((!fn || cudaLink().launch(fn,gridX,gridY,1,blockX,blockY,1,0,stream,args,nullptr)) && broken.empty()) broken=name;
+        if(pieceByPiece){
+            queue.eventRecord(run.clocks[run.timed.size()].second,stream);
+            run.timed.push_back(name+" "+std::to_string(gridX));
+        }
     };
     auto narrow=[&](uint64_t from,int width,uint64_t to){
         go("nemoNarrow",(n*(width/2)+255)/256,1,256,1,from,to,n*(width/2));
@@ -987,7 +1067,6 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
         else go((n==1?"nemoMul":"nemoMany")+std::to_string(m.type),(m.rows+7)/8,n>1?(n+7)/8:1,32,8,m.at,m.stride,from,run.packed,run.scales,run.sums,to,m.rows,m.cols,0,n,tables);
     };
     struct Job{uint64_t up,down;int row,at;};
-    static const bool measure=std::getenv("SNEO_DEEP_PROFILE")!=nullptr;
     for(size_t from=0;from<ids.size() && broken.empty();from+=n){
         n=(int)std::min<size_t>(run.wide && !everyRow?run.batch:NemoRun::SMALL,ids.size()-from);
         ample=run.wide && n>NemoRun::SMALL;
@@ -1039,7 +1118,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
         int part=0;
         std::fill(run.idsHost,run.idsHost+40*n*USED,-1);
         auto play=[&](auto steps){
-            if(!replay){
+            if(!replay || pieceByPiece){
                 steps();
                 return;
             }
@@ -1066,7 +1145,8 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                 go("deepRecall",4,n,256,1,run.told,L.recallGate,lanes);
             }
             const uint64_t ring=run.ring+(uint64_t)i*DeepRun::RING*1024,freq=run.freq[L.ratio>0];
-            go("deepMix",n,1,256,1,lanes,L.mixAttn[0],L.mixAttn[1],L.mixAttn[2],run.coefA);
+            go("deepWeigh",20,n,256,1,lanes,L.mixAttn[0],run.q);
+            go("deepMix",n,1,32,1,run.q,L.mixAttn[1],L.mixAttn[2],run.coefA);
             go("deepJoin",n,1,256,1,lanes,coefF,L.norm,run.x,run.packed,run.scales,run.sums);
             if(ample) narrow(run.x,H,run.narrow);
             mul(L.attnKv,run.x,run.raw);
@@ -1102,7 +1182,10 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                 }
             }
             go("deepSpin",n*8,1,32,8,run.q,512,n*64,64,place,freq);
-            go("deepLook",8,n,256,1,run.q,ring,L.source<0?none:run.blocks[L.source].cells,list,L.sinks,place,L.ratio,freq,run.answer,run.packed,run.scales,run.sums);
+            if(!ample && n<=8){
+                go("deepGlance",128,n,256,1,run.q,ring,L.source<0?none:run.blocks[L.source].cells,list,L.sinks,place,L.ratio,run.parts);
+                go("deepAgree",8,n,256,1,run.parts,place,freq,run.answer,run.packed,run.scales,run.sums);
+            }else go("deepLook",8,n,256,1,run.q,ring,L.source<0?none:run.blocks[L.source].cells,list,L.sinks,place,L.ratio,freq,run.answer,run.packed,run.scales,run.sums);
             if(ample){
                 go("deepDeal",n*64,1,256,1,run.answer,run.narrow,4096,n,8);
                 for(int g=0;g<8;g++) go("nemoWide"+std::to_string(L.outA.type),8,(n+63)/64,256,1,Task{L.outA.at+g*1024*L.outA.stride,L.outA.stride,run.narrow+(uint64_t)g*n*8192,0,0,0,run.low+(uint64_t)g*n*4096,1024,4096,0,n,0},tables);
@@ -1115,7 +1198,8 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
             mul(L.outB,run.low,y);
             go("deepSpread",H/256,n,256,1,lanes,y,run.coefA);
 
-            go("deepMix",n,1,256,1,lanes,L.mixFf[0],L.mixFf[1],L.mixFf[2],coefF);
+            go("deepWeigh",20,n,256,1,lanes,L.mixFf[0],run.q);
+            go("deepMix",n,1,32,1,run.q,L.mixFf[1],L.mixFf[2],coefF);
             go("deepJoin",n,1,256,1,lanes,run.coefA,L.ffNorm,run.x,run.packed,run.scales,run.sums);
             if(ample) narrow(run.x,H,run.thin+(uint64_t)start*H*2);
             mul(L.router,run.x,run.scores);
@@ -1396,6 +1480,28 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                     queue.streamWait(stream,moved[0],0);
                 }
                 if(!replay) experts(i,first,done-first);
+            }
+        }
+        if(pieceByPiece){
+            queue.streamSync(stream);
+            static int turns=0;
+            for(size_t i=0;i<run.timed.size();i++){
+                float ms=0;
+                queue.eventElapsed(&ms,run.clocks[i].first,run.clocks[i].second);
+                auto& s=run.spent[run.timed[i]];
+                s.first+=ms;
+                s.second++;
+            }
+            run.timed.clear();
+            if(ample || ++turns%32==0){
+                std::vector<std::pair<double,std::string>> all;
+                double sum=0;
+                for(auto& s : run.spent) {all.push_back({s.second.first,s.first+" x"+std::to_string(s.second.second)});sum+=s.second.first;}
+                std::sort(all.rbegin(),all.rend());
+                std::cout<<"deep: "<<whole<<" tokens, card busy "<<(int)sum<<" ms:";
+                for(size_t i=0;i<std::min<size_t>(all.size(),24);i++) std::cout<<"\n   "<<all[i].first<<" ms "<<all[i].second;
+                std::cout<<std::endl;
+                run.spent.clear();
             }
         }
         if(measure && replay){

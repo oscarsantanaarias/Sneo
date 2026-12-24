@@ -2248,7 +2248,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
 
     Tokenizer& tokenizer = *words;
     int boundaryMark = tokenizer.find(gemmaModel ? "<turn|>" : hyModel ? hyEnd() : inkModel ? "<|end_message|>" : options.muse ? "<|eot|>" : "<|im_end|>");
-    int glmUser = glmModel ? tokenizer.find("<|user|>") : options.deep ? tokenizer.find(deepMark("User")) : -1, glmTool = glmModel ? tokenizer.find("<|observation|>") : -1;
+    int glmUser = glmModel ? tokenizer.find("<|user|>") : options.deep ? tokenizer.find(deepMark("User")) : -1, glmTool = glmModel ? tokenizer.find("<|observation|>") : options.deep ? tokenizer.find(deepMark("Assistant")) : -1;
     std::vector<int> nemoMarks;
     if(options.nemo) for(const char* mark : {"</s>", "[/SYSTEM_PROMPT]", "[/MODEL_SETTINGS]", "[/INST]", "[/TOOL_RESULTS]"}) nemoMarks.push_back(tokenizer.find(mark));
     bool side = body["sneo_side"].truthy();

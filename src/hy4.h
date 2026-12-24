@@ -74,6 +74,8 @@ struct HyShape {
     std::vector<int> engramMap;
     int engramPad = 0;
     const uint8_t* engramTable = nullptr;
+    uint32_t engramType = 43;
+    uint64_t engramStride = 0;
     // indexpool: 511 grupos de 4 elegidos mas el grupo propio, claves de token en un anillo de 512 posiciones
     bool indexed = false;
     int idxKeep = 511, idxRing = 512, idxGroups = 0, idxWidth = 2048;
@@ -1505,7 +1507,9 @@ extern "C" __global__ void hyAwait(const volatile unsigned int* flag, const vola
             __threadfence_system();
             return;
         }
+#if __CUDA_ARCH__ >= 700
         __nanosleep(256);
+#endif
     }
     __threadfence_system();
 }

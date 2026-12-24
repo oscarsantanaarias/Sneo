@@ -1863,7 +1863,10 @@ std::string monitorJson() {
         experts += l.gpuExperts + l.ramExperts + l.ssdExperts;
         gpuExperts += l.gpuExperts;
     }
-    out << "],\"expertsInVram\":" << (experts ? (double)gpuExperts / experts : 0) << ",\"disk\":" << disk << "}";
+    const int stage = liveAnswer.stage;
+    out << "],\"live\":{\"stage\":\"" << (stage == 1 ? "reading" : stage == 2 ? "writing" : "") << "\",\"waiting\":" << liveAnswer.waiting << ",\"ms\":" << (stage ? nowMs() - std::min<uint64_t>(liveAnswer.began, nowMs()) : 0)
+        << ",\"fresh\":" << liveAnswer.fresh << ",\"read\":" << liveAnswer.read << ",\"readMs\":" << liveAnswer.readMs << ",\"written\":" << liveAnswer.written << "}";
+    out << ",\"expertsInVram\":" << (experts ? (double)gpuExperts / experts : 0) << ",\"disk\":" << disk << "}";
     return out.str();
 }
 
@@ -2170,7 +2173,9 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
             : "{\"error\":{\"message\":" + quoteJson(why) + "}}";
     };
     wakeBrain();
+    liveAnswer.waiting++;
     std::unique_lock<std::mutex> busy(thinking);
+    liveAnswer.waiting--;
     if(brainState == 0){
         busy.unlock();
         wakeBrain();
@@ -2200,6 +2205,10 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     options.gemma = gemmaModel;
     bool hyModel = brain.gpu && brain.gpu->hy4;
     options.hy = hyModel;
+    if(hyModel){
+        auto found = brain.gpu->file.meta.find("tokenizer.chat_template");
+        hyVersion(found == brain.gpu->file.meta.end() ? "" : found->second.text);
+    }
     bool glmModel = brain.gpu && brain.gpu->glm;
     options.glm = glmModel;
     bool inkModel = brain.gpu && brain.gpu->ink;

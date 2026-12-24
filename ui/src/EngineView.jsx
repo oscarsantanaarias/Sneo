@@ -1,11 +1,13 @@
 import React from 'react';
 import { useState, useEffect } from 'react';
 import { tr } from './i18n.js';
+import { liveSpeed } from './liveSpeed.js';
 
 const gib = 1073741824;
 const keep = 90;
 const history = {};
 const reads = {at: 0, bytes: 0, rate: 0};
+let written = [];
 
 const gb = (bytes) => `${(Number(bytes || 0) / gib).toFixed(1)} GB`;
 
@@ -133,6 +135,10 @@ function EngineView({apiUrl}) {
         const self = (history[(res.nodes || []).find(node => node.self)?.name] || []);
         if(self.length) self[self.length - 1].engineDisk = reads.rate;
 
+        const live = liveSpeed(res.live);
+        if(live && !live.reading && live.done > 0) written = [...written, live.speed].slice(-keep);
+        else if(live?.reading) written = [];
+
         setMonitor(res);
         setError('');
 
@@ -174,6 +180,8 @@ function EngineView({apiUrl}) {
 
   const requests = monitor.requests || [];
   const last = requests[0] || null;
+  const live = liveSpeed(monitor.live);
+  const waiting = Number(monitor.live?.waiting || 0);
   const speeds = [...requests].reverse().map(item => Number(item.outputSpeed || 0));
 
   return (
@@ -228,10 +236,14 @@ function EngineView({apiUrl}) {
                 <Tile
                   label={tr('Throughput')}
                   icon="fa-solid fa-bolt"
-                  value={last ? `${Number(last.outputSpeed || 0).toFixed(1)} tok/s` : '--'}
-                  sub={last ? tr('prompt {0} tok/s', Number(last.promptSpeed || 0).toFixed(0)) : tr('no requests yet')}
+                  value={live ? (live.done ? `${live.speed.toFixed(live.reading ? 0 : 1)} tok/s` : '...') : last ? `${Number(last.outputSpeed || 0).toFixed(1)} tok/s` : '--'}
+                  sub={(live
+                    ? live.reading
+                      ? tr('reading {0} of {1} tokens', live.done.toLocaleString(), live.fresh.toLocaleString())
+                      : tr('writing, {0} tokens · prompt {1} tok/s', live.done.toLocaleString(), live.promptSpeed.toFixed(0))
+                    : last ? tr('prompt {0} tok/s', Number(last.promptSpeed || 0).toFixed(0)) : tr('no requests yet')) + (waiting ? tr(' · {0} waiting', waiting) : '')}
                 >
-                  <Spark values={speeds.length > 1 ? speeds : []} format={(value) => `${value.toFixed(1)} tok/s`} />
+                  <Spark values={live && written.length > 1 ? written : speeds.length > 1 ? speeds : []} format={(value) => `${value.toFixed(1)} tok/s`} />
                 </Tile>
               )}
 

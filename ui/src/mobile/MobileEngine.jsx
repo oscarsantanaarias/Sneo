@@ -1,6 +1,7 @@
 import React from 'react';
 import { useEffect, useState } from 'react';
 import { tr } from '../i18n.js';
+import { liveSpeed } from '../liveSpeed.js';
 import { SecondModel } from '../TwoModels.jsx';
 
 const gb = value => `${(Number(value || 0) / 1024 ** 3).toFixed(1)} GB`;
@@ -51,6 +52,9 @@ export default function MobileEngine({visible}){
 
   const self = (monitor?.nodes || []).find(item => item.self)?.stats || {};
   const last = (monitor?.requests || [])[0];
+  const live = liveSpeed(monitor?.live);
+  const writing = live ? (live.reading ? 0 : live.speed) : Number(last?.outputSpeed || 0);
+  const reading = live ? (live.reading ? live.speed : live.promptSpeed) : Number(last?.promptSpeed || 0);
   const state = files?.ready ? tr('ready') : files?.warming ? tr('loading') : files?.loaded ? tr('loaded') : tr('off');
 
   return (
@@ -66,8 +70,8 @@ export default function MobileEngine({visible}){
         {monitor && (
           <div className="m-stats">
             <div><span>{tr('Model')}</span><strong>{monitor.model || tr('no model')}</strong></div>
-            <div><span>{tr('Writing')}</span><strong>{last ? `${Number(last.outputSpeed || 0).toFixed(1)} tok/s` : '—'}</strong></div>
-            <div><span>{tr('Reading')}</span><strong>{last ? `${Number(last.promptSpeed || 0).toFixed(0)} tok/s` : '—'}</strong></div>
+            <div><span>{tr('Writing')}</span><strong>{writing ? `${writing.toFixed(1)} tok/s` : '—'}</strong></div>
+            <div><span>{tr('Reading')}</span><strong>{reading ? `${reading.toFixed(0)} tok/s` : '—'}</strong></div>
             <div><span>{tr('Video memory')}</span><strong>{gb(self.heldGpu)}</strong></div>
             <div><span>{tr('Ram')}</span><strong>{gb(self.heldRam)}</strong></div>
             <div><span>{tr('Context')}</span><strong>{Math.round(Number(monitor.context || 0) / 1024)}K</strong></div>

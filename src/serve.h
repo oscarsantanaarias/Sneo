@@ -822,6 +822,13 @@ inline GenerateResult runGenerate(SOCKET client, const GenerateRequest& req, Gen
 
     std::vector<float> logits;
     uint64_t start = nowMs();
+    struct Live { ~Live() { liveAnswer.stage = 0; } } live;
+    const uint64_t known = hooks.reusable ? hooks.reusable(tokens) : 0;
+    liveAnswer.fresh = tokens.size() - std::min<uint64_t>(known, tokens.size());
+    liveAnswer.read = 0;
+    liveAnswer.written = 0;
+    liveAnswer.began = start;
+    liveAnswer.stage = 1;
     bool filled = hooks.forward(tokens, 0, logits);
     {
         std::lock_guard<std::mutex> hold(pingLock);
@@ -874,6 +881,10 @@ inline GenerateResult runGenerate(SOCKET client, const GenerateRequest& req, Gen
     int reach = std::min(8, longest);
     uint64_t decodeStart = nowMs();
     uint64_t toldSpeed = decodeStart;
+    liveAnswer.fresh = result.promptTokens - std::min(result.cachedTokens, result.promptTokens);
+    liveAnswer.readMs = (uint64_t)result.promptMs;
+    liveAnswer.began = decodeStart;
+    liveAnswer.stage = 2;
 
     auto emit = [&](int token) {
         if(stopGenerating){
@@ -881,6 +892,7 @@ inline GenerateResult runGenerate(SOCKET client, const GenerateRequest& req, Gen
             return 2;
         }
         result.outputTokens++;
+        liveAnswer.written = result.outputTokens;
         if(req.stream && nowMs() - lastSent > 10000){
             if(!sendText(client, ping)){
                 result.clientGone = true;

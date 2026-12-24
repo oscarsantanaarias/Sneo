@@ -339,11 +339,13 @@ inline bool GpuModel::loadHy4(const std::string& path, int threads) {
         for(int64_t v : list("ple.head_offsets")) s.engramOffsets.push_back((uint32_t)v);
         for(int64_t v : list("engram.token_map")) s.engramMap.push_back((int)v);
         size_t columns = (size_t)s.engramModules * s.engramHeads;
-        if(!rows || rows->type != 43 || (int)rows->dims[0] != s.engramDim || s.engramMult.size() != (size_t)s.engramModules * s.engramGram || s.engramPrimes.size() != columns || s.engramOffsets.size() != columns || s.engramPad >= (int)s.engramMap.size() || s.engramHeads > 32 || s.engramDim > 256){
+        if(!rows || (rows->type != 43 && (rows->type != 20 || rows->dims[0] % 32)) || (int)rows->dims[0] != s.engramDim || s.engramMult.size() != (size_t)s.engramModules * s.engramGram || s.engramPrimes.size() != columns || s.engramOffsets.size() != columns || s.engramPad >= (int)s.engramMap.size() || s.engramHeads > 32 || s.engramDim > 256){
             problem = "the engram tables of this hy_v4_flash file are not the layout the engine reads";
             return false;
         }
         s.engramTable = host(rows);
+        s.engramType = rows->type;
+        s.engramStride = rows->type == 43 ? s.engramDim : rowBytes(rows->type, s.engramDim);
     }
 
     chunk = 64;
@@ -2122,7 +2124,7 @@ inline void GpuModel::hyEngramHost(const int* positions, int n) {
     static std::vector<WIN32_MEMORY_RANGE_ENTRY> wanted;
     wanted.clear();
     for(uint64_t row : rows){
-        if(row != UINT64_MAX) wanted.push_back({(PVOID)(s.engramTable + row * (uint64_t)dim), (SIZE_T)dim});
+        if(row != UINT64_MAX) wanted.push_back({(PVOID)(s.engramTable + row * s.engramStride), (SIZE_T)s.engramStride});
     }
     for(size_t at = 0; at < wanted.size(); at += 4096) PrefetchVirtualMemory(GetCurrentProcess(), std::min<size_t>(4096, wanted.size() - at), wanted.data() + at, 0);
     pool.run((int)std::min<size_t>(rows.size(), (size_t)n * 8), [&](int part){
@@ -2132,9 +2134,10 @@ inline void GpuModel::hyEngramHost(const int* positions, int n) {
             if(row == UINT64_MAX) continue;
             size_t t = i / perToken, at = i % perToken;
             size_t e = at / cols, col = at % cols;
-            const uint8_t* src = s.engramTable + row * (uint64_t)dim;
+            const uint8_t* src = s.engramTable + row * s.engramStride;
             float* dst = b.hostEngram + ((t * s.engramModules + e) * cols + col) * dim;
-            for(int k = 0; k < dim; k++) dst[k] = lut[src[k]];
+            if(s.engramType == 43) for(int k = 0; k < dim; k++) dst[k] = lut[src[k]];
+            else dequantRow(s.engramType, src, dst, dim);
         }
     });
 }
@@ -2150,14 +2153,7 @@ struct HyRowsCall<RESIDUAL, VNNI, std::void_t<decltype(productRowsOf<RESIDUAL, V
     static void run(const HostProduct& job, int first, int end) { productRowsOf<RESIDUAL, VNNI>(job, first, end); }
 };
 
-inline bool hyHostVnni() {
-    static const bool found = []{
-        int info[4] = {};
-        __cpuidex(info, 7, 1);
-        return (info[0] & (1 << 4)) != 0;
-    }();
-    return found;
-}
+inline bool hyHostVnni() { return hostVnni(); }
 
 // reparte las filas de los expertos entre los hilos en tramos de rows filas seguidas
 inline void GpuModel::hyHostMultiply(const std::vector<HostProduct>& list, bool residual, int rows) {
@@ -2862,7 +2858,7 @@ inline std::vector<float> GpuModel::forwardHy4(const std::vector<int>& ids, cons
         b.ringTop = start - 1;
     }
     tokens.resize(std::min(tokens.size(), (size_t)start));
-    for(size_t at = 0; at < ids.size() && !failed && !stopGenerating;){
+    for(size_t at = 0; at < ids.size() && !failed && keepReading(at);){
         size_t left = ids.size() - at;
         bool wide = !everyRow && b.wideBorrow > 0 && (int)left >= b.wideMin;
         int n = (int)std::min(left, (size_t)(wide ? b.wideRows : chunk));

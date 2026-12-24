@@ -8429,7 +8429,7 @@ struct GpuModel {
         bool tailLater = deferTail && drafting && !everyRow && !remote && ids.size() > (size_t)relayLimit;
         if(settled){
             pipeFront = firstLayer > 0 && ids.size() > (size_t)superLimit && canPack(ids.data(), (int)ids.size());
-            for(size_t at = 0; at < ids.size() && !failed && !stopGenerating; at += superLimit){
+            for(size_t at = 0; at < ids.size() && !failed && keepReading(at); at += superLimit){
                 n = (int)std::min(ids.size() - at, (size_t)superLimit);
                 superChunk(ids, positions, at, n);
                 if(!drafting || failed) continue;
@@ -8459,7 +8459,7 @@ struct GpuModel {
             : !everyRow && ids.size() <= (size_t)shortRead && fine && !exact && !profile && useGraphs
                 ? std::min(relayLimit, graphRows)
                 : chunk;
-        for(size_t at = settled ? ids.size() : 0; at < ids.size() && !failed && !stopGenerating; at += step){
+        for(size_t at = settled ? ids.size() : 0; at < ids.size() && !failed && keepReading(at); at += step){
             n = (int)std::min(ids.size() - at, (size_t)step);
             flashFlush();
             size_t first = tokens.size();

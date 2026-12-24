@@ -1264,7 +1264,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
         n=(int)std::min<size_t>(run.wide && !everyRow?run.batch:NemoRun::SMALL,ids.size()-from);
         ample=run.wide && n>NemoRun::FEW;
         if(!ample) for(int cut : cutRows) if(cut>(int)from && cut<(int)from+n) n=cut-(int)from;
-        if(stopGenerating) {broken="generation cancelled";break;}
+        if(!keepReading(from)) {broken="generation cancelled";break;}
         const int at=(int)tokens.size();
         queue.streamSync(stream);
         tokens.insert(tokens.end(),ids.begin()+from,ids.begin()+from+n);

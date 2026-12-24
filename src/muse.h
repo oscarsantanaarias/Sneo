@@ -1883,7 +1883,7 @@ inline std::vector<float> GpuModel::forwardMuse(const std::vector<int>& ids, con
             auto data = maps[embed->file].base + embed->offset + ids[at + j] * (embed->bytes / embed->dims[1]);
             dequantRow(embed->type, data, rows.data() + j * width, width);
         }
-        if(stopGenerating || cudaLink().copyUp(museInput, rows.data(), 4 * rows.size()) || cudaLink().copyUp(musePos, &positions[at], 4)) {
+        if(!keepReading(at) || cudaLink().copyUp(museInput, rows.data(), 4 * rows.size()) || cudaLink().copyUp(musePos, &positions[at], 4)) {
             problem = "Muse input interrupted";
             reset();
             return {};

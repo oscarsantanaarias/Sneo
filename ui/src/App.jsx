@@ -744,7 +744,7 @@ function App(){
   const [pickedFile, setPickedFile] = useState('');
   const [fileBusy, setFileBusy] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
-  const [memoryPlan, setMemoryPlan] = useState({self: '', screen: -1, slots: [], vramTotal: 0, ramTotal: 0, vram: 0, ram: 0, savedVram: 0, savedRam: 0, gpus: [], mainGpu: -1, savedMainGpu: -1, secondGpu: true, savedSecondGpu: true, helperGpu: -1, savedHelperGpu: -1, helperGb: 0, savedHelperGb: 0, helperFirst: false, savedHelperFirst: false, drafts: 3, savedDrafts: 3, draftSure: 0.6, savedDraftSure: 0.6, sampling: {}, savedSampling: {}, draftSource: 'auto', savedDraftSource: 'auto', copyReach: 8, savedCopyReach: 8, cpuUse: 'full', savedCpuUse: 'full', contextVram: -1, savedContextVram: -1, contextRam: -1, savedContextRam: -1, contextTopGb: 0, savedContextTopGb: 0, contextIndex: 'vram', savedContextIndex: 'vram', holdRam: true, savedHoldRam: true, pinShare: 50, savedPinShare: 50, pinGb: 0, savedPinGb: 0, vision: false, savedVision: false, visionGpu: -1, savedVisionGpu: -1, visionReady: false, visionProblem: ''});
+  const [memoryPlan, setMemoryPlan] = useState({self: '', screen: -1, slots: [], vramTotal: 0, ramTotal: 0, vram: 0, ram: 0, savedVram: 0, savedRam: 0, gpus: [], mainGpu: -1, savedMainGpu: -1, secondGpu: true, savedSecondGpu: true, helperGpu: -1, savedHelperGpu: -1, helperGb: 0, savedHelperGb: 0, helperFirst: false, savedHelperFirst: false, drafts: 3, savedDrafts: 3, draftSure: 0.6, savedDraftSure: 0.6, sampling: {}, savedSampling: {}, contextBits: 16, savedContextBits: 16, keepChats: 4, savedKeepChats: 4, draftSource: 'auto', savedDraftSource: 'auto', copyReach: 8, savedCopyReach: 8, cpuUse: 'full', savedCpuUse: 'full', contextVram: -1, savedContextVram: -1, contextRam: -1, savedContextRam: -1, contextTopGb: 0, savedContextTopGb: 0, contextIndex: 'vram', savedContextIndex: 'vram', holdRam: true, savedHoldRam: true, pinShare: 50, savedPinShare: 50, pinGb: 0, savedPinGb: 0, vision: false, savedVision: false, visionGpu: -1, savedVisionGpu: -1, visionReady: false, visionProblem: ''});
   const [recipeBusy, setRecipeBusy] = useState('');
   const [recipePlan, setRecipePlan] = useState(null);
   const [modelDrive, setModelDrive] = useState('');
@@ -1202,6 +1202,8 @@ function App(){
       const helperFirst = res.helperFirst === true;
       const draftSure = Number(res.draftSure ?? 0.6);
       const sampling = Object.fromEntries(['temperature', 'topP', 'topK', 'minP'].map(name => [name, Number(res[name] ?? -1)]));
+      const contextBits = Number(res.contextBits || 16);
+      const keepChats = Number(res.keepChats ?? 4);
       const drafts = res.speculate === false ? 0 : Number(res.draftLength || 3);
       const draftSource = res.draftSource === 'sneo' || res.draftSource === 'model' ? res.draftSource : 'auto';
       const copyReach = Number(res.copyReach ?? 8);
@@ -1218,7 +1220,7 @@ function App(){
       const visionGpu = Number(res.visionGpu ?? -1);
       const maxContext = Number(res.model?.contextLength || 0);
       setModelDrive(String(stats.drive || ''));
-      setMemoryPlan({self: res.self || '', screen: Number(res.selfScreen ?? -1), slots, vramTotal, ramTotal, vram, ram, savedVram: vram, savedRam: ram, gpus, mainGpu, savedMainGpu: mainGpu, secondGpu, savedSecondGpu: secondGpu, helperGpu, savedHelperGpu: helperGpu, helperGb, savedHelperGb: helperGb, helperFirst, savedHelperFirst: helperFirst, drafts, savedDrafts: drafts, draftSure, savedDraftSure: draftSure, sampling, savedSampling: sampling, draftSource, savedDraftSource: draftSource, copyReach, savedCopyReach: copyReach, cpuUse, savedCpuUse: cpuUse, contextVram, savedContextVram: contextVram, contextRam, savedContextRam: contextRam, contextTopGb, savedContextTopGb: contextTopGb, contextIndex, savedContextIndex: contextIndex, holdRam, savedHoldRam: holdRam, ramWhole, savedRamWhole: ramWhole, pinShare, savedPinShare: pinShare, pinGb, savedPinGb: pinGb, vision, savedVision: vision, visionGpu, savedVisionGpu: visionGpu, visionReady: res.visionReady === true, visionProblem: String(res.visionProblem || ''), maxContext});
+      setMemoryPlan({self: res.self || '', screen: Number(res.selfScreen ?? -1), slots, vramTotal, ramTotal, vram, ram, savedVram: vram, savedRam: ram, gpus, mainGpu, savedMainGpu: mainGpu, secondGpu, savedSecondGpu: secondGpu, helperGpu, savedHelperGpu: helperGpu, helperGb, savedHelperGb: helperGb, helperFirst, savedHelperFirst: helperFirst, drafts, savedDrafts: drafts, draftSure, savedDraftSure: draftSure, sampling, savedSampling: sampling, contextBits, savedContextBits: contextBits, keepChats, savedKeepChats: keepChats, draftSource, savedDraftSource: draftSource, copyReach, savedCopyReach: copyReach, cpuUse, savedCpuUse: cpuUse, contextVram, savedContextVram: contextVram, contextRam, savedContextRam: contextRam, contextTopGb, savedContextTopGb: contextTopGb, contextIndex, savedContextIndex: contextIndex, holdRam, savedHoldRam: holdRam, ramWhole, savedRamWhole: ramWhole, pinShare, savedPinShare: pinShare, pinGb, savedPinGb: pinGb, vision, savedVision: vision, visionGpu, savedVisionGpu: visionGpu, visionReady: res.visionReady === true, visionProblem: String(res.visionProblem || ''), maxContext});
     } catch(e) {
       setSavedContext(0);
     }
@@ -1253,6 +1255,8 @@ function App(){
     for(const [name, value] of Object.entries(memoryPlan.sampling)){
       if(value !== memoryPlan.savedSampling[name]) body[name] = value;
     }
+    if(memoryPlan.contextBits !== memoryPlan.savedContextBits) body.contextBits = memoryPlan.contextBits;
+    if(memoryPlan.keepChats !== memoryPlan.savedKeepChats) body.keepChats = memoryPlan.keepChats;
     const draftSourceMoved = memoryPlan.draftSource !== memoryPlan.savedDraftSource;
     if(draftSourceMoved){
       body.draftSource = memoryPlan.draftSource;
@@ -1307,7 +1311,7 @@ function App(){
       if(gpusMoved) setMemoryPlan(prev => ({...prev, savedMainGpu: prev.mainGpu, savedSecondGpu: prev.secondGpu, savedHelperGpu: prev.helperGpu, savedHelperGb: prev.helperGb, savedHelperFirst: prev.helperFirst}));
       if(draftsMoved) setMemoryPlan(prev => ({...prev, savedDrafts: prev.drafts}));
       if(sureMoved) setMemoryPlan(prev => ({...prev, savedDraftSure: prev.draftSure}));
-      setMemoryPlan(prev => ({...prev, savedSampling: prev.sampling}));
+      setMemoryPlan(prev => ({...prev, savedSampling: prev.sampling, savedContextBits: prev.contextBits, savedKeepChats: prev.keepChats}));
       if(draftSourceMoved) setMemoryPlan(prev => ({...prev, savedDraftSource: prev.draftSource}));
       if(copyMoved) setMemoryPlan(prev => ({...prev, savedCopyReach: prev.copyReach}));
       if(cpuMoved) setMemoryPlan(prev => ({...prev, savedCpuUse: prev.cpuUse}));
@@ -4201,6 +4205,37 @@ function App(){
                         ? tr('The chat grows on the graphics card and, when it reaches this limit, the rest continues in RAM without reloading the model. What does not fit in RAM goes to the SSD. It works with Qwen4 and Qwen3.8 Flash Next.')
                         : tr('It fills the graphics card first, then RAM, and what is left goes to a file next to the engine that is deleted when it closes. The first 4096 tokens and a small working area always stay on the graphics card. It works with Qwen4 and Qwen3.8 Flash Next; other models keep the context on the graphics card.')} {tr('The model reloads when you press Save.')}
                     </em>
+                  </div>
+
+                  <div className="field">
+                    <span className="field-label">{tr('Context precision')}</span>
+                    <div className="segmented">
+                      {[16, 8, 4].map(bits => (
+                        <button
+                          key={bits}
+                          type="button"
+                          className={memoryPlan.contextBits === bits ? 'active' : ''}
+                          disabled={!memoryPlan.self}
+                          onClick={() => setMemoryPlan(prev => ({...prev, contextBits: bits}))}
+                        >
+                          {tr('{0} bits', bits)}
+                        </button>
+                      ))}
+                    </div>
+                    <em className="field-help">{tr('Fewer bits leave more video memory free. Only Muse uses it; 16 is the most exact.')} {tr('The model reloads when you press Save.')}</em>
+                  </div>
+
+                  <div className="field">
+                    <label className="field-label" htmlFor="keep-chats">{tr('Chats kept in RAM')}</label>
+                    <input id="keep-chats" type="number" min="0" max="64" step="1"
+                      value={memoryPlan.keepChats}
+                      disabled={!memoryPlan.self}
+                      onChange={e => {
+                        const keepChats = Math.min(64, Math.max(0, Math.round(Number(e.target.value) || 0)));
+                        setMemoryPlan(prev => ({...prev, keepChats}));
+                      }}
+                    />
+                    <em className="field-help">{tr('Several chats or agents can take turns without the model reading everything again. 0 turns it off. Saving does not reload the model.')}</em>
                   </div>
 
                   <div className="field">

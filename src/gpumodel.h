@@ -365,6 +365,12 @@ struct GpuModel {
     bool nemoSettle(int count);
     // muse: hasta donde se escribio y cuantas palabras se puede volver atras sin haber pisado lo que mira
     size_t museTop = 0;
+    // 16, 8 o 4 bits por numero del contexto; el borrador sigue en 16
+    int museBits = 16;
+    uint64_t museCell() const {
+        if(!museHalf) return 8ULL * museGroups * museDim;
+        return museBits == 16 ? 4ULL * museGroups * museDim : 2ULL * museGroups * (museBits * 16 + 8);
+    }
     // posiciones viejas que se guardan para poder volver atras, con poco lugar en la tarjeta se guardan menos
     int museBack = 16640, museDraftSpan = 2560 + museBack;
     void nemoClose();
@@ -8105,6 +8111,188 @@ struct GpuModel {
         aside.token = flash.token;
         aside.place = flash.place;
         aside.cells = most;
+        return true;
+    }
+
+    // una charla guardada en la ram para seguirla despues de atender otra, sin leerla de nuevo
+    struct Shelf {
+        std::vector<int> tokens, first, turn;
+        size_t marks[4] = {};
+        size_t top = 0;
+        std::unique_ptr<uint8_t[]> room;
+        uint64_t size = 0;
+        std::vector<int> cell, token, place;
+    };
+
+    bool canShelve() {
+        if(!ready || remote || firstLayer != 0) return false;
+        if(muse || gemma || glm || ink || nemo || lfm) return true;
+        return !hy4 && !stretches.empty() && !spilled();
+    }
+
+    using ShelfEach = std::function<void(uint64_t device, uint64_t bytes, void* spare)>;
+    void nemoParts(const Shelf& s, const ShelfEach& each);
+
+    // gemma, glm, inkling y lfm: cada una con su forma de guardar el contexto
+    void otherParts(const Shelf& s, const ShelfEach& each) {
+        uint64_t cells = s.tokens.size();
+        if(gemma){
+            for(const GemmaLayer& L : gemmaLayers){
+                uint64_t bytes = std::min<uint64_t>(std::max<uint64_t>(cells, s.top), L.slots) * L.kvHeads * L.headSize * 2;
+                each(L.keys, bytes, nullptr);
+                each(L.values, bytes, nullptr);
+            }
+            return;
+        }
+        if(nemo){
+            nemoParts(s, each);
+            return;
+        }
+        std::vector<std::vector<uint8_t>>* kept = nullptr;
+        if(lfm){
+            for(const LfmLayer& L : lfmLayers){
+                if(L.convState) each(L.convState, 6ULL * lfmShape.hidden * 4, nullptr);
+                if(!L.keyCache) continue;
+                each(L.keyCache, cells * lfmShape.kvHeads * 128 * 4, nullptr);
+                each(L.valueCache, cells * lfmShape.kvHeads * 128 * 4, nullptr);
+            }
+            kept = &lfmBuffers.saved;
+        }
+        if(ink){
+            for(const InkRun& R : inkRuns){
+                each(R.kHist, 3ULL * 1024 * 4, nullptr);
+                each(R.vHist, 3ULL * 1024 * 4, nullptr);
+                each(R.postHist, 3ULL * inkShape.hidden * 4, nullptr);
+                each(R.ffnHist, 3ULL * inkShape.hidden * 4, nullptr);
+                uint64_t bytes = (R.ring > 0 ? (uint64_t)R.ring : cells) * inkShape.kvHeads * 128 * 2;
+                each(R.kCache, bytes, nullptr);
+                each(R.vCache, bytes, nullptr);
+            }
+            kept = &inkBuffers.saved;
+        }
+        if(glm){
+            for(const GlmLinear& K : glmLinears){
+                each(K.state, (uint64_t)glmShape.linearHeads * glmShape.linearDim * glmShape.linearDim * 4, nullptr);
+                each(K.history, 3ULL * 3 * glmShape.linearWidth * 4, nullptr);
+            }
+            for(size_t l = 0; l < hyLayers.size(); l++){
+                const HyLayer& L = hyLayers[l];
+                if(L.cache) each(L.cache, std::min<uint64_t>(cells, L.slots) * 576 * 2, nullptr);
+                if(!L.idxKeys) continue;
+                each(L.idxKeys, (uint64_t)hyShape.idxRing * 128 * 4, nullptr);
+                each(glmBuffers.idxGateRing[l], (uint64_t)hyShape.idxRing * 128 * 4, nullptr);
+                each(L.idxPools, std::min<uint64_t>(cells / 4 + 1, hyShape.idxGroups) * 128 * 4, nullptr);
+            }
+            kept = &glmBuffers.saved;
+        }
+        for(int slot : {0, 2}) if(kept && s.marks[slot]) each(0, (*kept)[slot].size(), (*kept)[slot].data());
+    }
+
+    void shelfParts(const Shelf& s, const ShelfEach& each) {
+        if(gemma || glm || ink || nemo || lfm){
+            otherParts(s, each);
+            return;
+        }
+        if(muse){
+            uint64_t cells = std::max(s.top, s.tokens.size()), wide = museHalf ? 4 : 8;
+            for(unsigned i = 0; i < file.layers; i++){
+                int64_t span = museLocal[i] ? std::min<int64_t>(contextLimit, int64_t(museWindow) + chunk + museBack) : contextLimit;
+                each(museCache[i], std::min<uint64_t>(cells, span) * museCell(), nullptr);
+            }
+            for(uint64_t cache : museDraftCache) each(cache, std::min<uint64_t>(cells, museDraftSpan) * wide * 1024, nullptr);
+            return;
+        }
+        for(const Stretch& t : stretches){
+            for(const auto& part : t.parts) each(t.base + part[0], (uint64_t)s.tokens.size() * part[1], nullptr);
+        }
+        for(const FlashLayer& L : flash.layers) each(L.ring, (uint64_t)flash.span * flash.groups * 256 * 2, nullptr);
+        uint64_t stateBytes = (uint64_t)valueHeads * ssmSize * ssmSize * 4, convBytes = (uint64_t)3 * convWidth * 4;
+        uint64_t whole = (uint64_t)pleTaps * hcWidth * 4;
+        for(int l = firstLayer; l < endLayer; l++){
+            if(layers[l].attention) continue;
+            each(layers[l].state, stateBytes, nullptr);
+            each(layers[l].convHistory, convBytes, nullptr);
+            whole += stateBytes + convBytes;
+        }
+        each(pleHistory, (uint64_t)pleTaps * hcWidth * 4, nullptr);
+        for(int slot : {0, 2}) if(s.marks[slot]) each(snapshots[slot], whole, hostSnapshots[slot]);
+    }
+
+    uint64_t shelfSize(const Shelf& s) {
+        uint64_t size = 0;
+        shelfParts(s, [&](uint64_t, uint64_t bytes, void*) { size += bytes; });
+        return size;
+    }
+
+    bool moveShelf(Shelf& s, bool keep) {
+        uint64_t at = 0;
+        bool ok = true;
+        shelfParts(s, [&](uint64_t device, uint64_t bytes, void* spare) {
+            uint8_t* here = s.room.get() + at;
+            // con la tarjeta llena el estado guardado ya esta en la ram
+            if(!device && spare) memcpy(keep ? here : (uint8_t*)spare, keep ? (uint8_t*)spare : here, (size_t)bytes);
+            else if(ok && bytes) ok = (keep ? cudaQueue().copyDown(here, device, (size_t)bytes, stream) : cudaQueue().copyUp(device, here, (size_t)bytes, stream)) == 0;
+            at += bytes;
+        });
+        return waitStream() == 0 && ok;
+    }
+
+    // llena todo menos la memoria, asi se sabe cuanto va a pesar antes de pedirla
+    bool openShelf(Shelf& s, bool first, bool turn) {
+        if(!canShelve() || !useCuda()) return false;
+        bool main = !muse && !gemma && !glm && !ink && !nemo && !lfm;
+        if(main){
+            settleTail();
+            flashFlush();
+        }
+        if(waitStream() != 0) return false;
+        s.tokens = tokens;
+        s.top = muse ? std::max(museTop, tokens.size() + 32) : gemma ? (size_t)(gemmaBuffers.ringTop + 1) : 0;
+        s.marks[0] = first ? savedTokens[0] : 0;
+        s.marks[2] = turn ? savedTokens[2] : 0;
+        if(main || nemo) for(int slot : {0, 2}) if(s.marks[slot] && !snapshots[slot] && !hostSnapshots[slot]) return false;
+        s.cell = flash.cell;
+        s.token = flash.token;
+        s.place = flash.place;
+        s.size = shelfSize(s);
+        return true;
+    }
+
+    bool fillShelf(Shelf& s) {
+        s.room.reset(new(std::nothrow) uint8_t[s.size]);
+        return s.room && moveShelf(s, true);
+    }
+
+    bool takeShelf(Shelf& s) {
+        if(!canShelve() || !useCuda()) return false;
+        if(waitStream() != 0) return false;
+        if(!muse && !gemma && !glm && !ink && !nemo && !lfm){
+            settleTail();
+            flash.pending = 0;
+            if(!reachContext((int)s.tokens.size())) return false;
+            for(int slot : {0, 2}) if(s.marks[slot] && !snapshots[slot] && !hostSnapshots[slot]) return false;
+        }
+        if(shelfSize(s) != s.size || !moveShelf(s, false)) return false;
+        aside.cells = 0;
+        feedWaiting = false;
+        draftPendingAt = -1;
+        draftConsumed = true;
+        tokens = s.tokens;
+        if(muse) museTop = s.top;
+        if(gemma){
+            gemmaBuffers.ringTop = (int)s.top - 1;
+            gemmaDraft.pendingAt = -1;
+        }
+        for(int slot : {0, 2}){
+            if(lfm && !lfmBuffers.savedTokens.empty()) lfmBuffers.savedTokens[slot] = s.marks[slot];
+            if(ink && !inkBuffers.savedTokens.empty()) inkBuffers.savedTokens[slot] = s.marks[slot];
+            if(glm && !glmBuffers.savedTokens.empty()) glmBuffers.savedTokens[slot] = s.marks[slot];
+        }
+        savedTokens[0] = s.marks[0];
+        savedTokens[2] = s.marks[2];
+        flash.cell = s.cell;
+        flash.token = s.token;
+        flash.place = s.place;
         return true;
     }
 

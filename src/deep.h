@@ -1,5 +1,6 @@
 #pragma once
 #include "nemo.h"
+#include "deephost.h"
 
 // deepseek 4.1: 40 capas con cuatro canales. Cada palabra mira las 128 anteriores y las 512 mejores de una memoria resumida
 // los expertos se reparten entre la tarjeta, la ram y el disco igual que en nemo
@@ -445,12 +446,16 @@ extern "C" __global__ void deepRoute(const float* scores,const float* bias,int* 
     }
 }
 
+// un solo hilo pregunta si la cpu ya termino: si preguntan todos llenan la ram y la frenan
+extern "C" __global__ void deepAwait(const volatile int* ready){
+    while(!*ready);
+}
+
 extern "C" __global__ void deepGather(const float* parts,const float* shares,float* y,const NemoJob* jobs,const volatile float* hands,const volatile int* ready){
     u64 r=blockIdx.y;
     int j=blockIdx.x*256+threadIdx.x;
     float v=0;
     // lo que hizo la cpu se lee de la ram cuando avisa que esta
-    if(ready) while(!*ready);
     __threadfence_system();
     for(int k=0;k<6;k++) v+=shares[r*6+k]*(ready && !jobs[r*6+k].up?hands[(r*6+k)*WIDE+j]:parts[(r*6+k)*WIDE+j]);
     y[r*WIDE+j]+=v;
@@ -662,21 +667,33 @@ struct DeepRun : NemoRun {
     struct Call { const uint8_t* at; const Block* block; int word; float* out; };
     std::vector<Call> away;
     HostPacked entry, rows, bent;
+    DeepInput quick;
+    std::vector<float> inputs;
     std::vector<float> both = std::vector<float>(FEW * USED * 2 * FF), gates = std::vector<float>(FEW * USED * FF), made = std::vector<float>(FEW * USED * WIDE);
     void work(ThreadPool& pool, const float* words, int n) {
         // las palabras que piden el mismo experto van seguidas, asi sus pesos se leen una sola vez
         std::stable_sort(away.begin(), away.end(), [](const Call& a, const Call& b){ return a.at < b.at; });
         const int all = (int)away.size();
-        entry.fill(words, n * WIDE);
-        rows.levels.resize((size_t)all * 2 * WIDE);
-        rows.units.resize((size_t)all * WIDE / 16);
-        rows.sums.resize((size_t)all * WIDE / 16);
+        const Block& mine = *away[0].block;
+        const bool quickUp = deepHostType(mine.upType), quickDown = deepHostType(mine.downType);
+        if(quickUp){
+            inputs.resize((size_t)all * WIDE);
+            for(int i = 0; i < all; i++) memcpy(&inputs[(size_t)i * WIDE], words + (size_t)away[i].word * WIDE, WIDE * 4);
+            quick.fill(inputs.data(), all * WIDE);
+        }else{
+            entry.fill(words, n * WIDE);
+            rows.levels.resize((size_t)all * 2 * WIDE);
+            rows.units.resize((size_t)all * WIDE / 16);
+            rows.sums.resize((size_t)all * WIDE / 16);
+        }
         std::vector<HostProduct> list;
         for(int i = 0; i < all; i++){
             const size_t w = away[i].word;
-            memcpy(&rows.levels[(size_t)i * 2 * WIDE], &entry.levels[w * 2 * WIDE], 2 * WIDE);
-            memcpy(&rows.units[(size_t)i * WIDE / 16], &entry.units[w * WIDE / 16], WIDE / 4);
-            memcpy(&rows.sums[(size_t)i * WIDE / 16], &entry.sums[w * WIDE / 16], WIDE / 4);
+            if(!quickUp){
+                memcpy(&rows.levels[(size_t)i * 2 * WIDE], &entry.levels[w * 2 * WIDE], 2 * WIDE);
+                memcpy(&rows.units[(size_t)i * WIDE / 16], &entry.units[w * WIDE / 16], WIDE / 4);
+                memcpy(&rows.sums[(size_t)i * WIDE / 16], &entry.sums[w * WIDE / 16], WIDE / 4);
+            }
             if(i && away[i].at == away[i - 1].at){
                 list.back().count++;
                 continue;
@@ -692,7 +709,8 @@ struct DeepRun : NemoRun {
             p.output = both.data() + (size_t)i * 2 * FF;
             list.push_back(p);
         }
-        hostMultiply(pool, list, false);
+        if(quickUp) deepMultiply(pool, list, quick);
+        else hostMultiply(pool, list, false);
         pool.run(all, [&](int i){
             float *v = both.data() + (size_t)i * 2 * FF, *to = gates.data() + (size_t)i * FF;
             for(int k = 0; k < FF; k++){
@@ -702,7 +720,8 @@ struct DeepRun : NemoRun {
             hostSwiglu(v, v + FF, FF);
             memcpy(to, v, FF * 4);
         });
-        bent.fill(gates.data(), all * FF);
+        if(quickDown) quick.fill(gates.data(), all * FF);
+        else bent.fill(gates.data(), all * FF);
         for(HostProduct& p : list){
             const Block& L = *away[p.first].block;
             p.weight.data += L.upBytes;
@@ -713,7 +732,8 @@ struct DeepRun : NemoRun {
             p.input = &bent;
             p.output = made.data() + (size_t)p.first * WIDE;
         }
-        hostMultiply(pool, list, false);
+        if(quickDown) deepMultiply(pool, list, quick);
+        else hostMultiply(pool, list, false);
         for(int i = 0; i < all; i++) memcpy(away[i].out, made.data() + (size_t)i * WIDE, WIDE * 4);
         away.clear();
     }
@@ -1726,6 +1746,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                 if(!i) enter();
                 else{
                     if(replay) experts(i-1,0,n*USED);
+                    if(replay) go("deepAwait",1,1,1,1,run.readySeen);
                     go("deepGather",H/256,n,256,1,run.parts,run.shares,run.y,run.jobs,run.handsSeen,replay?run.readySeen:none);
                     go("deepSpread",H/256,n,256,1,run.lanes,run.y,run.coefF);
                 }

@@ -18,6 +18,7 @@ struct ChatOptions {
     bool muse = false;
     bool nemo = false;
     bool lfm = false;
+    bool deep = false;
 };
 
 struct ToolCall {
@@ -846,6 +847,82 @@ inline std::string museGuide(const Json& messages, const Json& tools, const Chat
     return out;
 }
 
+inline std::string deepMark(const std::string& name) { return "<\xEF\xBD\x9C" + name + "\xEF\xBD\x9C>"; }
+inline const std::string deepTool = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C ";
+
+inline bool renderDeep(const Json& messages, const Json& tools, const ChatOptions& options, std::string& prompt, std::string& error) {
+    if(messages.kind != JSON_LIST || messages.items.empty()){
+        error = "DeepSeek requires a non-empty messages list";
+        return false;
+    }
+    const std::string gap = "\xE2\x96\x81", T = deepTool, ending = deepMark("end" + gap + "of" + gap + "sentence");
+    const bool withTools = tools.kind == JSON_LIST && !tools.items.empty(), think = options.thinking.value_or(false);
+    std::vector<std::string> texts;
+    size_t lastUser = 0;
+    for(size_t i = 0; i < messages.items.size(); i++){
+        std::string role = messages.items[i]["role"].str(), text;
+        if(role != "system" && role != "developer" && role != "user" && role != "assistant" && role != "tool"){
+            error = "Unsupported DeepSeek role " + role;
+            return false;
+        }
+        if(!renderContent(messages.items[i]["content"], role == "system", text, error)) return false;
+        // lo que viene de afuera no puede traer marcas del chat
+        for(size_t at = 0; (at = text.find("<\xEF\xBD\x9C", at)) != std::string::npos; at += 2) text.insert(at + 1, " ");
+        texts.push_back(text);
+        if(role == "user" || (role == "system" && i)) lastUser = i;
+    }
+    prompt = deepMark("begin" + gap + "of" + gap + "sentence");
+    const std::string first = messages.items[0]["role"].str();
+    const bool led = first == "system" || first == "developer";
+    if(led || think || withTools) prompt += deepMark("System");
+    if(think) prompt += "Reasoning Effort: " + std::string(options.effort == "low" || options.effort == "medium" ? "50" : options.effort == "xhigh" || options.effort == "max" ? "100" : "75") + " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+    if(led) prompt += texts[0];
+    if(withTools){
+        prompt += "\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<" + T + "calls>\" block like the following:\n\n<" + T + "calls>\n<" + T + "invoke name=\"$TOOL_NAME\">\n<" + T + "parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</" + T + "parameter>\n...\n</" + T + "invoke>\n<" + T + "invoke name=\"$TOOL_NAME2\">\n...\n</" + T + "invoke>\n</" + T + "calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n";
+        for(size_t t = 0; t < tools.items.size(); t++){
+            const Json& f = tools.items[t].has("function") ? tools.items[t]["function"] : tools.items[t];
+            prompt += (t ? "\n" : "") + dumpPython(f);
+        }
+        prompt += "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
+    }
+    bool asking = false;   // el turno del usuario sigue abierto: sus textos y los resultados van juntos
+    for(size_t i = led; i < messages.items.size(); i++){
+        const Json& item = messages.items[i];
+        const std::string role = item["role"].str();
+        if(role == "user" || role == "tool"){
+            prompt += asking ? "\n\n" : deepMark("User");
+            prompt += role == "tool" ? "<tool_result>" + texts[i] + "</tool_result>" : texts[i];
+            asking = true;
+        } else if(role != "assistant") prompt += deepMark("System") + texts[i];
+        else {
+            prompt += texts[i];
+            for(size_t c = 0; c < item["tool_calls"].items.size(); c++){
+                const Json& call = item["tool_calls"].items[c];
+                const Json& f = call.has("function") ? call["function"] : call;
+                Json args = f["arguments"].kind == JSON_TEXT ? parseJson(f["arguments"].text) : f["arguments"];
+                prompt += (c ? "\n<" : "\n\n<" + T + "calls>\n<") + T + "invoke name=\"" + f["name"].str() + "\">\n";
+                for(const auto& field : args.fields){
+                    const bool plain = field.second.kind == JSON_TEXT;
+                    prompt += "<" + T + "parameter name=\"" + field.first + "\" string=\"" + (plain ? "true" : "false") + "\">" + (plain ? field.second.text : dumpPython(field.second)) + "</" + T + "parameter>\n";
+                }
+                prompt += "</" + T + "invoke>";
+                if(c + 1 == item["tool_calls"].items.size()) prompt += "\n</" + T + "calls>";
+            }
+            prompt += ending;
+        }
+        if(role != "assistant") {
+            const bool end = i + 1 == messages.items.size();
+            if(end ? !options.generation : messages.items[i + 1]["role"].str() != "assistant") continue;
+            asking = false;
+            // lo que penso antes de la ultima pregunta no se repite, salvo si hay herramientas
+            const bool open = think && (withTools || i >= lastUser);
+            prompt += deepMark("Assistant") + (open ? "<think>" : "</think>");
+            if(open && !end) prompt += messages.items[i + 1]["reasoning_content"].str() + "</think>";
+        }
+    }
+    return true;
+}
+
 inline bool renderChat(const Json& messages, const Json& tools, const ChatOptions& options, std::string& prompt, std::string& error) {
     if(options.nemo){
         if(messages.kind != JSON_LIST || messages.items.empty()){
@@ -958,6 +1035,7 @@ inline bool renderChat(const Json& messages, const Json& tools, const ChatOption
         prompt += withTools ? "<|start|>assistant" : "<|start|>assistant to=user<|message|>";
         return true;
     }
+    if(options.deep) return renderDeep(messages, tools, options, prompt, error);
     if(options.lfm) return renderLfm(messages, tools, options, prompt, error);
     if(options.ink) return renderInk(messages, tools, options, prompt, error);
     if(options.glm) return renderGlm(messages, tools, options, prompt, error);

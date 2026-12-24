@@ -549,18 +549,15 @@ __device__ __forceinline__ int nemoBefore(int in,int* count){
 }
 
 // las 2048 mejores: busca la nota de corte por partes y entre iguales gana la mas antigua
-extern "C" __global__ void nemoPick(const float* scores,const int* place,int room,int* list){
-    int at=*place;
+__device__ __forceinline__ void nemoBest(const float* scores,int count,int keep,int* list){
     __shared__ int bins[2048],piles[32],left;
     __shared__ u32 cut;
-    int t=threadIdx.x,r=blockIdx.x,count=at+r+1;
-    scores+=(u64)r*room;
-    list+=r*2048;
-    if(count<=2048){
+    int t=threadIdx.x;
+    if(count<=keep){
         for(int c=t;c<count;c+=1024) list[c]=c;
         return;
     }
-    if(!t){cut=0;left=2048;}
+    if(!t){cut=0;left=keep;}
     __syncthreads();
     for(int step=0,shift=21;step<3;step++){
         int bits=step<2?11:10;
@@ -604,6 +601,10 @@ extern "C" __global__ void nemoPick(const float* scores,const int* place,int roo
         ties+=all;
         __syncthreads();
     }
+}
+extern "C" __global__ void nemoPick(const float* scores,const int* place,int room,int* list){
+    int r=blockIdx.x;
+    nemoBest(scores+(u64)r*room,*place+r+1,2048,list+r*2048);
 }
 
 // cada cabeza reparte sus 2048 palabras en 16 partes, cada parte deja su suma, su peso y su nota mas alta

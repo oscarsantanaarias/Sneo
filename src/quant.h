@@ -24,7 +24,7 @@ inline uint64_t rowBytes(uint32_t type, uint64_t elements) {
 inline bool knownType(uint32_t type) {
     switch(type){
         case 0: case 1: case 11: case 12: case 13: case 14: case 16: case 17: case 18:
-        case 6: case 7: case 8: case 20: case 21: case 22: case 23: case 19: case 29: case 30: case 39: case 40: case 42:
+        case 6: case 7: case 8: case 20: case 21: case 22: case 23: case 19: case 29: case 30: case 39: case 40: case 41: case 42:
             return true;
     }
     return false;
@@ -355,6 +355,12 @@ inline void dequantRow(uint32_t type, const uint8_t* src, float* out, int64_t co
                     int ls = ((lows[ib / 2] >> (4 * (ib % 2))) & 15) | (((high >> (2 * ib)) & 3) << 4);
                     nibbleBlock(q + 8 + 16 * ib, d * (float)(ls - 32), y + 32 * ib);
                 }
+                break;
+            }
+
+            case 41: {
+                float d = half(q);
+                for(int i = 0; i < 128; i++) y[i] = q[2 + i / 8] >> (i % 8) & 1 ? d : -d;
                 break;
             }
 

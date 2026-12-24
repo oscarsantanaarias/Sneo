@@ -1526,8 +1526,8 @@ struct GpuModel {
         char halfText[8] = {};
         GetEnvironmentVariableA("SNEO_HALF_TILES", halfText, sizeof(halfText));
         halfTiles = file.arch == "qwen4exp" && !legacy && !amdCards && !voltaAttention && cudaLink().major >= 8 && hcRank % 64 == 0 && hcWidth % 512 == 0 && halfText[0] != '0';
-        bool slabs = dense && fine && !exact && !legacy && !amdCards && cudaLink().major >= 8 && !std::getenv("SNEO_NO_SLABS");
-        if(slabs) sizes = "#define SLABS 1\n#define ONLY_SLABS 1\n#define SLAB_JOIN 1\n" + sizes;
+        bool slabs = (dense || halfTiles) && fine && !exact && !legacy && !amdCards && cudaLink().major >= 8 && !std::getenv("SNEO_NO_SLABS");
+        if(slabs) sizes = "#define SLABS 1\n#define ONLY_SLABS 1\n#define SLAB_JOIN 1\n" + std::string(dense ? "" : "#define SLAB8 1\n") + sizes;
         if(!buildModule(sizes + quantKernelSource + modelKernelSource + (halfTiles ? halfTileSource : "") + (halfTiles && !draftBlock.empty() ? flashKernels() : "") + (slabs ? slabSource : "") + (voltaAttention ? voltaKernelSource : ""), module)){
             problem = "kernel build failed: " + module.log;
             return false;
@@ -1984,8 +1984,10 @@ struct GpuModel {
         }
 
         // las capas que quedan en ram y la salida (el borrador copia filas de ella) siguen en su orden
+        // en los moe van las de la atencion, las del experto compartido son chicas y no ganan
         auto stone = [&](const TensorInfo& t) {
-            return slabs && t.layer >= 0 && t.type >= 12 && t.type <= 14 && t.dims[0] % 256 == 0 && t.dims[0] <= 32768 && t.dims[1] % 64 == 0;
+            bool kind = (t.type >= 12 && t.type <= 14) || (!dense && t.type == 8);
+            return slabs && t.layer >= 0 && kind && (dense || t.name.find("_shexp") == std::string::npos) && t.dims[0] % 256 == 0 && t.dims[0] <= 32768 && t.dims[1] % 64 == 0;
         };
         auto weightRoom = [&](const TensorInfo& t) {
             return stone(t) ? t.dims[1] / 16 * (t.dims[0] / 256) * slabHalf((int)t.type) : t.bytes;
@@ -3353,7 +3355,7 @@ struct GpuModel {
 
     uint64_t halfBytes(const GpuMatrix& m) const {
         bool known = m.type == 7 || m.type == 8 || (m.type >= 12 && m.type <= 14) || (m.type >= 16 && m.type <= 18) || (m.type >= 20 && m.type <= 23) || m.type == 42;
-        return m.data && known && m.cols % 64 == 0
+        return m.data && known && m.cols % 64 == 0 && !slabbed.count(m.data)
             ? (2ULL * m.rows * m.cols + 255) / 256 * 256
             : 0;
     }
@@ -3640,7 +3642,7 @@ struct GpuModel {
     }
 
     void mix(uint64_t norm, const GpuMatrix& down, const GpuMatrix& up, const GpuMatrix* inject, uint64_t R, int n, uint64_t out, uint64_t injected, uint64_t added = 0) {
-        if(slabbed.size() && out == x && hidden % 256 == 0){
+        if(slabbed.size() && hcCount == 1 && out == x && hidden % 256 == 0){
             go("slabJoin", (unsigned int)n, 1, 32, (unsigned int)(hidden / 256), R, added, norm, out, gemmaBuffers.slices, hidden / 256);
             xSliced = true;
             xPacked = false;

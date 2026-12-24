@@ -274,7 +274,7 @@ router.put('/settings', async (req, res) => {
       allowNetwork: typeof allowNetwork === 'boolean' ? allowNetwork : current.allowNetwork === true,
       language: ['es', 'en'].includes(language) ? language : current.language,
       contextMessages: Math.min(60, Math.max(4, Number(contextMessages || current.contextMessages))),
-      maxToolLoops: Math.min(50, Math.max(1, Number(maxToolLoops || current.maxToolLoops))),
+      maxToolLoops: Math.min(500, Math.max(1, Number(maxToolLoops || current.maxToolLoops))),
       reverseTool: ['auto', 'ghidra', 'ida'].includes(reverseTool) ? reverseTool : current.reverseTool,
       agentEdits: typeof agentEdits === 'boolean' ? agentEdits : current.agentEdits !== false,
       globalMemory: typeof globalMemory === 'boolean' ? globalMemory : current.globalMemory === true,
@@ -426,6 +426,45 @@ router.put('/chats/:id', async (req, res) => {
     }
 
     return res.status(200).json({chat: {...chat, messages: undefined}});
+  } catch(err) {
+    return res.status(500).json({message: err.message});
+  }
+});
+
+// borra una pregunta y todo lo que se contesto hasta la siguiente
+router.delete('/chats/:id/messages/:at', async (req, res) => {
+  const at = Number(req.params.at);
+
+  try {
+    if(liveRuns.has(req.params.id)){
+      return res.status(409).json({message: 'This chat is already working. Stop it or wait for it to finish.'});
+    }
+
+    const count = await updateChats(data => {
+      const found = data.chats.find(item => item.id === req.params.id);
+      const asked = found?.messages?.[at];
+
+      // si el chat cambio desde otro aparato el numero ya no es el de esa pregunta
+      if(asked?.role !== 'user' || asked.steer || cleanText(asked.content) !== cleanText(req.body?.content)){
+        return 0;
+      }
+
+      const next = found.messages.findIndex((item, index) => index > at && item.role === 'user' && !item.steer);
+      const total = (next < 0 ? found.messages.length : next) - at;
+      found.messages.splice(at, total);
+      // el titulo sale de la primera pregunta y el resumen puede contar lo borrado
+      if(found.title === cleanText(asked.content).slice(0, 40)) found.title = 'New chat';
+      delete found.memo;
+      found.updatedAt = new Date().toISOString();
+      return total;
+    });
+
+    if(!count){
+      return res.status(409).json({message: 'This chat changed. Open it again and try once more.'});
+    }
+
+    dropChatSession(req.params.id);
+    return res.status(200).json({count});
   } catch(err) {
     return res.status(500).json({message: err.message});
   }

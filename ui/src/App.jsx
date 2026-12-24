@@ -363,7 +363,7 @@ const agoText = (when) => {
           : `${Math.floor(seconds / (86400 * 30))}mo`;
 };
 
-const ChatMessage = React.memo(function ChatMessage({item, onOpenFile, canRunPlan = false, onRunPlan = null}) {
+const ChatMessage = React.memo(function ChatMessage({item, onOpenFile, canRunPlan = false, onRunPlan = null, index = -1, onDelete = null}) {
   const [changesOpen, setChangesOpen] = useState(true);
   if(!item) return null;
   const isUser = item.role === 'user';
@@ -376,6 +376,11 @@ const ChatMessage = React.memo(function ChatMessage({item, onOpenFile, canRunPla
           {item.image && <img className="msg-image" src={item.image} alt={tr('attached')} />}
           {item.content}
         </div>
+        {onDelete && !item.steer && (
+          <button type="button" className="message-delete" title={tr('Delete question and answer')} aria-label={tr('Delete question and answer')} onClick={() => onDelete(index)}>
+            <i className="fa-solid fa-trash"></i>
+          </button>
+        )}
       </div>
     );
   }
@@ -725,7 +730,7 @@ function App(){
     accessMode: 'manual',
     language: savedLanguage(),
     contextMessages: 16,
-    maxToolLoops: 50,
+    maxToolLoops: 200,
     reverseTool: 'auto',
     agentEdits: true,
     globalMemory: false,
@@ -1856,6 +1861,34 @@ function App(){
     }
   };
 
+  const deleteQuestionRef = useRef(null);
+  deleteQuestionRef.current = async (at) => {
+    const id = activeChatId;
+    const asked = messages[at - older];
+
+    if(!asked || !await uiConfirm(tr('Delete this question and its answer? Files it changed stay as they are.'))) return;
+
+    try {
+      const req = await fetch(`${apiUrl}/api/chats/${id}/messages/${at}`, {
+        method: 'DELETE',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({content: asked.content})
+      });
+      const res = await req.json();
+      if(!req.ok) throw new Error(res.message);
+
+      if(activeChatIdRef.current === id){
+        const from = at - olderRef.current;
+        setMessages(prev => prev.filter((item, index) => index < from || index >= from + res.count));
+      }
+
+      await loadChats();
+    } catch(e) {
+      await uiAlert(tr(e.message));
+    }
+  };
+  const handleDeleteQuestion = useCallback(at => deleteQuestionRef.current?.(at), []);
+
   const saveChatLocal = async (nextMessages, nextProject = project, before = older) => {
     if(!activeChatId){
       return;
@@ -2776,6 +2809,8 @@ function App(){
               onOpenFile={handleOpenProjectFile}
               canRunPlan={!loading && index === older + messages.length - 1}
               onRunPlan={handleRunPlan}
+              index={index}
+              onDelete={loading || remoteRun ? null : handleDeleteQuestion}
             />
           );
         })}

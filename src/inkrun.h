@@ -77,7 +77,8 @@ inline bool GpuModel::loadInk(const std::string& path, int threads) {
         + "\n#define IHEADS 0"
         + "\n#define EXACT_MIX 0"
         + "\n#define SILU_NORM 1\n";
-    if(!buildModule(sizes + quantKernelSource + modelKernelSource + gemmaKernelSource + hyKernelSource + glmKernelSource + inkKernelSource, module)){
+    inkShape.tiles = !amdCards && !legacy && cudaLink().major >= 8 && !getenv("SNEO_INK_OLD");
+    if(!buildModule(sizes + quantKernelSource + modelKernelSource + gemmaKernelSource + hyKernelSource + glmKernelSource + inkKernelSource + (inkShape.tiles ? inkTileSource : ""), module)){
         problem = "kernel build failed: " + module.log;
         return false;
     }
@@ -262,24 +263,32 @@ inline bool GpuModel::loadInk(const std::string& path, int threads) {
     denseBytes += widenedBytes;
 
     const char* rowsAsked = getenv("SNEO_INK_ROWS");
-    chunk = rowsAsked ? std::max(64, atoi(rowsAsked)) / 64 * 64 : 256;
-    uint64_t C = (uint64_t)chunk, d = (uint64_t)s.hidden, A = (uint64_t)s.attendRows;
-    uint64_t pairs = C * s.used, width = (uint64_t)s.expertWidth;
-    b.pairsMost = (int)pairs;
+    chunk = rowsAsked ? std::max(64, atoi(rowsAsked)) / 64 * 64 : s.tiles ? 1024 : 256;
+    uint64_t C = 0, d = (uint64_t)s.hidden, A = (uint64_t)s.attendRows, pairs = 0, width = (uint64_t)s.expertWidth;
     s.runs = s.loopStart + (s.loopEnd - s.loopStart) * s.passes + (s.layers - s.loopEnd);
     int fullRuns = 0;
     for(int r = 0; r < s.runs; r++){
         int l = r < s.loopStart ? r : r < s.loopStart + (s.loopEnd - s.loopStart) * s.passes ? s.loopStart + (r - s.loopStart) % (s.loopEnd - s.loopStart) : r - (s.loopEnd - s.loopStart) * (s.passes - 1);
         fullRuns += inkLayers[l].full ? 1 : 0;
     }
-    int ring = s.window + (int)C;
-    uint64_t slidingBytes = (uint64_t)(s.runs - fullRuns) * ring * s.kvHeads * 128 * 2 * 2;
+    int ring = 0;
+    uint64_t scratchRows = 0, fixedBytes = 0;
     uint64_t perToken = (uint64_t)fullRuns * s.kvHeads * 128 * 2 * 2;
-    uint64_t bufferBytes = C * 4 * (d * 14 + 3072 * 3 + 1024 * 2 + 384 + 24 + 64 + 128 + 16 * 3) + pairs * 4 * (2 * width + width + d + 4) + A * s.heads * 130 * 4 * 16
-        + (uint64_t)s.vocab * 4 + d * 4 + std::max<uint64_t>(C * 3072, pairs * width) * 2 * 2 + C * d * 2 + pairs * width * 2;
-    uint64_t historyBytes = (uint64_t)s.runs * 3 * (1024 * 2 + d * 2) * 4;
-    uint64_t margin = 1200ULL << 20;
-    uint64_t fixedBytes = denseBytes + alignedBytes + bufferBytes + slidingBytes + historyBytes + margin;
+    // de a mas palabras lee mucho mas rapido: el bloque se achica solo si no cabe junto al contexto pedido
+    for(;; chunk /= 2){
+        C = (uint64_t)chunk;
+        pairs = C * s.used;
+        ring = s.window + (int)C;
+        scratchRows = std::max(A * 16, s.tiles ? C * 8 : 0);
+        uint64_t slidingBytes = (uint64_t)(s.runs - fullRuns) * ring * s.kvHeads * 128 * 2 * 2;
+        uint64_t bufferBytes = C * 4 * (d * 14 + 3072 * 3 + 1024 * 2 + 384 + 24 + 64 + 128 + 16 * 3) + pairs * 4 * (2 * width + width + d + 4) + scratchRows * s.heads * 130 * 4 + (s.tiles ? C * s.heads * s.extent * 4 : 0)
+            + (uint64_t)s.vocab * 4 + d * 4 + std::max<uint64_t>(C * 3072, pairs * width) * 2 * 2 + C * d * 2 + pairs * width * 2;
+        uint64_t historyBytes = (uint64_t)s.runs * 3 * (1024 * 2 + d * 2) * 4;
+        uint64_t margin = 1200ULL << 20;
+        fixedBytes = denseBytes + alignedBytes + bufferBytes + slidingBytes + historyBytes + margin;
+        if(rowsAsked || chunk <= 256 || fixedBytes + perToken * contextLimit < startFree) break;
+    }
+    b.pairsMost = (int)pairs;
     if(fixedBytes >= startFree){
         problem = "inkling2_loop needs " + std::to_string((fixedBytes >> 20) + 1) + " MB of video memory before any context and " + std::to_string(startFree >> 20) + " MB are free";
         return false;
@@ -449,7 +458,8 @@ inline bool GpuModel::loadInk(const std::string& path, int threads) {
     b.positions = grab(C * 4);
     b.last = grab(d * 4);
     b.vocab = grab((uint64_t)s.vocab * 4);
-    b.scratchFloats = A * s.heads * 130 * 16;
+    b.scratchFloats = scratchRows * s.heads * 130;
+    if(s.tiles) b.away = grab(C * s.heads * s.extent * 4);
     b.scratch = grab(b.scratchFloats * 4);
     b.gates = grab(C * 3 * s.rank * 4);
     splitScratch = grab(4ULL << 20);
@@ -770,7 +780,15 @@ inline void GpuModel::inkLayerRun(int l, int r, uint64_t h, uint64_t next, int c
     int reach = L.full ? inkTop + 1 : std::min(s.window, inkTop + 1);
     float scale = 1.0f / sqrtf(128.0f);
     bool fuseGate = n <= s.fewRows && L.outA.values;
-    for(int first = 0; first < n && !failed; first += s.attendRows){
+    bool tiles = s.tiles && n > s.fewRows;
+    if(tiles){
+        int most = std::min(reach, s.extent), splits = std::max(1, std::min(8, (reach + 15) / 64));
+        int span = ((reach + 15 + splits - 1) / splits + 15) / 16 * 16;
+        go("inkFar", (unsigned int)(n * 24), 1, 128, 1, b.rel, L.relBank, b.away, s.extent, most);
+        go("inkAttendTile", 8, (unsigned int)((n + 15) / 16 * splits), 96, 1, b.q, R.kCache, R.vCache, R.ring, b.positions, b.away, b.scratch, window, s.extent, scale, n, span, splits);
+        go("inkAttendMerge", 24, (unsigned int)n, 128, 1, b.scratch, b.sink, b.attn, none, none, none, none, 24, splits);
+    }
+    for(int first = 0; first < n && !tiles && !failed; first += s.attendRows){
         int m = std::min(s.attendRows, n - first);
         int most = (int)std::max<uint64_t>(1, b.scratchFloats / ((uint64_t)m * 24 * 130));
         int span = std::max(16, (reach + most - 1) / most);
@@ -946,7 +964,7 @@ inline std::vector<float> GpuModel::forwardInk(const std::vector<int>& ids, cons
     size_t width = shortlist > 0 ? 2 * (size_t)shortlist : (size_t)s.vocab;
     logits.assign(b.hostLogits, b.hostLogits + width);
     static const char* dump = getenv("SNEO_INK_DUMP");
-    if(dump && ids.size() > 1){
+    if(dump){
         std::vector<float> all(s.vocab);
         FILE* f = fopen(dump, "wb");
         if(f && cudaLink().copyDown(all.data(), b.vocab, all.size() * 4) == 0){

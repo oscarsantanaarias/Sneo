@@ -60,8 +60,9 @@ Z.ai's GLM-5.3-Flash runs in Sneo: linear attention in 34 of its 45 layers, comp
 
 Inkling-2-Mini runs in Sneo: 24 layers where the middle 12 run three times, attention over the last 1024 tokens in most layers and over the whole prompt in every sixth, short convolutions on keys and values, and 128 experts with about 2.7B active parameters per token. The UD-Q4_K_XL file is 16 GB and sits whole on a 24 GB card.
 
-- On an RTX 3090 it loads in about 8 s, reads long prompts at about 700 tok/s and writes at about 75 tok/s. The first load after an update builds the GPU kernels, about a minute more.
+- On an RTX 3090 it loads in about 5 s, reads long prompts at about 2,000 tok/s and writes at about 110 to 125 tok/s. The first load after an update builds the GPU kernels, about a minute more.
 - Tool calls work with the coding agent. Pictures are not read yet.
+- With thinking off it answers directly, except when it has tools: without thinking it stops using them. Some requests get odd refusals with thinking off, so leave it on for the best answers.
 
 ## Where to put them
 

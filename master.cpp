@@ -841,7 +841,7 @@ Sampling usualSampling() {
 void savePool() {
     std::ostringstream out;
     out << "{\"backend\":" << quoteJson(engine.backend) << ",\"speculate\":" << (engine.speculate ? "true" : "false") << ",\"draftSource\":" << quoteJson(engine.draftSource) << ",\"fastRouting\":" << (engine.fastRouting ? "true" : "false") << ",\"foresee\":" << (engine.foresee ? "true" : "false") << ",\"mainGpu\":" << engine.mainGpu << ",\"secondGpu\":" << (engine.secondGpu ? "true" : "false") << ",\"helperGpu\":" << engine.helperGpu << ",\"helperGb\":" << engine.helperGb << ",\"helperFirst\":" << (engine.helperFirst ? "true" : "false") << ",\"frontLayers\":" << engine.frontCap << ",\"draftLength\":" << engine.draftLength << ",\"copyReach\":" << engine.copyReach << ",\"cpuPlan\":" << quoteJson(engine.cpuPlan) << ",\"warmShare\":" << engine.warmShare << ",\"cpuUse\":" << quoteJson(engine.cpuUse) << ",\"tuned\":1,\"holdRam\":" << (engine.holdRam ? "true" : "false") << ",\"ramWhole\":" << (engine.ramWhole ? "true" : "false") << ",\"pinShare\":" << engine.pinShare << ",\"pinGb\":" << engine.pinGb << ",\"contextVram\":" << engine.contextVram << ",\"contextRam\":" << engine.contextRam << ",\"contextTopGb\":" << engine.contextTopGb << ",\"contextIndex\":\"" << (engine.contextIndexRam ? "ram" : "vram") << "\",\"vision\":" << (engine.vision ? "true" : "false") << ",\"visionGpu\":" << engine.visionGpu << ",\"draftSure\":" << engine.draftSure << ",\"context\":" << engine.context << ",\"acceptRequests\":" << (engine.acceptRequests ? "true" : "false") << ",\"doorPort\":" << engine.doorPort
-        << samplingJson() << ",\"apiListen\":" << quoteJson(engine.apiListen) << ",\"model\":" << quoteJson(engine.modelPath.empty() ? engine.savedModel : engine.modelPath) << ",\"folder\":" << quoteJson(engine.modelFolder) << ",\"slots\":[";
+        << samplingJson() << ",\"screenKeep\":true,\"apiListen\":" << quoteJson(engine.apiListen) << ",\"model\":" << quoteJson(engine.modelPath.empty() ? engine.savedModel : engine.modelPath) << ",\"folder\":" << quoteJson(engine.modelFolder) << ",\"slots\":[";
     for(size_t i = 0; i < engine.slots.size(); i++){
         const PoolSlot& s = engine.slots[i];
         out << (i ? "," : "") << "{\"node\":" << quoteJson(s.node) << ",\"kind\":\"" << kindName(s.kind) << "\",\"gb\":" << s.gb << ",\"percent\":" << s.percent << ",\"keep\":" << s.keep << "}";
@@ -912,6 +912,8 @@ void loadPool() {
         slot.gb = s["gb"].num();
         slot.percent = s["percent"].num();
         slot.keep = s["keep"].num();
+        // el giga de la pantalla sobra si la pantalla va por otra tarjeta. Una sola vez: si luego lo ponen a mano se respeta
+        if(!saved.has("screenKeep") && slot.node == engine.selfName && slot.kind == SLOT_GPU && slot.keep == 1 && engine.selfScreen == 0) slot.keep = 0;
         engine.slots.push_back(slot);
     }
 

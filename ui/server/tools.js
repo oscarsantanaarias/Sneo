@@ -475,6 +475,16 @@ export const toolDeletePath = async ({project, target}) => {
 };
 
 export const toolCreateFolder = async ({project, folder}) => {
+  const name = cleanText(folder);
+
+  if(!name){
+    throw new Error('Nothing was created: the folder name is missing. Call create_folder again with {project, folder}.');
+  }
+
+  if(process.platform === 'win32' && /[<>:"|?*]/.test(name.replace(/^[a-z]:[\\/]/i, ''))){
+    throw new Error(`Nothing was created: Windows does not allow < > : " | ? * in a folder name, and "${name}" has one. Call create_folder again without it.`);
+  }
+
   const projectPath = await getProjectPath(project);
   const folderPath = safeJoin(projectPath, cleanText(folder));
   const existed = await pathExists(folderPath);

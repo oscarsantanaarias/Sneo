@@ -281,3 +281,37 @@ test('a targeted repair offers patches and blocks an attempted overwrite', async
   await ask('Fix the design and rewrite the entire file', 'auto', {project: 'focused'});
   assert.ok(model.state.requests[0].tools.some(t => t.function.name === 'write_file'));
 });
+
+test('a folder asked with a question mark is created without it', async () => {
+  model.reset([{content: 'Done.'}]);
+  await ask('Can you create a folder named  fotos35?', 'auto');
+  assert.ok(fs.existsSync(path.join(projectsDir, 'site', 'fotos35')));
+});
+
+test('a folder without a name or with a bad one is an error, never a success', async () => {
+  model.reset([
+    {calls: [{id: 'c1', name: 'create_folder', args: {}}]},
+    {calls: [{id: 'c2', name: 'create_folder', args: {name: 'con_nombre'}}]},
+    {content: 'Done.'}
+  ]);
+  const {result} = await ask('organize the project please', 'auto');
+  const made = result.tools.filter(item => item.tool === 'create_folder');
+  assert.match(made[0].result.error, /name is missing/);
+  assert.ok(fs.existsSync(path.join(projectsDir, 'site', 'con_nombre')));
+
+  if(process.platform === 'win32'){
+    model.reset([{calls: [{id: 'c3', name: 'create_folder', args: {folder: 'mal?'}}]}, {content: 'Done.'}]);
+    const bad = await ask('organize the project please', 'auto');
+    assert.match(bad.result.tools.find(item => item.tool === 'create_folder').result.error, /does not allow/);
+  }
+});
+
+test('a tool asked at the end of the thinking runs and does not stay as text', async () => {
+  model.reset([
+    {reasoning: 'I need the folder.\n<tool_call>\n<function=create_folder>\n<parameter=folder>\npensada\n</parameter>\n</function>\n</tool_call>'},
+    {content: 'Done.'}
+  ]);
+  const {result} = await ask('organize the project please', 'auto');
+  assert.ok(fs.existsSync(path.join(projectsDir, 'site', 'pensada')));
+  assert.ok(!JSON.stringify(result.thoughts).includes('<tool_call>'));
+});

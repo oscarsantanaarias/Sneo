@@ -2148,6 +2148,21 @@ void swapChats(const std::vector<int>& ids) {
     brain.reset();
 }
 
+// quita una palabra de las posibles, en la lista completa o en la corta (primero los puntajes y despues las palabras, de mayor a menor)
+void dropWord(std::vector<float>& logits, int keep, int word) {
+    if(word < 0) return;
+    if(keep <= 0){
+        logits[word] = -1e30f;
+        return;
+    }
+    int* names = (int*)(logits.data() + keep);
+    int at = (int)(std::find(names, names + keep, word) - names);
+    for(; at < keep; at++){
+        logits[at] = at + 1 < keep ? logits[at + 1] : -1e30f;
+        if(at + 1 < keep) names[at] = names[at + 1];
+    }
+}
+
 void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     auto problemJson = [&](const std::string& why) {
         return messagesApi
@@ -2324,6 +2339,9 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
         hooks.plainKeys = true;
     }
     int inkPart = 0;
+    std::string inkCall;
+    // inkling piensa aunque se le pida esfuerzo 0, asi que con pensar apagado no puede abrir ese bloque. Con herramientas si, sin pensar no las usa
+    int noThought = inkModel && !options.thinking.value_or(true) && request.tools.items.empty() ? tokenizer.find("<|content_thinking|>") : -1;
     if(inkModel){
         int modelMark = tokenizer.find("<|message_model|>"), thinking = tokenizer.find("<|content_thinking|>"), plain = tokenizer.find("<|content_text|>");
         int invoke = tokenizer.find("<|content_invoke_tool_json|>"), ending = tokenizer.find("<|end_message|>");
@@ -2342,6 +2360,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
             }
             if(id == invoke){
                 inkPart = 4;
+                inkCall.clear();
                 return stream.push("<tool_call>");
             }
             if(id == ending){
@@ -2350,6 +2369,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
                 return closing.empty() ? closing : stream.push(closing);
             }
             if(inkPart == 1) return std::string();
+            if(inkPart == 4) inkCall += tokenizer.tokenText(id);
             return stream.push(tokenizer.tokenText(id));
         };
         hooks.closeThinking = "<|end_message|>";
@@ -2361,7 +2381,9 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
         hooks.toolClose = "<tool_call|>";
         hooks.closeThinking = "\n<channel|>";
     }
-    hooks.isStop = [&](int id){ return tokenizer.isStop(id); };
+    // sin pensar la respuesta es un solo bloque, si sigue la repite
+    int inkEnd = noThought >= 0 ? boundaryMark : -1;
+    hooks.isStop = [&](int id){ return tokenizer.isStop(id) || (inkEnd >= 0 && id == inkEnd); };
     hooks.reusedTokens = [&]{ return reused; };
     hooks.reusable = [&](const std::vector<int>& ids) -> uint64_t {
         size_t most = reuseOf(ids, brain.tokens(), turnBoundary, boundary);
@@ -2374,6 +2396,11 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
             std::vector<int> positions(part.size());
             for(size_t i = 0; i < part.size(); i++) positions[i] = (int)(brain.tokens().size() + i);
             logits = brain.forward(part, positions);
+            if(noThought >= 0 && !logits.empty()) dropWord(logits, brain.gpu->shortlist, noThought);
+            // inkling a veces corta la llamada a medias: no puede terminar hasta cerrar las llaves
+            if(inkPart == 4 && !logits.empty() && (inkCall.empty() || inkCall.back() != '}')){
+                for(const char* word : {"<|endoftext|>", "<|content_model_end_sampling|>", "<|end_message|>"}) dropWord(logits, brain.gpu->shortlist, tokenizer.find(word));
+            }
             return !logits.empty();
         };
 
@@ -2389,11 +2416,12 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
             size_t have = held.size();
             size_t firstCut = 0, lastCut = 0;
             for(size_t i = 0; i < ids.size() && (boundaryMark >= 0 || glmUser >= 0 || options.nemo); i++){
-                bool ends = boundaryMark >= 0 && ids[i] == boundaryMark && !(inkModel && i + 1 == ids.size());
+                bool ends = boundaryMark >= 0 && ids[i] == boundaryMark;
                 bool opens = i > 0 && (ids[i] == glmUser || ids[i] == glmTool);
                 if(options.nemo) ends = i + 1 < ids.size() && std::find(nemoMarks.begin(), nemoMarks.end(), ids[i]) != nemoMarks.end();
                 if(!ends && !opens) continue;
-                size_t cut = opens ? i : i + 1;
+                // el texto de inkling termina en la marca: se guarda justo antes, asi al volver no relee el mensaje
+                size_t cut = opens || (inkModel && i + 1 == ids.size()) ? i : i + 1;
                 if(!firstCut) firstCut = cut;
                 lastCut = cut;
             }

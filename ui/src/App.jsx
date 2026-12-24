@@ -1,3 +1,4 @@
+import mark from './marca.svg';
 import React from 'react';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
@@ -3503,7 +3504,7 @@ function App(){
     <main className="app-shell">
       <nav className="side-rail">
         <div className="rail-logo" title={tr('SNEO')}>
-          <i className="fa-solid fa-cube"></i>
+          <img src={mark} alt="" />
         </div>
 
         {railViews.map(item => (

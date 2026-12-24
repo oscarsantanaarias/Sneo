@@ -620,6 +620,9 @@ inline Json parseToolText(const std::string& text, int index, const Json& tools)
 
     size_t lead = text.find_first_not_of(" \n\r\t");
     Json direct = parseJson(text);
+    // inkling a veces se come la coma y la comilla: {"name":"leer"args":{...}}
+    size_t gap = direct.kind == JSON_OBJECT || text.compare(0, 9, "{\"name\":\"") != 0 ? std::string::npos : text.find("\"args\":");
+    if(gap != std::string::npos && gap == text.find('"', 9)) direct = parseJson(text.substr(0, gap) + "\"," + text.substr(gap));
     std::string hyKey = hyMark("arg_key"), hyCall = hyMark("tool_call");
     if(text.find(hyKey) != std::string::npos || text.find(hyCall) != std::string::npos){
         // hy4: <tool_call>nombre<arg_key>clave</arg_key><arg_value>valor</arg_value>...</tool_call>

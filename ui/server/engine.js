@@ -26,7 +26,7 @@ export const readAllowNetwork = async () => {
   return settings.allowNetwork === true;
 };
 
-const engineBase = async () => {
+export const engineBase = async () => {
   const settings = await readSettings().catch(() => ({}));
   return (settings.providerBaseUrl || 'http://localhost:8000').trim().replace(/\/+$/, '').replace(/\/v1$/, '');
 };

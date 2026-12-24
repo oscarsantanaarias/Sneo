@@ -8,6 +8,7 @@
 #include "src/chat.h"
 #include "src/serve.h"
 #include "src/messages.h"
+#include "src/embed.h"
 #include <iostream>
 #include <sstream>
 #include <fstream>
@@ -3130,6 +3131,27 @@ void handleClient(SOCKET client) {
         }
         out << "]}";
         replyHttp(client, 200, out.str());
+        closesocket(client);
+        return;
+    }
+
+    // numeros de un texto para buscar por significado. Si falta el archivo se dice donde va y la app lo baja
+    if(route == "POST /api/meaning"){
+        static TextMeaning meaning;
+        std::string file = (fs::path(modelsHome()) / "nomic-embed-text-v1.5.f16.gguf").string();
+        std::lock_guard<std::mutex> one(meaning.lock);
+        std::error_code e;
+        if(!meaning.base && !fs::exists(file, e)) replyHttp(client, 409, "{\"error\":\"the search model is not downloaded yet\",\"file\":" + quoteJson(file) + "}");
+        else if(!meaning.base && !meaning.open(file)) replyHttp(client, 500, "{\"error\":" + quoteJson(meaning.problem) + "}");
+        else {
+            std::ostringstream out;
+            out.precision(8);
+            out << "{\"embedding\":[";
+            std::vector<float> found = meaning.embed(body["text"].str());
+            for(size_t i = 0; i < found.size(); i++) out << (i ? "," : "") << found[i];
+            out << "]}";
+            replyHttp(client, 200, out.str());
+        }
         closesocket(client);
         return;
     }

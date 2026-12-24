@@ -44,6 +44,7 @@ inline TypeInfo typeInfo(uint32_t type) {
         case 30: return {1, 2, "BF16"};
         case 39: return {32, 17, "MXFP4"};
         case 40: return {64, 36, "NVFP4"};
+        case 41: return {128, 18, "Q1_0"};
         case 42: return {64, 18, "Q2_0"};
         case 43: return {1, 1, "F8_E4M3"};
         case 2003: return {128, 132, "FP8_B128"};

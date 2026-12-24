@@ -403,7 +403,7 @@ __device__ float dotGroup(int type, const u8* block, int g, const float* x, cons
 }
 
 __device__ __forceinline__ int groupsPerBlock(int type) {
-    return type == 0 || type == 1 || type == 30 || type == 20 || type == 7 || type == 8 || type == 39 ? 1 : type == 42 || type == 40 ? 2 : 8;
+    return type == 0 || type == 1 || type == 30 || type == 20 || type == 7 || type == 8 || type == 39 ? 1 : type == 42 || type == 40 ? 2 : type == 41 ? 4 : 8;
 }
 
 __device__ __forceinline__ int blockBytes(int type) {
@@ -428,6 +428,7 @@ __device__ __forceinline__ int blockBytes(int type) {
         case 19: return 50;
         case 39: return 17;
         case 40: return 36;
+        case 41: return 18;
         case 42: return 18;
     }
     return 0;
@@ -558,6 +559,15 @@ __device__ float dotGroupQ8(int type, const u8* block, int g, const int* q, floa
             total += nvScale(block[2 * g + s]) * (float)sum;
         }
         return dx * total;
+    }
+
+    // un bit por peso: 1 suma y 0 resta
+    if(type == 41){
+        u32 bits = load32(block + 2 + 4 * g);
+        int sum = 0;
+        #pragma unroll
+        for(int i = 0; i < 8; i++) sum = __dp4a((int)((((bits >> (4 * i)) & 15u) * 0x204081u) & 0x01010101u), q[i], sum);
+        return half(word(block)) * dx * (2 * sum - qsum);
     }
 
     if(type == 42){

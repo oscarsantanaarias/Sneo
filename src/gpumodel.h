@@ -190,6 +190,7 @@ struct Lifter {
 };
 
 struct NemoRun;
+struct DeepRun;
 
 struct GpuModel {
     ModelFile file;
@@ -376,6 +377,13 @@ struct GpuModel {
     // posiciones viejas que se guardan para poder volver atras, con poco lugar en la tarjeta se guardan menos
     int museBack = 16640, museDraftSpan = 2560 + museBack;
     void nemoClose();
+    bool deep=false;
+    std::shared_ptr<DeepRun> deepRun;
+    bool deepBook();
+    bool loadDeep(int threads);
+    void deepClose();
+    bool deepKeep(int slot, bool keep);
+    std::vector<float> forwardDeep(const std::vector<int>& ids,const std::vector<int>& positions);
     bool loadNemo(int threads);
     std::vector<float> forwardNemo(const std::vector<int>& ids,const std::vector<int>& positions);
     int museHeads = 0, museGroups = 0, museDim = 0, museWindow = 0;
@@ -820,7 +828,7 @@ struct GpuModel {
         seer.close();
         vramBudget.close();
         processVram.close();
-        if(ready && !hy4 && !glm && !ink && !lfm && !muse && !nemo) saveHeat();
+        if(ready && !hy4 && !glm && !ink && !lfm && !muse && !nemo && !deep) saveHeat();
         if(ready && (hy4 || glm)) hySaveHeat();
         if(hy4 || glm) hyStopUploads();
         if(helper.context) closeHelper();
@@ -838,6 +846,7 @@ struct GpuModel {
             cudaLink().setCurrent(cudaLink().context);
             cudaLink().sync();
             nemoClose();
+            deepClose();
             if(blas) blasLink().destroy(blas);
             if(hyBuffers.blas) blasLink().destroy(hyBuffers.blas);
             blas = nullptr;
@@ -1401,6 +1410,7 @@ struct GpuModel {
         keepFullSpeed();
         file = opened;
         if(file.arch=="nemochonk") return loadNemo(threads);
+        if(file.arch=="deepseek41") return loadDeep(threads);
         if(file.arch == "dflash"){
             problem = "Select the main model, not its DFlash assistant";
             return false;
@@ -3286,6 +3296,7 @@ struct GpuModel {
             nemoClear();
             return;
         }
+        if(deep) return;
         if(muse){
             museTop = 0;
             return;
@@ -4726,7 +4737,7 @@ struct GpuModel {
     std::vector<int> draftPropose(int token, int most) {
         if(gemma) return gemmaPropose(token, most);
         if(hy4) return hyPropose(token, most);
-        if(glm || ink || lfm || muse || nemo) return {};
+        if(glm || ink || lfm || muse || nemo || deep) return {};
         if(flash.ready) return flashPropose(token, most);
         settleTail();
         std::vector<int> drafts;
@@ -7881,7 +7892,7 @@ struct GpuModel {
     }
 
     bool canMark(size_t rows) const {
-        if(nemo) return ready && rows > 0;
+        if(nemo || deep) return ready && rows > 0;
         return ready && !gemma && !hy4 && !dense && !remote && firstLayer == 0 && streamPrefill && fine && !exact && rows > (size_t)chunk;
     }
 
@@ -7891,6 +7902,7 @@ struct GpuModel {
         if(glm) return moveGlm(slot, keep);
         if(ink) return moveInk(slot, keep);
         if(nemo) return nemoKeep(slot, keep);
+        if(deep) return deepKeep(slot, keep);
         if(muse){
             if(!ready || slot < 0 || slot >= 4) return false;
             if(keep){
@@ -8104,12 +8116,13 @@ struct GpuModel {
 
     bool canShelve() {
         if(!ready || remote || firstLayer != 0) return false;
-        if(muse || gemma || glm || ink || nemo || lfm) return true;
+        if(muse || gemma || glm || ink || nemo || deep || lfm) return true;
         return !hy4 && !stretches.empty() && !spilled();
     }
 
     using ShelfEach = std::function<void(uint64_t device, uint64_t bytes, void* spare)>;
     void nemoParts(const Shelf& s, const ShelfEach& each);
+    void deepParts(const Shelf& s, const ShelfEach& each);
 
     // gemma, glm, inkling y lfm: cada una con su forma de guardar el contexto
     void otherParts(const Shelf& s, const ShelfEach& each) {
@@ -8124,6 +8137,10 @@ struct GpuModel {
         }
         if(nemo){
             nemoParts(s, each);
+            return;
+        }
+        if(deep){
+            deepParts(s, each);
             return;
         }
         std::vector<std::vector<uint8_t>>* kept = nullptr;
@@ -8167,7 +8184,7 @@ struct GpuModel {
     }
 
     void shelfParts(const Shelf& s, const ShelfEach& each) {
-        if(gemma || glm || ink || nemo || lfm){
+        if(gemma || glm || ink || nemo || deep || lfm){
             otherParts(s, each);
             return;
         }
@@ -8218,7 +8235,7 @@ struct GpuModel {
     // llena todo menos la memoria, asi se sabe cuanto va a pesar antes de pedirla
     bool openShelf(Shelf& s, bool first, bool turn) {
         if(!canShelve() || !useCuda()) return false;
-        bool main = !muse && !gemma && !glm && !ink && !nemo && !lfm;
+        bool main = !muse && !gemma && !glm && !ink && !nemo && !deep && !lfm;
         if(main){
             settleTail();
             flashFlush();
@@ -8228,7 +8245,7 @@ struct GpuModel {
         s.top = muse ? std::max(museTop, tokens.size() + 32) : gemma ? (size_t)(gemmaBuffers.ringTop + 1) : 0;
         s.marks[0] = first ? savedTokens[0] : 0;
         s.marks[2] = turn ? savedTokens[2] : 0;
-        if(main || nemo) for(int slot : {0, 2}) if(s.marks[slot] && !snapshots[slot] && !hostSnapshots[slot]) return false;
+        if(main || nemo || deep) for(int slot : {0, 2}) if(s.marks[slot] && !snapshots[slot] && !hostSnapshots[slot]) return false;
         s.cell = flash.cell;
         s.token = flash.token;
         s.place = flash.place;
@@ -8244,7 +8261,7 @@ struct GpuModel {
     bool takeShelf(Shelf& s) {
         if(!canShelve() || !useCuda()) return false;
         if(waitStream() != 0) return false;
-        if(!muse && !gemma && !glm && !ink && !nemo && !lfm){
+        if(!muse && !gemma && !glm && !ink && !nemo && !deep && !lfm){
             settleTail();
             flash.pending = 0;
             if(!reachContext((int)s.tokens.size())) return false;
@@ -8309,6 +8326,7 @@ struct GpuModel {
         if(glm) return forwardGlm(ids, positions);
         if(ink) return forwardInk(ids, positions);
         if(nemo) return forwardNemo(ids,positions);
+        if(deep) return forwardDeep(ids,positions);
         if(muse) return forwardMuse(ids, positions);
         if(lfm) return forwardLfm(ids, positions);
         settleTail();
@@ -8552,3 +8570,4 @@ struct GpuModel {
 #include "nemohands.h"
 #include "nemo.h"
 #include "nemodraft.h"
+#include "deep.h"

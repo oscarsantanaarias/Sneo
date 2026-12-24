@@ -577,7 +577,7 @@ void loadBrain(std::string path, uint64_t ticket) {
     std::string error;
     auto nextWords = std::make_unique<Tokenizer>();
     bool opened = openModel(path, file, error);
-    if(opened && !file.reader.empty() && file.arch != "muse-glimmer" && file.arch != "nemochonk"){
+    if(opened && !file.reader.empty() && file.arch != "muse-glimmer" && file.arch != "nemochonk" && file.arch != "deepseek41"){
         brainProblem = file.reader + " GGUF indexed. Text generation is unavailable for " + file.arch;
         brainState = -1;
         std::cout << brainProblem << std::endl;
@@ -759,7 +759,7 @@ void loadBrain(std::string path, uint64_t ticket) {
         engine.ramExperts = brain.gpu && (brain.gpu->hy4 || brain.gpu->glm) && !fits ? expertBytes - held : 0;
         if(brain.gpu && (brain.gpu->hy4 || brain.gpu->glm)) engine.diskExperts = 0;
     }
-    if(brain.gpu && !brain.gpu->nemo && brain.firstLayer == 0){
+    if(brain.gpu && !brain.gpu->nemo && !brain.gpu->deep && brain.firstLayer == 0){
         std::error_code e;
         bool draftHere = fs::exists(fs::path(modelsHome()) / "Qwen3.8-Flash-Next.draft-q2.gguf", e) || fs::exists(fs::path(path).parent_path() / "Qwen3.8-Flash-Next.draft-q2.gguf", e);
         if(!brain.gpu->packed && !fits && !brain.gpu->hy4 && !brain.gpu->glm) queuePrepare("pack:" + path);
@@ -2174,6 +2174,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     options.nemo = brain.gpu && brain.gpu->nemo;
     options.muse = brain.gpu && brain.gpu->muse;
     options.lfm = brain.gpu && brain.gpu->lfm;
+    options.deep = brain.gpu && brain.gpu->deep;
     std::string prompt, error;
     if(!renderChat(request.messages, request.tools, options, prompt, error)){
         replyHttp(client, 400, problemJson(error));
@@ -2214,7 +2215,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
 
     Tokenizer& tokenizer = *words;
     int boundaryMark = tokenizer.find(gemmaModel ? "<turn|>" : hyModel ? hyEnd() : inkModel ? "<|end_message|>" : options.muse ? "<|eot|>" : "<|im_end|>");
-    int glmUser = glmModel ? tokenizer.find("<|user|>") : -1, glmTool = glmModel ? tokenizer.find("<|observation|>") : -1;
+    int glmUser = glmModel ? tokenizer.find("<|user|>") : options.deep ? tokenizer.find(deepMark("User")) : -1, glmTool = glmModel ? tokenizer.find("<|observation|>") : -1;
     std::vector<int> nemoMarks;
     if(options.nemo) for(const char* mark : {"</s>", "[/SYSTEM_PROMPT]", "[/MODEL_SETTINGS]", "[/INST]", "[/TOOL_RESULTS]"}) nemoMarks.push_back(tokenizer.find(mark));
     bool side = body["sneo_side"].truthy();
@@ -2288,6 +2289,11 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
                 return stream.push(tokenizer.tokenText(id));
             };
         }
+    }
+    if(options.deep){
+        hooks.closeThinking = "</think>";
+        hooks.toolOpen = "<" + deepTool + "calls>";
+        hooks.toolClose = "</" + deepTool + "calls>";
     }
     if(options.nemo){
         hooks.thinkOpen = "[THINK]";
@@ -2655,7 +2661,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     std::cout << "generated " << result.outputTokens << " tokens (" << record.outputSpeed << " tok/s), prompt " << result.promptTokens << " tokens with " << result.cachedTokens << " reused (" << record.promptSpeed << " tok/s), drafts kept " << result.kept << " of " << result.drafted << ", model " << result.modelMs << " ms of " << result.outputMs << " ms decoding, vram hit " << hit << "%";
     if(result.drafted) std::cout << ", propose " << proposeMs << " ms, verify " << verifyMs << " ms (draft feed " << (brain.gpu->feedMs - feedBefore) << " ms), snapshot " << markMs << " ms, commit " << commitMs << " ms";
     if(result.copied) std::cout << ", copied from the prompt " << result.copyKept << " of " << result.copied;
-    if(brain.gpu && !brain.gpu->gemma && !brain.gpu->hy4 && !brain.gpu->glm && !brain.gpu->ink && !brain.gpu->lfm && !brain.gpu->muse && !brain.gpu->nemo){
+    if(brain.gpu && !brain.gpu->gemma && !brain.gpu->hy4 && !brain.gpu->glm && !brain.gpu->ink && !brain.gpu->lfm && !brain.gpu->muse && !brain.gpu->nemo && !brain.gpu->deep){
         unsigned long long probeMemory[3] = {0, 0, 0};
         NvmlLink& probeNv = nvmlLink();
         if(probeNv.ready) probeNv.getMemory(probeNv.device, probeMemory);
@@ -2764,6 +2770,7 @@ void handleClient(SOCKET client) {
         counted.nemo = brain.gpu && brain.gpu->nemo;
         counted.muse = brain.gpu && brain.gpu->muse;
         counted.lfm = brain.gpu && brain.gpu->lfm;
+        counted.deep = brain.gpu && brain.gpu->deep;
         if(!renderChat(chat["messages"], chat["tools"], counted, prompt, error)){
             replyHttp(client, 400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":" + quoteJson(error) + "}}");
             closesocket(client);
@@ -3189,7 +3196,7 @@ void handleClient(SOCKET client) {
         {
             std::lock_guard<std::mutex> held(preparing.lock);
             out << ",\"readerArchitectures\":[\"deepseek41\",\"nemochonk\",\"muse-glimmer\",\"ernie5_5\",\"ernie55\"]";
-            out << ",\"architectures\":[\"qwen4exp\",\"qwen35moe\",\"qwen35\",\"gemma4\",\"hy_v4_flash\",\"glm5-next\",\"inkling2_loop\",\"lfm3\",\"muse-glimmer\",\"nemochonk\"]";
+            out << ",\"architectures\":[\"qwen4exp\",\"qwen35moe\",\"qwen35\",\"gemma4\",\"hy_v4_flash\",\"glm5-next\",\"inkling2_loop\",\"lfm3\",\"muse-glimmer\",\"nemochonk\",\"deepseek41\"]";
             out << ",\"sneoDraft\":" << (fs::exists(fs::path(modelsHome()) / "Qwen3.8-Flash-Next.draft-q2.gguf") ? "true" : "false");
             out << ",\"prepare\":{\"task\":" << quoteJson(preparing.task) << ",\"done\":" << preparing.done << ",\"total\":" << preparing.total
                 << ",\"problem\":" << quoteJson(preparing.problem) << ",\"note\":" << quoteJson(preparing.note) << "}";
@@ -3289,7 +3296,7 @@ void handleClient(SOCKET client) {
         std::ostringstream out;
         out << "{\"success\":" << (ok ? "true" : "false") << ",\"cargado\":" << (engine.loaded ? "true" : "false") << ",\"ruta\":" << quoteJson(engine.modelPath)
             << ",\"reader\":" << quoteJson(engine.model.reader) << ",\"arch\":" << quoteJson(engine.model.arch)
-            << ",\"tensors\":" << engine.model.tensors.size() << ",\"readOnly\":" << (engine.model.reader.empty() || engine.model.arch == "muse-glimmer" || engine.model.arch == "nemochonk" ? "false" : "true")
+            << ",\"tensors\":" << engine.model.tensors.size() << ",\"readOnly\":" << (engine.model.reader.empty() || engine.model.arch == "muse-glimmer" || engine.model.arch == "nemochonk" || engine.model.arch == "deepseek41" ? "false" : "true")
             << ",\"capas\":" << engine.model.layers << ",\"expertos\":" << engine.model.experts << ",\"error\":" << quoteJson(engine.loadError) << "}";
         replyHttp(client, 200, out.str());
         closesocket(client);

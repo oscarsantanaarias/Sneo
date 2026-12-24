@@ -439,6 +439,7 @@ struct OutputSplitter {
     std::string thinkClose = "</think>";
     std::string toolOpen = "<tool_call>";
     std::string toolClose = "</tool_call>";
+    std::vector<std::string> more;
     bool skipBreak = false;
 
     void addContent(std::string& content, std::string text) {
@@ -476,7 +477,11 @@ struct OutputSplitter {
                 }
                 if(inTool){
                     toolText += pending.substr(0, at);
+                    // deepseek pone varias llamadas en el mismo bloque
+                    const std::string next = "<" + deepTool + "invoke";
+                    for(size_t cut; (cut = toolText.rfind(next)) != std::string::npos && cut > toolText.find(next); toolText.erase(cut)) more.push_back(toolText.substr(cut));
                     tools.push_back(toolText);
+                    for(; !more.empty(); more.pop_back()) tools.push_back(more.back());
                     toolText.clear();
                     inTool = false;
                 } else {
@@ -660,8 +665,9 @@ inline Json parseToolText(const std::string& text, int index, const Json& tools)
         name = trimText(text.substr(0, mark));
         args = trimText(text.substr(mark + 6));
         if(args.empty()) args = "{}";
-    } else if(text.find("<atem:invoke") != std::string::npos){
-        size_t invoke = text.find("<atem:invoke");
+    } else if(text.find("<atem:invoke") != std::string::npos || text.find("<" + deepTool + "invoke") != std::string::npos){
+        const std::string mark = text.find("<atem:invoke") != std::string::npos ? "atem:" : deepTool, shut = "</" + mark + "parameter>";
+        size_t invoke = text.find("<" + mark + "invoke");
         size_t nameAt = text.find("name=\"", invoke);
         if(nameAt != std::string::npos){
             nameAt += 6;
@@ -671,14 +677,14 @@ inline Json parseToolText(const std::string& text, int index, const Json& tools)
         Json params;
         params.kind = JSON_OBJECT;
         size_t at = invoke;
-        while((at = text.find("<atem:parameter", at)) != std::string::npos){
+        while((at = text.find("<" + mark + "parameter", at)) != std::string::npos){
             size_t key = text.find("name=\"", at), keyEnd = key == std::string::npos ? std::string::npos : text.find('"', key + 6);
-            size_t open = text.find('>', at), close = text.find("</atem:parameter>", open);
+            size_t open = text.find('>', at), close = text.find(shut, open);
             if(key == std::string::npos || open == std::string::npos) break;
             std::string field = text.substr(key + 6, keyEnd - key - 6);
             std::string value = text.substr(open + 1, close == std::string::npos ? std::string::npos : close - open - 1);
             params.fields.push_back({field, toolValue(value, name, field, tools)});
-            at = close == std::string::npos ? text.size() : close + 18;
+            at = close == std::string::npos ? text.size() : close + shut.size();
         }
         args = writeJson(params);
     } else if(lead != std::string::npos && text.compare(lead, 5, "call:") == 0){

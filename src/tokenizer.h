@@ -212,7 +212,7 @@ struct Tokenizer {
         }
 
         auto pre = model.meta.find("tokenizer.ggml.pre");
-        hySplit = pre != model.meta.end() && pre->second.text == "hy_v4";
+        hySplit = pre != model.meta.end() && (pre->second.text == "hy_v4" || pre->second.text == "joyai-llm");
         glmSplit = pre != model.meta.end() && (pre->second.text == "glm4" || pre->second.text == "lfm2");
         inkSplit = pre != model.meta.end() && (pre->second.text == "inkling2" || pre->second.text == "tekken-num3");
         if(pre != model.meta.end() && pre->second.text != "qwen35" && pre->second.text != "qwen4" && !hySplit && !glmSplit && !inkSplit){

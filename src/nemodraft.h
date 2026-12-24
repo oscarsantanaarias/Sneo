@@ -228,7 +228,7 @@ inline bool GpuModel::loadNemoDraft(){
         L.window=i<4?4096:14272;
         if(!(L.cells=grab((uint64_t)L.span*4096)) && wrong.empty()) wrong="the draft context";
     }
-    d.taps=grab((uint64_t)NemoRun::BATCH*15360*4);
+    d.taps=grab((uint64_t)run.batch*15360*4);
     d.picks=grab(NemoRun::Draft::PICKS);
     d.place=grab(64);
     void* p=nullptr;
@@ -242,7 +242,7 @@ inline bool GpuModel::loadNemoDraft(){
 }
 
 // guarda en el borrador lo que el modelo penso de las n palabras que acaba de leer
-inline void GpuModel::nemoLearn(int n,const std::function<void(const char*,int,int,void**)>& go){
+inline void GpuModel::nemoLearn(int n,uint64_t taps,uint64_t place,const std::function<void(const char*,int,int,void**)>& go){
     NemoRun& run=*nemoRun;
     NemoRun::Draft& d=run.draft;
     auto call=[&](const char* name,int x,int y,auto... values){
@@ -253,13 +253,13 @@ inline void GpuModel::nemoLearn(int n,const std::function<void(const char*,int,i
         for(uint64_t r=0;r<(uint64_t)n;r+=16) call("nemoThin",rows/16,1,w,from+r*cols*4,to+r*rows*4,rows,cols);
     };
     uint64_t none=0;
-    mul(d.join,d.taps,run.q,3072,15360);
+    mul(d.join,taps,run.q,3072,15360);
     call("museRms",n,1,run.q,d.joinNorm,run.z,3072,1e-6f,none);
     for(int i=0;i<5;i++){
         NemoRun::Draft::Layer& L=d.layers[i];
         mul(L.k,run.z,run.k,1024,3072);
         mul(L.v,run.z,run.v,1024,3072);
-        call("museReady",8,n,none,none,run.k,L.kNorm,run.v,L.cells,run.place,none,0,8,L.span,i<4?-10000.f:0.f,1e-6f);
+        call("museReady",8,n,none,none,run.k,L.kNorm,run.v,L.cells,place,none,0,8,L.span,i<4?-10000.f:0.f,1e-6f);
     }
 }
 

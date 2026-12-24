@@ -356,10 +356,11 @@ struct GpuModel {
     void nemoMark(int rows);
     static constexpr int NEMO_TRAIL = 8;
     bool nemoKeep(int slot, bool keep);
+    bool nemoRoom(int slot);
     bool nemoAccept(int count);
     bool nemoKit();
     bool loadNemoDraft();
-    void nemoLearn(int n, const std::function<void(const char*, int, int, void**)>& go);
+    void nemoLearn(int n, uint64_t taps, uint64_t place, const std::function<void(const char*, int, int, void**)>& go);
     bool nemoGuess(int token);
     DraftTree nemoChain(int token, double temperature, double least, std::mt19937_64& random);
     bool nemoSettle(int count);
@@ -7904,6 +7905,7 @@ struct GpuModel {
     }
 
     bool canMark(size_t rows) const {
+        if(nemo) return ready && rows > 0;
         return ready && !gemma && !hy4 && !dense && !remote && firstLayer == 0 && streamPrefill && fine && !exact && rows > (size_t)chunk;
     }
 

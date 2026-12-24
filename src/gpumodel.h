@@ -382,6 +382,7 @@ struct GpuModel {
     bool deepBook();
     bool loadDeep(int threads);
     void deepClose();
+    bool deepRoom(int slot);
     bool deepKeep(int slot, bool keep);
     std::vector<float> forwardDeep(const std::vector<int>& ids,const std::vector<int>& positions);
     bool loadNemo(int threads);

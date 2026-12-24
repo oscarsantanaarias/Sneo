@@ -3732,13 +3732,13 @@ extern "C" __global__ void gdnHistory(const float* qkv, float* history, int n) {
 }
 
 template<int Tile, bool Emit = true>
-__device__ __forceinline__ void scanRows(const float* u, const float* alpha, const float* beta, const float* dtBias, const float* decay, float* state, float* out, int n, int keep) {
+__device__ __forceinline__ void scanRows(const float* u, const float* alpha, const float* beta, const float* dtBias, const float* decay, float* state, float* out, int n, int keep, int h) {
     __shared__ __align__(16) float qs[Tile][4][36];
     __shared__ __align__(16) float ks[Tile][4][36];
     __shared__ float vs[Tile][32];
     __shared__ float gs[Tile];
     __shared__ float bs[Tile];
-    int h = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int part = lane & 3, col = warp * 8 + (lane >> 2), j = blockIdx.x * 32 + col;
     int kh = h % KHEADS;
     float* S = state + (u64)h * 16384;
@@ -3815,15 +3815,44 @@ __device__ __forceinline__ void scanRows(const float* u, const float* alpha, con
 }
 
 extern "C" __global__ void gdnCommit(const float* u, const float* alpha, const float* beta, const float* dtBias, const float* decay, float* state, int n) {
-    scanRows<4, false>(u, alpha, beta, dtBias, decay, state, nullptr, n, 1);
+    scanRows<4, false>(u, alpha, beta, dtBias, decay, state, nullptr, n, 1, blockIdx.y);
+}
+
+// confirmar toca todas las capas con estado y ninguna depende de otra: van juntas en un solo lanzamiento
+struct KeptLayer {
+    const float* rows;
+    const float* bias;
+    const float* decay;
+    float* state;
+    float* history;
+};
+
+extern "C" __global__ void gdnHistoryAll(const KeptLayer* layers, int n) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if(c >= CONVW) return;
+    const float* qkv = layers[blockIdx.y].rows;
+    float* history = layers[blockIdx.y].history;
+    for(int k = 0; k < 3; k++){
+        int when = n - 3 + k;
+        history[k * CONVW + c] = when >= 0
+            ? qkv[(u64)when * CONVW + c]
+            : history[(when + 3) * CONVW + c];
+    }
+}
+
+extern "C" __global__ void gdnCommitAll(const KeptLayer* layers, int room, int n) {
+    KeptLayer L = layers[blockIdx.y / VHEADS];
+    const float* u = L.rows + (u64)room * CONVW;
+    const float* alpha = u + (u64)room * CONVW;
+    scanRows<4, false>(u, alpha, alpha + (u64)room * VHEADS, L.bias, L.decay, L.state, nullptr, n, 1, blockIdx.y % VHEADS);
 }
 
 extern "C" __global__ void gdnScanShort(const float* u, const float* alpha, const float* beta, const float* dtBias, const float* decay, float* state, float* out, int n, int keep) {
-    scanRows<4>(u, alpha, beta, dtBias, decay, state, out, n, keep);
+    scanRows<4>(u, alpha, beta, dtBias, decay, state, out, n, keep, blockIdx.y);
 }
 
 extern "C" __global__ void gdnScan(const float* u, const float* alpha, const float* beta, const float* dtBias, const float* decay, float* state, float* out, int n, int keep) {
-    scanRows<16>(u, alpha, beta, dtBias, decay, state, out, n, keep);
+    scanRows<16>(u, alpha, beta, dtBias, decay, state, out, n, keep, blockIdx.y);
 }
 
 #define SCAN_TOKENS 16

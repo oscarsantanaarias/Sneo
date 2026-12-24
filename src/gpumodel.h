@@ -305,7 +305,8 @@ struct GpuModel {
     int cutSlots[2] = {-1, -1};
     bool cutKept[2] = {false, false};
     int crestCuts[2] = {-1, -1};
-    uint64_t replayStore = 0;
+    uint64_t replayStore = 0, keptTable = 0;
+    int keptLayers = 0;
     int replayRows = 0;
     bool recording = false;
     bool settling = false;
@@ -2154,6 +2155,16 @@ struct GpuModel {
         if(!stretches.empty() && !growContext(std::min(contextLimit, kvStart))) return false;
         pleHistory = grab((uint64_t)pleTaps * hcWidth * 4);
         replayStore = grab(4ULL * (replayStride() * layers.size() + (uint64_t)relayLimit * hcWidth));
+        {
+            std::vector<uint64_t> kept;
+            for(int l = firstLayer; l < endLayer; l++){
+                GpuLayer& L = layers[l];
+                if(!L.attention) kept.insert(kept.end(), {replayStore + 4ULL * replayStride() * l, L.dtBias, L.decay, L.state, L.convHistory});
+            }
+            keptLayers = (int)kept.size() / 5;
+            keptTable = grab(std::max<size_t>(kept.size(), 1) * 8);
+            if(!replayStore || !keptTable || (keptLayers > 0 && cudaLink().copyUp(keptTable, kept.data(), kept.size() * 8) != 0)) return false;
+        }
         if(vocabPath.empty()) vocabPath = (std::filesystem::path(runtimeFolder()).parent_path() / "profiles" / (std::filesystem::path(file.paths[0]).stem().string() + ".draftvocab")).string();
         if(stopLoading){
             problem = "loading stopped";
@@ -3845,27 +3856,27 @@ struct GpuModel {
         go("copyWords", (unsigned int)((n * hidden + 255) / 256), 1, 256, 1, mappedPle, pleEmbed, n * hidden);
         plain(pleKey, pleEmbed, hidden, pleKeyOut, hcWidth, n, 0);
         plain(pleValue, pleEmbed, hidden, pleValueOut, hidden, n, 0);
+        uint64_t normd = recording && replayStore ? replayStore + 4ULL * replayStride() * layers.size() : this->normd;
         go("pleGate", hcCount, (unsigned int)n, 256, 1, pleKeyOut, pleValueOut, stack, pleNormKey, pleNormQuery, pleNormConv, gated, normd);
-        if(recording && replayStore) cudaQueue().copyAcross(replayStore + 4ULL * replayStride() * layers.size(), normd, (size_t)n * hcWidth * 4, stream);
         go("pleConv", (unsigned int)((n * hcWidth + 255) / 256), 1, 256, 1, gated, normd, pleHistory, pleConv, stack, n);
         if(!leaveState) go("pleHistory", hcWidth / 256, 1, 256, 1, normd, pleHistory, n);
     }
 
     void deltaNet(GpuLayer& L, int n) {
+        // en la pasada que graba lo que confirmar repite se escribe de una vez en su sitio
+        uint64_t qkv = this->qkv, u = this->u, alphaOut = this->alphaOut, betaOut = this->betaOut;
+        if(recording && replayStore){
+            qkv = replayStore + 4ULL * replayStride() * (uint64_t)(&L - layers.data());
+            u = qkv + 4ULL * relayLimit * convWidth;
+            alphaOut = u + 4ULL * relayLimit * convWidth;
+            betaOut = alphaOut + 4ULL * relayLimit * valueHeads;
+        }
         if(!halvedAll({&L.qkv, &L.gate})) pack(x, n * hidden, 0);
         projectMany({{&L.qkv, qkv}, {&L.gate, z}, {&L.alpha, alphaOut}, {&L.beta, betaOut}}, x, 0, n);
         go("gdnConv", 2 * keyHeads + valueHeads, (unsigned int)n, ssmSize, 1, qkv, L.convHistory, L.convWeight, u);
         if(!leaveState) go("gdnHistory", convWidth / 256, 1, 256, 1, qkv, L.convHistory, n);
         if(groupScan && n > 16 && valueHeads == 3 * keyHeads && ssmSize == 128) go("gdnScanGroup", ssmSize / 16, keyHeads, 64, 1, u, alphaOut, betaOut, L.dtBias, L.decay, L.state, o, n, leaveState ? 0 : 1);
         else go(n <= 4 ? "gdnScanShort" : "gdnScan", ssmSize / 32, valueHeads, 128, 1, u, alphaOut, betaOut, L.dtBias, L.decay, L.state, o, n, leaveState ? 0 : 1);
-        if(recording && replayStore){
-            CudaQueue& queue = cudaQueue();
-            uint64_t at = replayStore + 4ULL * replayStride() * (uint64_t)(&L - layers.data());
-            queue.copyAcross(at, qkv, (size_t)n * convWidth * 4, stream);
-            queue.copyAcross(at + 4ULL * relayLimit * convWidth, u, (size_t)n * convWidth * 4, stream);
-            queue.copyAcross(at + 8ULL * relayLimit * convWidth, alphaOut, (size_t)n * valueHeads * 4, stream);
-            queue.copyAcross(at + 8ULL * relayLimit * convWidth + 4ULL * relayLimit * valueHeads, betaOut, (size_t)n * valueHeads * 4, stream);
-        }
         bool needsPack = !halvedAll({&L.ssmOut});
         bool fuse = needsPack && fine && fusedMix && ssmSize == 128;
         auto& a = packs[0];
@@ -4766,15 +4777,9 @@ struct GpuModel {
         } else if(!moveState(1, false, false)) return false;
         if(remote && !remote->state(STATE_COMMIT, count)) return false;
         auto commit = [&]{
-            for(int l = firstLayer; l < endLayer; l++){
-                GpuLayer& L = layers[l];
-                if(L.attention) continue;
-                uint64_t at = replayStore + 4ULL * replayStride() * l;
-                uint64_t inputs = at + 4ULL * relayLimit * convWidth;
-                uint64_t alphas = at + 8ULL * relayLimit * convWidth;
-                uint64_t betas = alphas + 4ULL * relayLimit * valueHeads;
-                go("gdnHistory", convWidth / 256, 1, 256, 1, at, L.convHistory, count);
-                go("gdnCommit", ssmSize / 32, valueHeads, 128, 1, inputs, alphas, betas, L.dtBias, L.decay, L.state, count);
+            if(keptLayers > 0){
+                go("gdnHistoryAll", convWidth / 256, keptLayers, 256, 1, keptTable, count);
+                go("gdnCommitAll", ssmSize / 32, valueHeads * keptLayers, 128, 1, keptTable, relayLimit, count);
             }
             if(usePle && firstLayer <= 1) go("pleHistory", hcWidth / 256, 1, 256, 1, replayStore + 4ULL * replayStride() * layers.size(), pleHistory, count);
         };

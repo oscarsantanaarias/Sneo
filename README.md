@@ -35,6 +35,7 @@ These ran the same test: the same prompts, temperature 1, with the draft of each
 | Qwen4 35B-A3B | UD-Q6_K_XL, 50 GB | 185 | 126 | 1,530 |
 | Qwen3.6 27B | Q4_K_M | 131 | 83 | 1,316 |
 | Qwen3.8 27B | Q4_K_M | 128 | 78 | 1,324 |
+| Qwen3.8-Flash-Next | IQ3_S, 78 GB | 116 | 81 | 2,100 |
 | Gemma 4 31B | Q4_K_M | 111 | 69 | 1,037 |
 | NemoChonk Nano 95B-A7B | UD-IQ3_XXS, 41 GB | 110 | 95 | 1,166 |
 
@@ -42,7 +43,6 @@ These come from earlier tests of their own, so do not compare them with the tabl
 
 | Model | File | Code | Text | Reading |
 |---|---|---:|---:|---:|
-| Qwen3.8-Flash-Next | IQ3_S, 78 GB | 124 | not measured | 2,884 |
 | Hy4-flash (preview) | Q4_K_M, 157 GB | 60–75 | about 40 | 400–500 |
 | Inkling-2-Mini (preview) | UD-Q4_K_XL, 16 GB | about 75 | not measured | about 700 |
 | GLM-5.3-Flash Coder (preview) | IQ2_XXS, 47 GB | about 20 | not measured | about 300 |

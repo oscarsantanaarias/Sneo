@@ -84,6 +84,12 @@ const parseNativeArgs = (rawArgs) => {
   }
 };
 
+// el motor cierra solo la ultima llamada de una respuesta cortada: parece entera pero al archivo le falta el final
+const readCalls = (nativeCalls, cut) => nativeCalls.map((item, i) => ({
+  item,
+  args: cut && i === nativeCalls.length - 1 && writesFiles(item.function?.name) ? null : parseNativeArgs(item.function?.arguments)
+}));
+
 // la carpeta de una llamada es la del chat, salvo que el modelo pida a proposito otro proyecto que existe
 const placeCall = async (name, callArgs, project) => {
   const home = isPluginTool(name)
@@ -707,7 +713,7 @@ Deliver clear findings, risks and the next step.
     }
 
     if(nativeCalls.length){
-      const calls = nativeCalls.map(item => ({item, args: parseNativeArgs(item.function?.arguments)}));
+      const calls = readCalls(nativeCalls, reply.finishReason === 'length');
       messages.push({role: 'assistant', content: answer, tool_calls: calls.map(call => call.args ? call.item : {...call.item, function: {...call.item.function, arguments: '{}'}}), ...(reply.raw ? {_claude: reply.raw} : {})});
 
       for(const call of calls){
@@ -2028,7 +2034,7 @@ Do not delete files unless the user clearly asks.
     }
 
     if(nativeCalls.length){
-      const calls = nativeCalls.map(item => ({item, args: parseNativeArgs(item.function?.arguments)}));
+      const calls = readCalls(nativeCalls, reply.finishReason === 'length');
       messages.push({role: 'assistant', content: answer, tool_calls: calls.map(call => call.args ? call.item : {...call.item, function: {...call.item.function, arguments: '{}'}})});
 
       for(const call of calls){

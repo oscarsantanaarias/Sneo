@@ -315,3 +315,32 @@ test('a tool asked at the end of the thinking runs and does not stay as text', a
   assert.ok(fs.existsSync(path.join(projectsDir, 'site', 'pensada')));
   assert.ok(!JSON.stringify(result.thoughts).includes('<tool_call>'));
 });
+
+test('a page put in the file name or without content writes nothing and says why', async () => {
+  const page = '<!DOCTYPE html>\n<html>' + '<p>x</p>\n'.repeat(900) + '</html>';
+  model.reset([
+    {calls: [{id: 'w1', name: 'write_file', args: {file: page}}]},
+    {calls: [{id: 'w2', name: 'write_file', args: {file: 'vacio.html'}}]},
+    {calls: [{id: 'w3', name: 'write_file', args: {file: 'bien/pagina.html', content: page}}]},
+    {content: 'Done.'}
+  ]);
+  const {result} = await ask('organize the project please', 'auto');
+  const errors = result.tools.filter(item => item.result?.error).map(item => JSON.stringify(item.result));
+  assert.equal(errors.length, 2);
+  assert.match(errors[0], /only its path/);
+  assert.ok(errors[0].length < 600);
+  assert.match(errors[1], /content.* is missing/);
+  assert.ok(!fs.existsSync(path.join(projectsDir, 'site', 'vacio.html')));
+  assert.equal(fs.readFileSync(path.join(projectsDir, 'site', 'bien', 'pagina.html'), 'utf8'), page);
+});
+
+test('a write cut at the output limit is not saved half done', async () => {
+  model.reset([
+    {calls: [{id: 'k1', name: 'write_file', args: {file: 'cortada.html', content: '<html><body>half'}}], finish: 'length'},
+    {content: 'Done.'}
+  ]);
+  const {result} = await ask('organize the project please', 'auto');
+  assert.match(JSON.stringify(result.tools), /cut at the output limit/);
+  assert.ok(!fs.existsSync(path.join(projectsDir, 'site', 'cortada.html')));
+  assert.match(JSON.stringify(model.state.requests.at(-1).messages), /at most 150 lines per call/);
+});

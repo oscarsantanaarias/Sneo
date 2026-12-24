@@ -51,6 +51,17 @@ const readCall = (args, file) => {
   return {name: 'read_range', args: {...base(args), file, start: first, end: last}};
 };
 
+// un modelo chico pone la pagina entera como nombre del archivo o se olvida del contenido: se le dice en corto, no se crea nada
+const writeCall = (args, file) => {
+  const content = pick(args, bodyKeys, true);
+  const object = bodyKeys.map(key => args[key]).find(value => value !== null && typeof value === 'object');
+
+  if(!file) return {error: 'Nothing was written: say which file to write.', hint: toolHelp};
+  if(/[\r\n]/.test(file) || file.length > 400) return {error: 'Nothing was written: you put the content of the file in "file". "file" is only its path, like folder/index.html, and the text goes in "content".', hint: 'Call write_file {file, content} again, with "file" first.'};
+  if(content === undefined && object === undefined) return {error: `Nothing was written: "content" is missing for ${file}.`, hint: 'Call write_file again with {file, content}.'};
+  return {name: 'write_file', args: {...base(args), file, content: content ?? object}};
+};
+
 const editCall = (args, file) => {
   const list = Array.isArray(args.edits) ? args.edits : Array.isArray(args.replacements) ? args.replacements : Array.isArray(args.changes) ? args.changes : null;
 
@@ -223,7 +234,7 @@ const fixKnown = (name, args, lastFile) => {
   if(name === 'write_file' || name === 'replace_in_file'){
     const file = pick(args, fileKeys);
     if(name === 'write_file' && args.content === undefined && pick(args, bodyKeys, true) === undefined && pick(args, oldKeys) !== undefined) return editCall(args, file || lastFile);
-    if(name === 'write_file') return {name, args: {...base(args), file: file || lastFile, content: pick(args, bodyKeys, true) ?? ''}};
+    if(name === 'write_file') return writeCall(args, file || lastFile);
     return editCall(args, file || lastFile);
   }
 
@@ -262,13 +273,12 @@ export const resolveCall = (name, rawArgs, lastFile = '') => {
 
   if(editNames.has(key)){
     const mode = String(args.mode || '').toLowerCase();
-    if(/^(overwrite|create|write|replace_all|full|rewrite)$/.test(mode) && pick(args, oldKeys) === undefined) return {name: 'write_file', args: {...base(args), file, content: pick(args, bodyKeys, true) ?? ''}};
+    if(/^(overwrite|create|write|replace_all|full|rewrite)$/.test(mode) && pick(args, oldKeys) === undefined) return writeCall(args, file);
     return editCall(args, file);
   }
 
   if(writeNames.has(key)){
-    if(!file) return {error: 'Say which file to write.', hint: toolHelp};
-    return {name: 'write_file', args: {...base(args), file, content: pick(args, bodyKeys, true) ?? ''}};
+    return writeCall(args, file);
   }
 
   if(readNames.has(key)) return readCall(args, file);

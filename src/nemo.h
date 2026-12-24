@@ -1675,7 +1675,7 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
         start=0;
         spots=run.place;
         int at=(int)tokens.size();
-        if(stopGenerating) broken="generation cancelled";
+        if(!keepReading(from)) broken="generation cancelled";
         queue.streamSync(stream);
         auto open=[&]{for(int r=0;r<n;r++) dequantRow(emb->type,maps[emb->file].base+emb->offset+ids[from+start+r]*(emb->bytes/262144),run.wordsHost+r*3072,3072);};
         if(!ample) open();

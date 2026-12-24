@@ -434,7 +434,16 @@ inline bool renderGemma(const Json& messages, const Json& tools, const ChatOptio
 }
 
 // las marcas de hy_v4 llevan el mismo sufijo en todas sus etiquetas
-const std::string hyTag = ":6124c78e";
+// cada version de hy4 pone su propia marca en los nombres, viene en la plantilla del modelo
+inline std::string hyTag = ":6124c78e";
+inline bool hyMax = true;
+
+inline void hyVersion(const std::string& chatTemplate) {
+    const std::string mark = "set HYTK = '";
+    size_t at = chatTemplate.find(mark), end = at == std::string::npos ? at : chatTemplate.find('\'', at + mark.size());
+    hyTag = end == std::string::npos ? ":6124c78e" : chatTemplate.substr(at + mark.size(), end - at - mark.size());
+    hyMax = chatTemplate.find("['no_think', 'high']") == std::string::npos;
+}
 inline std::string hyStart() { return "<\xEF\xBD\x9Chy_start" + hyTag + "\xEF\xBD\x9C>"; }
 inline std::string hyMiddle() { return "<\xEF\xBD\x9Chy_middle" + hyTag + "\xEF\xBD\x9C>"; }
 inline std::string hyEnd() { return "<\xEF\xBD\x9Chy_end" + hyTag + "\xEF\xBD\x9C>"; }
@@ -473,7 +482,7 @@ inline bool renderHy(const Json& messages, const Json& tools, const ChatOptions&
     }
     std::string effort =
         (options.thinking.has_value() && !*options.thinking) || options.effort == "no_think" ? "no_think" :
-        options.effort == "xhigh" || options.effort == "max" ? "max" :
+        hyMax && (options.effort == "xhigh" || options.effort == "max") ? "max" :
         "high";
     bool withTools = tools.kind == JSON_LIST && !tools.items.empty();
     bool keep = options.keepThinking.value_or(withTools);

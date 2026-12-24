@@ -490,7 +490,7 @@ inline std::vector<float> GpuModel::forwardLfm(const std::vector<int>& ids, cons
         lfmReset();
     }
     failed = false;
-    for(size_t offset = 0; offset < ids.size() && !failed && !stopGenerating;){
+    for(size_t offset = 0; offset < ids.size() && !failed && keepReading(offset);){
         int rows = (int)std::min(ids.size() - offset, (size_t)chunk);
         tokens.insert(tokens.end(), ids.begin() + offset, ids.begin() + offset + rows);
         lfmChunk(ids.data() + offset, positions.data() + offset, rows, offset + rows == ids.size());

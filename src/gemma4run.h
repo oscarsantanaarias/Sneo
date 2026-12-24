@@ -781,7 +781,7 @@ inline std::vector<float> GpuModel::forwardGemma(const std::vector<int>& ids, co
         b.ringTop = start - 1;
     }
     tokens.resize(std::min(tokens.size(), (size_t)start));
-    for(size_t at = 0; at < ids.size() && !failed && !stopGenerating; at += chunk){
+    for(size_t at = 0; at < ids.size() && !failed && keepReading(at); at += chunk){
         int n = (int)std::min(ids.size() - at, (size_t)chunk);
         tokens.insert(tokens.end(), ids.begin() + at, ids.begin() + at + n);
         gemmaChunk(ids.data() + at, positions.data() + at, n, at + n == ids.size());

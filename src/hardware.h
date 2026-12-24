@@ -19,6 +19,19 @@
 #pragma comment(lib, "pdh.lib")
 
 inline std::atomic<bool> stopGenerating{false};
+
+// lo que hace el motor ahora mismo, venga de la app o de otro programa. stage: 0 nada, 1 leyendo, 2 escribiendo
+struct LiveAnswer {
+    std::atomic<int> stage{0}, waiting{0};
+    std::atomic<uint64_t> began{0}, fresh{0}, read{0}, readMs{0}, written{0};
+};
+inline LiveAnswer liveAnswer;
+
+// cada modelo avisa por donde va leyendo, y sigue si nadie lo paro
+inline bool keepReading(size_t at) {
+    if(liveAnswer.stage == 1) liveAnswer.read = at;
+    return !stopGenerating;
+}
 #pragma comment(lib, "advapi32.lib")
 
 inline void keepFullSpeed() {

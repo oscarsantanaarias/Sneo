@@ -1078,7 +1078,7 @@ inline std::vector<float> GpuModel::forwardGlm(const std::vector<int>& ids, cons
     failed = false;
     hyCollectUploads(false);
     auto clock = std::chrono::steady_clock::now();
-    for(size_t at = 0; at < ids.size() && !failed && !stopGenerating;){
+    for(size_t at = 0; at < ids.size() && !failed && keepReading(at);){
         int n = (int)std::min(ids.size() - at, (size_t)chunk);
         tokens.insert(tokens.end(), ids.begin() + at, ids.begin() + at + n);
         glmChunk(ids.data() + at, positions.data() + at, n, at + n == ids.size());

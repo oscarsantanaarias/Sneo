@@ -65,6 +65,14 @@ export const buildGate = ({readKey: currentKey, engineUrl, log = writeShareLog})
   if(!(Number(request.headers['content-length'] || 0) <= 32 * 1024 * 1024)) return refuse(413, 'request too large');
   if(request.method === 'POST' && !request.headers['content-length']) return refuse(411, 'length required');
 
+  // la lista del motor trae todos los archivos del disco, al amigo solo se le dice el modelo que puede usar
+  if(route === '/v1/models'){
+    const name = await loadedName(await engineUrl());
+    if(!name) return refuse(502, 'no model is running');
+    response.writeHead(200, {'Content-Type': 'application/json'});
+    return response.end(JSON.stringify({object: 'list', data: [{id: name, object: 'model', created: 0, owned_by: 'sneo'}]}));
+  }
+
   const asked = [];
   const answered = [];
   let askedSize = 0;
@@ -105,8 +113,9 @@ export const engineUrl = async () => shared === 'second' ? secondUrl : await fir
 
 const loadedName = async (url) => {
   try {
-    const answer = await fetch(new URL('/v1/models', url), {signal: AbortSignal.timeout(2000)});
-    return String((await answer.json()).data?.[0]?.id || '');
+    const answer = await fetch(new URL('/api/pool', url), {signal: AbortSignal.timeout(2000)});
+    const pool = await answer.json();
+    return pool.generation === 'ready' ? String(pool.model?.name || '') : '';
   } catch(e) {
     return '';
   }

@@ -69,7 +69,7 @@ Speed depends on the text and the PC. How each one was measured: [docs/BENCHMARK
 
 ## Models
 
-Qwen4 35B-A3B, Qwen3.8-Flash-Next, Qwen3.8, Qwen3.6, Qwen3.5, Gemma 4, Muse Glimmer 1.5 and NemoChonk Nano. In preview: Hy4-flash, GLM-5.3-Flash and Inkling-2-Mini.
+Qwen4 35B-A3B, Qwen3.8-Flash-Next, Qwen3.8, Qwen3.6, Qwen3.5, Gemma 4, Muse Glimmer 1.5 and NemoChonk Nano. In preview: DeepSeek V4.1 Flash, Hy4-flash, GLM-5.3-Flash and Inkling-2-Mini.
 
 Sizes, downloads, supported formats and where to put the files: [docs/MODELS.md](docs/MODELS.md).
 

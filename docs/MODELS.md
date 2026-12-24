@@ -16,6 +16,7 @@
 | Qwen3.5 4B | Dense | 2.5 GB | `qwen3.5:4b` in Ollama |
 | Gemma 4 26B | Mixture of experts | 16 GB | `gemma4:26b` in Ollama, its draft assistant comes along and makes writing faster |
 | Gemma 4 31B | Dense | 17 GB | `gemma4:31b` in Ollama, its draft assistant comes along and makes writing faster |
+| DeepSeek V4.1 Flash 1214 GSQ-RCO IQ1_S (preview) | DeepSeek, 384 experts per layer, 6 at a time | 97 GB | see [DeepSeek V4.1 Flash](#deepseek-v41-flash-preview) |
 | Hy4-flash Q4_K_M (preview) | Tencent, 512 experts, 12B active | 157 GB | [AngelSlim/Hy4-flash-GGUF](https://huggingface.co/AngelSlim/Hy4-flash-GGUF), see [Hy4-flash](#hy4-flash-preview) |
 | GLM-5.3-Flash Coder IQ2_XXS (preview) | Z.ai, 152 of 288 experts, made for code | 47 GB | [lapadatbogdan/GLM-5.3-Flash-Coder-RCO-152E-GGUF](https://huggingface.co/lapadatbogdan/GLM-5.3-Flash-Coder-RCO-152E-GGUF), see [GLM-5.3-Flash](#glm-53-flash-preview) |
 | GLM-5.3-Flash UD-Q2_K_XL (preview) | Z.ai, 288 experts, 18B active | 109 GB | [unsloth/GLM-5.3-Flash-GGUF](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) |
@@ -38,6 +39,12 @@ For Qwen3.8-Flash-Next, bigger files answer better and need more memory. As a gu
 | UD-Q4_K_XL | 104 GB | Best of these, wants 64 GB of RAM or more |
 
 A model split in parts (`-00001-of-00002.gguf`, `-00002-of-00002.gguf`, ...) needs all its parts.
+
+## DeepSeek V4.1 Flash (preview)
+
+DeepSeek V4.1 Flash runs from the GSQ-RCO IQ1_S files (97 GB). It needs an NVIDIA card with 24 GB and 96 GB of RAM: the most used experts stay on the card, the rest in RAM, and the CPU and the card work on them together. Keep the DSpark file in the same folder as the model, or in a folder next to it, and Sneo uses it as the draft. The n-gram table is part of the larger downloads: keep those files in a folder next to the model.
+
+On an RTX 3090 with 96 GB of DDR5-6400 it writes code at about **35 tok/s** and web pages at about 34 with its draft, prose at about 25, and reads a 9,000-token prompt at about 520 tok/s, at temperature 0. Loading takes about a minute. Pictures, AMD cards and the pool are not supported for this model yet. We are still working on its speed.
 
 ## Hy4-flash (preview)
 

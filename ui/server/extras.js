@@ -135,11 +135,13 @@ export const toolGenerateImage = async ({prompt, size}) => {
   }
 
   const settings = await readSettings();
-  const baseUrl = cleanText(settings.imageBaseUrl) || cleanText(settings.providerBaseUrl);
+  // el motor de esta pc no hace imagenes, solo sirve de respaldo una api de fuera
+  const provider = cleanText(settings.providerBaseUrl);
+  const baseUrl = cleanText(settings.imageBaseUrl) || (/^https?:\/\/(localhost|127\.|\[::1\])/i.test(provider) ? '' : provider);
   const apiKey = cleanText(settings.imageApiKey) || cleanText(settings.providerApiKey);
 
   if(!baseUrl){
-    return {note: 'Falta backend de imagenes. Configura imageBaseUrl (endpoint OpenAI-compatible de imagenes, ej un server SD/ComfyUI o la API de OpenAI) y imageApiKey en settings.', prompt: clean};
+    return {error: 'No hay generador de imagenes configurado: se pone en Settings, Advanced, Image endpoint (una api de imagenes compatible con OpenAI). No vuelvas a llamar esta herramienta en este chat: si sirve un dibujo hecho con codigo, crea un archivo SVG o HTML.'};
   }
 
   const req = await fetch(`${baseUrl.replace(/\/+$/, '')}/images/generations`, {
@@ -148,10 +150,10 @@ export const toolGenerateImage = async ({prompt, size}) => {
     body: JSON.stringify({model: cleanText(settings.imageModel) || 'dall-e-3', prompt: clean, n: 1, size: cleanText(size) || '1024x1024'})
   });
 
-  const res = await req.json();
+  const res = await req.json().catch(() => ({}));
 
   if(!req.ok){
-    return {error: res.error?.message || `Backend de imagenes respondio ${req.status}`};
+    return {error: res.error?.message || (typeof res.error === 'string' && res.error) || `Backend de imagenes respondio ${req.status}`};
   }
 
   const item = res.data?.[0] || {};

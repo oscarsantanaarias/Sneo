@@ -3213,7 +3213,7 @@ void handleClient(SOCKET client) {
         return;
     }
 
-    replyHttp(client, 404, "{\"error\":\"unknown route " + quoteJson(route).substr(1));
+    replyHttp(client, 404, "{\"error\":\"unknown route " + quoteJson(route).substr(1) + "}");
     closesocket(client);
 }
 

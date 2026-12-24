@@ -124,11 +124,34 @@ inline bool GpuModel::hyLoadDraft(const std::string& modelPath) {
     floats(p + "mtp_fusion.hnorm.weight", g.hnorm, d);
     floats(p + "mtp_fusion.gate", g.fuseGate, d);
     floats(p + "final_norm.weight", g.finalNorm, d);
-    matrix(p + "hidden_correction.gate_proj.weight", g.hcGate, d, 2 * d);
-    matrix(p + "hidden_correction.up_proj.weight", g.hcUp, d, 2 * d);
-    matrix(p + "hidden_correction.down_proj.weight", g.hcDown, d, d);
-    floats(p + "hidden_correction.hidden_norm.weight", g.hcHidden, d);
-    floats(p + "hidden_correction.embed_norm.weight", g.hcEmbed, d);
+    const SafeTensor* scale = file.find(p + "logit_correction.slot_scale");
+    g.scores = scale != nullptr;
+    const std::string fix = p + (g.scores ? "logit_correction." : "hidden_correction.");
+    const int thin = 128, slots = 7;
+    matrix(fix + "gate_proj.weight", g.hcGate, d, 2 * d);
+    matrix(fix + "up_proj.weight", g.hcUp, d, 2 * d);
+    matrix(fix + "down_proj.weight", g.hcDown, g.scores ? thin : d, d);
+    floats(fix + "hidden_norm.weight", g.hcHidden, d);
+    floats(fix + "embed_norm.weight", g.hcEmbed, d);
+    if(g.scores){
+        matrix(fix + "out_proj.weight", g.words, s.vocab, thin);
+        floats(p + "mtp_fusion.gate1", g.fuseMore[0], d);
+        floats(p + "mtp_fusion.gate2", g.fuseMore[1], d);
+        if(scale->dtype != "BF16" || scale->end - scale->begin != slots * 2) g.problem = "dfly2 slot_scale has an unexpected size";
+        else{
+            // la fuerza de cada posicion repetida en sus 128 numeros, y ceros para empezar la suma
+            std::vector<float> each(slots * thin), none(thin);
+            for(int k = 0; k < slots * thin; k++){
+                uint32_t bits = (uint32_t)((const uint16_t*)scale->data)[k / thin] << 16;
+                memcpy(&each[k], &bits, 4);
+            }
+            g.steps128 = grab(each.size() * 4);
+            g.zeros = grab(thin * 4);
+            g.low = grab(thin * 4);
+            g.delta = grab((uint64_t)s.vocab * 4);
+            if(g.steps128 && g.zeros && (cudaLink().copyUp(g.steps128, each.data(), each.size() * 4) != 0 || cudaLink().copyUp(g.zeros, none.data(), thin * 4) != 0)) g.problem = "cannot copy the dfly2 slot_scale";
+        }
+    }
     file.close();
     if(!g.problem.empty()) return false;
 
@@ -173,7 +196,8 @@ inline std::vector<int> GpuModel::hyPropose(int token, int most) {
     int anchor = g.at + 1;
     if(anchor != (int)tokens.size() || token < 0 || token >= embed.rows) return drafts;
     int count = std::min(most, g.length);
-    int rows = count + 1;
+    // el de hy4.1 saca la primera palabra de la fila del token que acaba de salir, el otro de la siguiente
+    int skip = g.scores ? 0 : 1, rows = count + skip;
     if(anchor + rows >= contextLimit) return drafts;
     int d = s.hidden;
     auto clock = std::chrono::steady_clock::now();
@@ -193,6 +217,7 @@ inline std::vector<int> GpuModel::hyPropose(int token, int most) {
     hyNormRows(g.from, d, g.cat + 4ULL * d, 2 * d, g.hnorm, 0, 1, 1, d, 1e-5f);
     hyProject(g.eh, g.cat, g.fused, 1);
     go("hyFuseAdd", blocks(d), 1, 256, 1, g.x, g.fused, g.fuseGate, d);
+    for(int r = 1; g.scores && r < std::min(rows, 3); r++) go("hyFuseAdd", blocks(d), 1, 256, 1, g.x + 4ULL * r * d, g.fused, g.fuseMore[r - 1], d);
 
     int heads = 32, headKey = s.nope + s.rope;
     unsigned int spread = (unsigned int)rows;
@@ -253,15 +278,23 @@ inline std::vector<int> GpuModel::hyPropose(int token, int most) {
     float* prevRow = g.hostRows + (size_t)rows * d;
     for(int k = 0; k < count && !failed; k++){
         dequantRow(embed.type, embed.data + (uint64_t)previous * embed.stride, prevRow, d);
-        uint64_t h = g.hidden + 4ULL * (k + 1) * d;
+        uint64_t h = g.hidden + 4ULL * (k + skip) * d;
         hyNormRows(h, d, g.cat, 2 * d, g.hcHidden, 0, 1, 1, d, 1e-5f);
         hyNormRows(g.mappedRows + 4ULL * rows * d, d, g.cat + 4ULL * d, 2 * d, g.hcEmbed, 0, 1, 1, d, 1e-5f);
         hyProject(g.hcGate, g.cat, g.mid, 1);
         hyProject(g.hcUp, g.cat, g.mid + 4ULL * d, 1);
         go("hySwiglu", blocks(d), 1, 256, 1, g.mid, g.mid + 4ULL * d, g.mid + 8ULL * d, d, 0.0f);
         hyProject(g.hcDown, g.mid + 8ULL * d, g.corr, 1);
-        go("hyAdd", blocks(d), 1, 256, 1, g.corr, h, d);
-        hyProject(head, g.corr, b.vocab, 1);
+        if(g.scores){
+            go("hyCopy", 1, 1, 256, 1, g.zeros, g.low, 128);
+            go("hyFuseAdd", 1, 1, 256, 1, g.low, g.corr, g.steps128 + 4ULL * k * 128, 128);
+            hyProject(g.words, g.low, g.delta, 1);
+            hyProject(head, h, b.vocab, 1);
+            go("hyAdd", blocks(s.vocab), 1, 256, 1, b.vocab, g.delta, s.vocab);
+        } else {
+            go("hyAdd", blocks(d), 1, 256, 1, g.corr, h, d);
+            hyProject(head, g.corr, b.vocab, 1);
+        }
         go("hyArgmaxProb", 1, 1, 1024, 1, b.vocab, s.vocab, g.mappedPick, g.mappedPick + 4);
         if(waitStream() != 0) failed = true;
         previous = g.hostPick[0];

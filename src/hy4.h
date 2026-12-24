@@ -171,6 +171,10 @@ struct HyDraft {
     std::string problem;
     std::vector<HyDraftLayer> layers;
     GpuMatrix eh, hcGate, hcUp, hcDown;
+    // el de hy4.1 corrige los puntajes y no el estado, y mezcla el estado del modelo en tres posiciones
+    bool scores = false;
+    GpuMatrix words;
+    uint64_t fuseMore[2] = {}, steps128 = 0, zeros = 0, low = 0, delta = 0;
     uint64_t enorm = 0, hnorm = 0, fuseGate = 0, finalNorm = 0, hcHidden = 0, hcEmbed = 0;
     uint64_t x = 0, hidden = 0, cat = 0, fused = 0, corr = 0, mid = 0;
     float* hostRows = nullptr;

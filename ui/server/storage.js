@@ -19,13 +19,45 @@ export const pathExists = async (targetPath) => {
   }
 };
 
-const readJson = async (file, fallback) => {
+export const readJson = async (file, fallback) => {
+  let raw = '';
+
+  for(let tries = 0; ; tries++){
+    try {
+      raw = await fs.readFile(file, 'utf8');
+      break;
+    } catch(e) {
+      if(e.code === 'ENOENT') return fallback;
+      // ocupado no es vacio: si se da por vacio lo siguiente que se guarda borra todo
+      if(tries === 6 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+      await new Promise(resolve => setTimeout(resolve, 40 * (tries + 1)));
+    }
+  }
+
   try {
-    const raw = await fs.readFile(file, 'utf8');
     return raw.trim() ? JSON.parse(raw) : fallback;
   } catch(e) {
+    // un archivo roto se aparta en vez de pisarlo, por si se puede rescatar
+    await fs.rename(file, `${file}.broken-${Date.now()}`).catch(() => {});
+    console.warn(`${file} was damaged, it was set aside as .broken`);
     return fallback;
   }
+};
+
+const changeLocks = new Map();
+
+// leer, cambiar y guardar sin que otro cambio se meta en medio
+export const updateJson = (file, fallback, change) => {
+  const run = async () => {
+    const data = await readJson(file, fallback);
+    const result = await change(data);
+    await writeJson(file, data);
+    return result;
+  };
+
+  const next = (changeLocks.get(file) || Promise.resolve()).then(run, run);
+  changeLocks.set(file, next.catch(() => {}));
+  return next;
 };
 
 const writeLocks = new Map();

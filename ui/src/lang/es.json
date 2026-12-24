@@ -1,4 +1,9 @@
 {
+  "Context precision": "Precisión del contexto",
+  "{0} bits": "{0} bits",
+  "Fewer bits leave more video memory free. Only Muse uses it; 16 is the most exact.": "Con menos bits queda más memoria libre en la tarjeta. Solo lo usa Muse; 16 es lo más exacto.",
+  "Chats kept in RAM": "Chats guardados en RAM",
+  "Several chats or agents can take turns without the model reading everything again. 0 turns it off. Saving does not reload the model.": "Varios chats o agentes pueden turnarse sin que el modelo lo vuelva a leer todo. 0 lo apaga. Guardar no recarga el modelo.",
   "Default sampling": "Muestreo por defecto",
   "In order: temperature, top p, top k and min p. Used when a program that connects to Sneo does not send its own. Empty keeps what the model recommends. Saving does not reload the model.": "En orden: temperatura, top p, top k y min p. Se usan cuando un programa que se conecta a Sneo no manda los suyos. Vacío deja lo que recomienda el modelo. Guardar no recarga el modelo.",
   "Minimum draft confidence": "Confianza mínima del borrador",

@@ -57,6 +57,7 @@ struct Brain {
     int contextVram = -1;
     int contextRam = -1;
     double contextTopGb = 0;
+    int contextBits = 16;
     bool contextIndexRam = false;
     bool vision = false;
     int visionGpu = -1;
@@ -213,6 +214,7 @@ struct Brain {
             next->kvRam = contextRam;
             next->kvAuto = contextVram == -2;
             next->kvTopGb = contextTopGb;
+            next->museBits = contextBits;
             next->kvIndexRam = contextIndexRam;
             next->kvFolder = (std::filesystem::path(runtimeFolder()).parent_path() / "context").string();
             next->vision = vision;

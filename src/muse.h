@@ -555,6 +555,45 @@ __device__ __forceinline__ u32 museHalves(float a,float b){
     return r;
 }
 __device__ __forceinline__ u16 museHalf(float x){return (u16)museHalves(x,0.f);}
+// el contexto del modelo puede ir en 8 o 4 bits: cada 32 numeros llevan su escala en media precision
+#ifndef MUSEBITS
+#define MUSEBITS 16
+#endif
+#define MUSEROW (MUSEBITS*16+8)
+// 64 hilos guardan un vector de 128, dos numeros cada uno
+__device__ __forceinline__ void musePut(u8* to,int t,float a,float b){
+    float peak=fabsf(a)>fabsf(b)?a:b;
+    #pragma unroll
+    for(int k=1;k<16;k*=2){
+        float o=__shfl_xor_sync(0xffffffff,peak,k);
+        if(fabsf(o)>fabsf(peak)||(fabsf(o)==fabsf(peak)&&o>peak)) peak=o;
+    }
+    u16 scale=museHalf(MUSEBITS==4?peak/-8.f:fabsf(peak)/127.f);
+    float d=half(scale);
+    if(!(t&15)) *(u16*)(to+MUSEBITS*16+(t>>4)*2)=scale;
+    float turn=d!=0.f?1.f/d:0.f;
+    int x=__float2int_rn(a*turn),y=__float2int_rn(b*turn);
+    if(MUSEBITS==4) to[t]=(u8)(max(0,min(15,x+8))|max(0,min(15,y+8))<<4);
+    else *(u16*)(to+2*t)=(u16)((max(-127,min(127,x))&255)|(max(-127,min(127,y))&255)<<8);
+}
+// ocho numeros seguidos de vuelta a media precision
+__device__ __forceinline__ int4 museTake(const u8* from,int spot){
+    float d=half(*(const u16*)(from+MUSEBITS*16+(spot>>2)*2));
+    u32 r[4];
+    if(MUSEBITS==4){
+        u32 w=*(const u32*)(from+spot*4);
+        #pragma unroll
+        for(int i=0;i<4;i++) r[i]=museHalves(((int)(w>>(8*i)&15)-8)*d,((int)(w>>(8*i+4)&15)-8)*d);
+    }else{
+        const u32* w=(const u32*)(from+spot*8);
+        #pragma unroll
+        for(int i=0;i<4;i++){
+            int two=(int)(w[i>>1]>>(16*(i&1)));
+            r[i]=museHalves((i8)two*d,(i8)(two>>8)*d);
+        }
+    }
+    return make_int4(r[0],r[1],r[2],r[3]);
+}
 // normaliza y gira las preguntas de cada fila y en la misma pasada guarda sus claves y valores en 16 bits
 // los bloques que pasan de heads llevan las claves, depths viene vacio cuando se lee una sola linea
 extern "C" __global__ void museReady(float* query,const float* queryNorm,const float* key,const float* keyNorm,const float* value,u16* cache,const int* pos,const int* depths,int heads,int groups,int span,float theta,float eps){
@@ -578,6 +617,12 @@ extern "C" __global__ void museReady(float* query,const float* queryNorm,const f
         *(float2*)(query+at)=turned;
         return;
     }
+    if(MUSEBITS<16&&groups==2){
+        u8* spot=(u8*)cache+((u64)((*pos+row)%span)*4+group)*MUSEROW;
+        musePut(spot,t,turned.x,turned.y);
+        musePut(spot+2*MUSEROW,t,value[at],value[at+1]);
+        return;
+    }
     u32* to=(u32*)(cache+(u64)((*pos+row)%span)*groups*256+group*128)+t;
     to[0]=museHalves(turned.x,turned.y);
     to[groups*64]=museHalves(value[at],value[at+1]);
@@ -590,6 +635,12 @@ __device__ __forceinline__ void museOpen(const u16* cache,int begin,int span,int
     int4 k[4],v[4];
     #pragma unroll
     for(int i=0;i<4;i++){
+        if(MUSEBITS<16&&groups==2){
+            const u8* row=(const u8*)cache+((u64)((begin+line+16*i)%span)*4+side)*MUSEROW;
+            k[i]=museTake(row,spot);
+            v[i]=museTake(row+2*MUSEROW,spot);
+            continue;
+        }
         const int4* from=(const int4*)(cache+(u64)((begin+line+16*i)%span)*groups*256)+side*16+spot;
         k[i]=from[0];
         v[i]=from[groups*16];
@@ -1416,6 +1467,7 @@ inline bool GpuModel::loadMuse(int threads) {
     source += quantKernelSource;
     source += modelKernelSource;
     source += slabSource;
+    source += "\n#define MUSEBITS " + std::to_string(museBits) + "\n";
     source += museSource;
     if(!useCuda()) {
         problem = "Muse CUDA initialization failed";
@@ -1663,7 +1715,7 @@ inline bool GpuModel::loadMuse(int threads) {
     if(museFlash) others += std::filesystem::file_size(std::filesystem::path(draftPath), sizeCode) + 20ULL * width * chunk;
     auto fits = [&] {
         uint64_t caches = museFlash ? 5 * 8ULL * 1024 * museDraftSpan : 0;
-        for(int64_t local : museLocal) caches += (museHalf ? 4ULL : 8ULL) * kv * (local ? std::min<int64_t>(contextLimit, int64_t(museWindow) + chunk + museBack) : contextLimit);
+        for(int64_t local : museLocal) caches += museCell() * (local ? std::min<int64_t>(contextLimit, int64_t(museWindow) + chunk + museBack) : contextLimit);
         return others + caches <= freeNow;
     };
     int askedContext = contextLimit;
@@ -1690,7 +1742,7 @@ inline bool GpuModel::loadMuse(int threads) {
         return false;
     for(unsigned i = 0; i < file.layers; i++) {
         int span = museLocal[i] ? std::min<int64_t>(contextLimit, int64_t(museWindow) + chunk + museBack) : contextLimit;
-        uint64_t ptr = grab((museHalf ? 4ULL : 8ULL) * kv * span);
+        uint64_t ptr = grab(museCell() * span);
         if(!ptr) return false;
         museCache.push_back(ptr);
     }
@@ -2204,7 +2256,7 @@ inline bool GpuModel::museKeep(const std::vector<int>& path) {
     auto step = [&] {
         for(unsigned i = 0; i < file.layers; i++){
             int span = museLocal[i] ? std::min<int64_t>(contextLimit, int64_t(museWindow) + chunk + museBack) : contextLimit;
-            go("museKeepPath", museGroups, 1, 256, 1, museCache[i], musePos, museTree + 256, museHalf ? museGroups * 128 : museGroups * 256, span);
+            go("museKeepPath", museGroups, 1, 256, 1, museCache[i], musePos, museTree + 256, (int)(museCell() / 4), span);
         }
         for(uint64_t cache : museDraftCache) go("museKeepPath", 8, 1, 256, 1, cache, musePos, museTree + 256, museHalf ? 1024 : 2048, museDraftSpan);
     };

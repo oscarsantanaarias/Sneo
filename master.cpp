@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <memory>
 #include <deque>
+#include <list>
 #include <set>
 #include <random>
 #include <ctime>
@@ -120,10 +121,13 @@ struct Engine {
     int contextVram = -1;
     int contextRam = -1;
     double contextTopGb = 0;
+    int contextBits = 16;
     bool contextIndexRam = false;
     bool vision = false;
     int visionGpu = -1;
     double draftSure = 0.6;
+    // cuantas charlas quedan en la ram ademas de la que esta en la tarjeta
+    int keepChats = 4;
     // con -1 vale lo que pide el modelo
     Sampling sampling{-1, -1, -1, -1};
     std::string running = "off";
@@ -163,6 +167,7 @@ std::atomic<bool> splitDirty{false};
 std::string splitApplied;
 std::vector<int> boundary;
 std::vector<int> turnBoundary;
+std::list<GpuModel::Shelf> shelves;
 std::unique_ptr<Tokenizer> words;
 std::mutex thinking;
 std::atomic<int> brainState{0};
@@ -540,6 +545,7 @@ void releaseBrain() {
     brain.kind = "off";
     boundary.clear();
     turnBoundary.clear();
+    shelves.clear();
     brainState = 0;
     {
         std::lock_guard<std::mutex> guard(engine.lock);
@@ -620,6 +626,7 @@ void loadBrain(std::string path, uint64_t ticket) {
     int threads = (int)std::max<uint32_t>(4, engine.selfStats.host.cores);
     boundary.clear();
     turnBoundary.clear();
+    shelves.clear();
     brain.wantDraft = engine.speculate;
     brain.draftSource = engine.draftSource;
     brain.draftLength = engine.draftLength;
@@ -634,6 +641,7 @@ void loadBrain(std::string path, uint64_t ticket) {
     brain.contextVram = engine.contextVram;
     brain.contextRam = engine.contextRam;
     brain.contextTopGb = engine.contextTopGb;
+    brain.contextBits = engine.contextBits;
     brain.contextIndexRam = engine.contextIndexRam;
     brain.vision = engine.vision;
     brain.visionGpu = engine.visionGpu;
@@ -793,6 +801,11 @@ void useCpu(const std::string& use) {
     idleSpinMicros = engine.cpuUse == "saver" ? 100 : 4000;
 }
 
+int bitsValue(const Json& from, int now) {
+    int bits = (int)from["contextBits"].num(now);
+    return bits == 8 || bits == 4 ? bits : 16;
+}
+
 void readSampling(const Json& from) {
     auto take = [&](const char* key, double now, double top) {
         if(!from.has(key)) return now;
@@ -803,12 +816,13 @@ void readSampling(const Json& from) {
     engine.sampling.topP = take("topP", engine.sampling.topP, 1);
     engine.sampling.topK = (int)take("topK", engine.sampling.topK, 1000);
     engine.sampling.minP = take("minP", engine.sampling.minP, 1);
+    if(from.has("keepChats")) engine.keepChats = std::max(0, std::min(64, (int)from["keepChats"].num(4)));
 }
 
 std::string samplingJson() {
     const Sampling& s = engine.sampling;
     std::ostringstream out;
-    out << ",\"temperature\":" << s.temperature << ",\"topP\":" << s.topP << ",\"topK\":" << s.topK << ",\"minP\":" << s.minP;
+    out << ",\"temperature\":" << s.temperature << ",\"topP\":" << s.topP << ",\"topK\":" << s.topK << ",\"minP\":" << s.minP << ",\"keepChats\":" << engine.keepChats << ",\"contextBits\":" << engine.contextBits;
     return out.str();
 }
 
@@ -869,6 +883,7 @@ void loadPool() {
     engine.contextRam = std::max(-1, (int)saved["contextRam"].num(-1));
     engine.contextTopGb = std::max(0.0, saved["contextTopGb"].num(0));
     engine.contextIndexRam = saved["contextIndex"].str("vram") == "ram";
+    engine.contextBits = bitsValue(saved, 16);
     engine.cpuPlan = saved["cpuPlan"].str("all");
     if(engine.cpuPlan != "performance" && engine.cpuPlan != "performance-ht" && engine.cpuPlan != "auto") engine.cpuPlan = "all";
     engine.warmShare = std::max(0, std::min(8, (int)saved["warmShare"].num(2)));
@@ -2038,6 +2053,65 @@ bool collectPictures(const Json& messages, std::vector<std::string>& found, std:
     return true;
 }
 
+size_t reuseOf(const std::vector<int>& ids, const std::vector<int>& held, const std::vector<int>& turn, const std::vector<int>& first) {
+    for(const std::vector<int>* part : {&held, &turn, &first}){
+        if(!part->empty() && part->size() < ids.size() && std::equal(part->begin(), part->end(), ids.begin())) return part->size();
+    }
+    return 0;
+}
+
+// si llega otra charla la de ahora se copia a la ram, y si la que llega ya estaba guardada vuelve a la tarjeta
+void swapChats(const std::vector<int>& ids) {
+    size_t keep = (size_t)engine.keepChats;
+    if(!brain.gpu || !keep || !brain.gpu->canShelve()) return;
+    const std::vector<int>& held = brain.tokens();
+    size_t now = reuseOf(ids, held, turnBoundary, boundary), best = now + 128;
+    auto pick = shelves.end();
+    for(auto s = shelves.begin(); s != shelves.end(); s++){
+        size_t reuse = reuseOf(ids, s->tokens, s->turn, s->first);
+        if(reuse <= best) continue;
+        best = reuse;
+        pick = s;
+    }
+    bool same = now > 0 && (now == held.size() || now >= turnBoundary.size()) && (now > boundary.size() || turnBoundary.empty());
+    if(pick == shelves.end() && same) return;
+    uint64_t began = nowMicros();
+    std::list<GpuModel::Shelf> taken;
+    if(pick != shelves.end()) taken.splice(taken.begin(), shelves, pick);
+
+    // las fotos ocupan un lugar que otra foto puede pisar, esas charlas no se guardan
+    bool worth = held.size() >= 512 && *std::min_element(held.begin(), held.end()) >= 0;
+    GpuModel::Shelf left;
+    if(worth && brain.gpu->openShelf(left, !boundary.empty(), !turnBoundary.empty())){
+        auto fits = [&]{
+            MEMORYSTATUSEX memory = {};
+            memory.dwLength = sizeof(memory);
+            GlobalMemoryStatusEx(&memory);
+            return memory.ullAvailPhys > left.size + (6ULL << 30);
+        };
+        while(!shelves.empty() && (shelves.size() >= keep || !fits())) shelves.pop_back();
+        if(fits() && brain.gpu->fillShelf(left)){
+            left.first = boundary;
+            left.turn = turnBoundary;
+            std::cout << "chat of " << left.tokens.size() << " tokens kept in ram (" << (left.size >> 20) << " MB, " << (nowMicros() - began) / 1000 << " ms), " << shelves.size() + 1 << " kept" << std::endl;
+            shelves.push_front(std::move(left));
+        }
+    }
+    if(taken.empty()) return;
+    began = nowMicros();
+    GpuModel::Shelf& back = taken.front();
+    if(brain.gpu->takeShelf(back)){
+        boundary = back.first;
+        turnBoundary = back.turn;
+        std::cout << "chat of " << back.tokens.size() << " tokens back on the card in " << (nowMicros() - began) / 1000 << " ms" << std::endl;
+        return;
+    }
+    std::cout << "a kept chat could not come back, it is read again" << std::endl;
+    boundary.clear();
+    turnBoundary.clear();
+    brain.reset();
+}
+
 void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     auto problemJson = [&](const std::string& why) {
         return messagesApi
@@ -2254,12 +2328,9 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     hooks.isStop = [&](int id){ return tokenizer.isStop(id); };
     hooks.reusedTokens = [&]{ return reused; };
     hooks.reusable = [&](const std::vector<int>& ids) -> uint64_t {
-        const std::vector<int>& held = brain.tokens();
-        if(!held.empty() && held.size() < ids.size() && std::equal(held.begin(), held.end(), ids.begin())) return held.size();
-        for(const std::vector<int>* mark : {&turnBoundary, &boundary}){
-            if(!mark->empty() && mark->size() < ids.size() && std::equal(mark->begin(), mark->end(), ids.begin())) return mark->size();
-        }
-        return 0;
+        size_t most = reuseOf(ids, brain.tokens(), turnBoundary, boundary);
+        for(const GpuModel::Shelf& s : shelves) most = std::max(most, reuseOf(ids, s.tokens, s.turn, s.first));
+        return most;
     };
     hooks.forward = [&](const std::vector<int>& ids, size_t, std::vector<float>& logits) {
         std::vector<int> feed = ids;
@@ -2277,6 +2348,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
                 failure = "this request has " + std::to_string(ids.size()) + " tokens and the context window holds " + std::to_string(limit) + ", raise the context window in Settings, Engine";
                 return false;
             }
+            if(!side) swapChats(ids);
             std::vector<int>& held = brain.tokens();
             size_t have = held.size();
             size_t firstCut = 0, lastCut = 0;
@@ -2522,6 +2594,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     bool greedy = narrow && request.temperature <= 0.0f && brain.gpu->file.arch == "qwen4exp";
     request.shortlist = greedy ? 1 : narrow ? 64 : 0;
     if(brain.gpu && !side && brain.gpu->setSteer(request.uncensored)){
+        shelves.clear();
         boundary.clear();
         turnBoundary.clear();
     }
@@ -2763,6 +2836,7 @@ void handleClient(SOCKET client) {
             double pinSize = body.has("pinGb") ? std::max(0.0, std::min(4096.0, body["pinGb"].num(0))) : engine.pinGb;
             int contextVram = body.has("contextVram") ? std::max(-2, (int)body["contextVram"].num(-1)) : engine.contextVram;
             int contextRam = body.has("contextRam") ? std::max(-1, (int)body["contextRam"].num(-1)) : engine.contextRam;
+            int contextBits = bitsValue(body, engine.contextBits);
             double contextTop = body.has("contextTopGb") ? std::max(0.0, body["contextTopGb"].num(0)) : engine.contextTopGb;
             bool contextIndexRam = body.has("contextIndex") ? body["contextIndex"].str("vram") == "ram" : engine.contextIndexRam;
             bool whole = body.has("ramWhole") ? body["ramWhole"].truthy(false) : engine.ramWhole;
@@ -2770,10 +2844,11 @@ void handleClient(SOCKET client) {
             if(seeingGpu < -1 || seeingGpu >= (int)engine.gpus.size()) seeingGpu = -1;
             gpusMoved = pickedGpu != engine.mainGpu || helping != engine.secondGpu || helperPick != engine.helperGpu || helperRoom != engine.helperGb || helperAhead != engine.helperFirst || frontCap != engine.frontCap || drafts != engine.draftLength || source != engine.draftSource || reach != engine.copyReach || plan != engine.cpuPlan || share != engine.warmShare
                 || sure != engine.draftSure || guessing != engine.speculate || skipping != engine.fastRouting || reading != engine.foresee || seeing != engine.vision || seeingGpu != engine.visionGpu || pinning != engine.pinShare || pinSize != engine.pinGb || whole != engine.ramWhole
-                || contextVram != engine.contextVram || contextRam != engine.contextRam || contextTop != engine.contextTopGb || contextIndexRam != engine.contextIndexRam;
+                || contextBits != engine.contextBits || contextVram != engine.contextVram || contextRam != engine.contextRam || contextTop != engine.contextTopGb || contextIndexRam != engine.contextIndexRam;
             engine.contextVram = contextVram;
             engine.contextRam = contextRam;
             engine.contextTopGb = contextTop;
+            engine.contextBits = contextBits;
             engine.contextIndexRam = contextIndexRam;
             engine.ramWhole = whole;
             engine.pinShare = pinning;

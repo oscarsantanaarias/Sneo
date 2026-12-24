@@ -47,6 +47,8 @@ export const startModel = async () => {
 
       for(const notice of reply.notices || []) send(notice);
 
+      if(reply.reasoning) send({choices: [{index: 0, delta: {reasoning_content: reply.reasoning}}]});
+
       for(let i = 0; i < text.length; i += 40){
         send({choices: [{index: 0, delta: {content: text.slice(i, i + 40)}}]});
       }

@@ -104,6 +104,10 @@ const normalizeToolArgs = (name, rawArgs, projectRoot) => {
     args[key] = args.path;
   }
 
+  if(name === 'create_folder' && !args.folder){
+    args.folder = args.folder_name || args.folderName || args.name || args.directory || args.dir;
+  }
+
   if(key && typeof args[key] === 'string' && path.isAbsolute(args[key]) && projectRoot){
     const root = path.resolve(projectRoot);
     const candidate = path.resolve(args[key]);
@@ -378,8 +382,11 @@ export const parseDirectIntent = (text, project) => {
     || source.match(/\b(?:make|crea)\s+(?:a\s+|una\s+)?(?:folder|carpeta)\s+(?:name|called|llamada)\s+[`"']?([^\s`"']+)[`"']?/i)
     || source.match(/\b(?:there\s+)?(?:make|create|crea)\s+(?:a\s+|una\s+)?(?:folder|carpeta)\s+(?:name|called)?\s*[`"']?([^\s`"']+)[`"']?/i);
 
-  if(folderMatch){
-    return {tool: 'create_folder', args: {project: cleanProject, folder: folderMatch[1]}};
+  // el signo del final es de la frase, no del nombre: "crea una carpeta llamada fotos?"
+  const folderName = folderMatch?.[1].replace(/[?!.,;:]+$/, '');
+
+  if(folderName){
+    return {tool: 'create_folder', args: {project: cleanProject, folder: folderName}};
   }
 
   const readMatch = source.match(/\b(?:read|show|open|lee|muestra|abre)\s+(?:the\s+|el\s+)?(?:file\s+|archivo\s+)?[`"']?([^\s`"']+\.[a-z0-9]+)[`"']?/i);
@@ -1896,7 +1903,7 @@ Do not delete files unless the user clearly asks.
 
     if(directIntent && toolResults.length === 0){
       const callArgs = normalizeToolArgs(directIntent.tool, directIntent.args, projectRoot);
-      const used = await useTool(directIntent.tool, callArgs, `Check that ${directIntent.tool} is listening on the configured port, or try another command.`);
+      const used = await useTool(directIntent.tool, callArgs, 'Fix the arguments and retry.');
       messages.push({role: 'assistant', content: ''});
       messages.push({role: 'user', content: `Tool ${directIntent.tool} result:\n${used.shown}\n\n${used.result?.error ? 'The tool failed. Fix the arguments and retry, use another tool, or tell the user plainly what failed.' : 'Now answer only from this result, or use another tool if verification is needed.'}`});
       continue;
@@ -1949,6 +1956,16 @@ Do not delete files unless the user clearly asks.
 
     if(run.usage.rounds > roundsBefore && run.usage.lastPromptExact && run.usage.lastPromptTokens > 0){
       ratio = calibrateRatio(ratio, sentChars, run.usage.lastPromptTokens);
+    }
+
+    // pidio la herramienta al final de lo que pensaba y no contesto nada: se hace igual, no se queda como texto
+    const thoughtCall = !reply.tool_calls?.length && !String(reply.content || '').trim()
+      ? /<tool_call>(?:(?!<tool_call>)[\s\S])*<\/tool_call>\s*$/.exec(reply.reasoning || '')
+      : null;
+
+    if(thoughtCall){
+      reply.content = thoughtCall[0].trim();
+      reply.reasoning = reply.reasoning.slice(0, thoughtCall.index);
     }
 
     if(reply.reasoning?.trim() && !thoughts.includes(reply.reasoning.trim())){

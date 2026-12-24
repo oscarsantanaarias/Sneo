@@ -739,7 +739,7 @@ function App(){
   const [pickedFile, setPickedFile] = useState('');
   const [fileBusy, setFileBusy] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
-  const [memoryPlan, setMemoryPlan] = useState({self: '', screen: -1, slots: [], vramTotal: 0, ramTotal: 0, vram: 0, ram: 0, savedVram: 0, savedRam: 0, gpus: [], mainGpu: -1, savedMainGpu: -1, secondGpu: true, savedSecondGpu: true, helperGpu: -1, savedHelperGpu: -1, helperGb: 0, savedHelperGb: 0, helperFirst: false, savedHelperFirst: false, drafts: 3, savedDrafts: 3, draftSure: 0.6, savedDraftSure: 0.6, draftSource: 'auto', savedDraftSource: 'auto', copyReach: 8, savedCopyReach: 8, cpuUse: 'full', savedCpuUse: 'full', contextVram: -1, savedContextVram: -1, contextRam: -1, savedContextRam: -1, contextTopGb: 0, savedContextTopGb: 0, contextIndex: 'vram', savedContextIndex: 'vram', holdRam: true, savedHoldRam: true, pinShare: 50, savedPinShare: 50, pinGb: 0, savedPinGb: 0, vision: false, savedVision: false, visionGpu: -1, savedVisionGpu: -1, visionReady: false, visionProblem: ''});
+  const [memoryPlan, setMemoryPlan] = useState({self: '', screen: -1, slots: [], vramTotal: 0, ramTotal: 0, vram: 0, ram: 0, savedVram: 0, savedRam: 0, gpus: [], mainGpu: -1, savedMainGpu: -1, secondGpu: true, savedSecondGpu: true, helperGpu: -1, savedHelperGpu: -1, helperGb: 0, savedHelperGb: 0, helperFirst: false, savedHelperFirst: false, drafts: 3, savedDrafts: 3, draftSure: 0.6, savedDraftSure: 0.6, sampling: {}, savedSampling: {}, draftSource: 'auto', savedDraftSource: 'auto', copyReach: 8, savedCopyReach: 8, cpuUse: 'full', savedCpuUse: 'full', contextVram: -1, savedContextVram: -1, contextRam: -1, savedContextRam: -1, contextTopGb: 0, savedContextTopGb: 0, contextIndex: 'vram', savedContextIndex: 'vram', holdRam: true, savedHoldRam: true, pinShare: 50, savedPinShare: 50, pinGb: 0, savedPinGb: 0, vision: false, savedVision: false, visionGpu: -1, savedVisionGpu: -1, visionReady: false, visionProblem: ''});
   const [recipeBusy, setRecipeBusy] = useState('');
   const [recipePlan, setRecipePlan] = useState(null);
   const [modelDrive, setModelDrive] = useState('');
@@ -1196,6 +1196,7 @@ function App(){
       const helperGb = Number(res.helperGb || 0);
       const helperFirst = res.helperFirst === true;
       const draftSure = Number(res.draftSure ?? 0.6);
+      const sampling = Object.fromEntries(['temperature', 'topP', 'topK', 'minP'].map(name => [name, Number(res[name] ?? -1)]));
       const drafts = res.speculate === false ? 0 : Number(res.draftLength || 3);
       const draftSource = res.draftSource === 'sneo' || res.draftSource === 'model' ? res.draftSource : 'auto';
       const copyReach = Number(res.copyReach ?? 8);
@@ -1212,7 +1213,7 @@ function App(){
       const visionGpu = Number(res.visionGpu ?? -1);
       const maxContext = Number(res.model?.contextLength || 0);
       setModelDrive(String(stats.drive || ''));
-      setMemoryPlan({self: res.self || '', screen: Number(res.selfScreen ?? -1), slots, vramTotal, ramTotal, vram, ram, savedVram: vram, savedRam: ram, gpus, mainGpu, savedMainGpu: mainGpu, secondGpu, savedSecondGpu: secondGpu, helperGpu, savedHelperGpu: helperGpu, helperGb, savedHelperGb: helperGb, helperFirst, savedHelperFirst: helperFirst, drafts, savedDrafts: drafts, draftSure, savedDraftSure: draftSure, draftSource, savedDraftSource: draftSource, copyReach, savedCopyReach: copyReach, cpuUse, savedCpuUse: cpuUse, contextVram, savedContextVram: contextVram, contextRam, savedContextRam: contextRam, contextTopGb, savedContextTopGb: contextTopGb, contextIndex, savedContextIndex: contextIndex, holdRam, savedHoldRam: holdRam, ramWhole, savedRamWhole: ramWhole, pinShare, savedPinShare: pinShare, pinGb, savedPinGb: pinGb, vision, savedVision: vision, visionGpu, savedVisionGpu: visionGpu, visionReady: res.visionReady === true, visionProblem: String(res.visionProblem || ''), maxContext});
+      setMemoryPlan({self: res.self || '', screen: Number(res.selfScreen ?? -1), slots, vramTotal, ramTotal, vram, ram, savedVram: vram, savedRam: ram, gpus, mainGpu, savedMainGpu: mainGpu, secondGpu, savedSecondGpu: secondGpu, helperGpu, savedHelperGpu: helperGpu, helperGb, savedHelperGb: helperGb, helperFirst, savedHelperFirst: helperFirst, drafts, savedDrafts: drafts, draftSure, savedDraftSure: draftSure, sampling, savedSampling: sampling, draftSource, savedDraftSource: draftSource, copyReach, savedCopyReach: copyReach, cpuUse, savedCpuUse: cpuUse, contextVram, savedContextVram: contextVram, contextRam, savedContextRam: contextRam, contextTopGb, savedContextTopGb: contextTopGb, contextIndex, savedContextIndex: contextIndex, holdRam, savedHoldRam: holdRam, ramWhole, savedRamWhole: ramWhole, pinShare, savedPinShare: pinShare, pinGb, savedPinGb: pinGb, vision, savedVision: vision, visionGpu, savedVisionGpu: visionGpu, visionReady: res.visionReady === true, visionProblem: String(res.visionProblem || ''), maxContext});
     } catch(e) {
       setSavedContext(0);
     }
@@ -1244,6 +1245,9 @@ function App(){
     }
     const sureMoved = memoryPlan.draftSure !== memoryPlan.savedDraftSure;
     if(sureMoved) body.draftSure = memoryPlan.draftSure;
+    for(const [name, value] of Object.entries(memoryPlan.sampling)){
+      if(value !== memoryPlan.savedSampling[name]) body[name] = value;
+    }
     const draftSourceMoved = memoryPlan.draftSource !== memoryPlan.savedDraftSource;
     if(draftSourceMoved){
       body.draftSource = memoryPlan.draftSource;
@@ -1298,6 +1302,7 @@ function App(){
       if(gpusMoved) setMemoryPlan(prev => ({...prev, savedMainGpu: prev.mainGpu, savedSecondGpu: prev.secondGpu, savedHelperGpu: prev.helperGpu, savedHelperGb: prev.helperGb, savedHelperFirst: prev.helperFirst}));
       if(draftsMoved) setMemoryPlan(prev => ({...prev, savedDrafts: prev.drafts}));
       if(sureMoved) setMemoryPlan(prev => ({...prev, savedDraftSure: prev.draftSure}));
+      setMemoryPlan(prev => ({...prev, savedSampling: prev.sampling}));
       if(draftSourceMoved) setMemoryPlan(prev => ({...prev, savedDraftSource: prev.draftSource}));
       if(copyMoved) setMemoryPlan(prev => ({...prev, savedCopyReach: prev.copyReach}));
       if(cpuMoved) setMemoryPlan(prev => ({...prev, savedCpuUse: prev.cpuUse}));
@@ -4304,6 +4309,30 @@ function App(){
                       <span className="memory-unit">{Math.round(memoryPlan.draftSure * 100)}%</span>
                     </div>
                     <em className="field-help">{tr('Lower values let the draft propose more tokens. The main model still checks each one. Saving reloads the model.')}</em>
+                  </div>
+                  <div className="field">
+                    <span className="field-label">{tr('Default sampling')}</span>
+                    <div className="field-inline">
+                      {[
+                        {name: 'temperature', label: 'temp', top: 2, step: 0.05},
+                        {name: 'topP', label: 'top p', top: 1, step: 0.01},
+                        {name: 'topK', label: 'top k', top: 1000, step: 1},
+                        {name: 'minP', label: 'min p', top: 1, step: 0.01}
+                      ].map(item => (
+                        <input key={item.name} type="number" min="0" max={item.top} step={item.step}
+                          aria-label={item.label}
+                          title={item.label}
+                          placeholder={item.label}
+                          value={memoryPlan.sampling[item.name] >= 0 ? memoryPlan.sampling[item.name] : ''}
+                          disabled={!memoryPlan.self}
+                          onChange={e => {
+                            const value = e.target.value === '' ? -1 : Math.min(item.top, Math.max(0, Number(e.target.value)));
+                            setMemoryPlan(prev => ({...prev, sampling: {...prev.sampling, [item.name]: value}}));
+                          }}
+                        />
+                      ))}
+                    </div>
+                    <em className="field-help">{tr('In order: temperature, top p, top k and min p. Used when a program that connects to Sneo does not send its own. Empty keeps what the model recommends. Saving does not reload the model.')}</em>
                   </div>
                   <div className="field">
                     <span className="field-label">{tr('Acceleration source')}</span>

@@ -371,7 +371,8 @@ const programBlocked = async () => {
 };
 
 export const firewallOpen = async (port) => {
-  if(process.platform !== 'win32'){
+  // si solo escucha en esta pc no hay nada que abrir, asi tampoco sale la ventana de permiso
+  if(process.platform !== 'win32' || process.env.SNEO_PHONE_HOST === '127.0.0.1'){
     return true;
   }
 

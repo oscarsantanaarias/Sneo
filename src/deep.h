@@ -504,7 +504,22 @@ struct DeepRun : NemoRun {
         uint64_t cells = 0, marks = 0, past = 0;   // solo en las capas que resumen
         int ratio = 0, source = -1;
         const TensorInfo *gateHome = nullptr;
+        bool loose = false;    // su ram no es de la que la tarjeta lee sola
+        void forget(int e) {
+            if(homeOf[e] >= 0) lives[homeOf[e]] = -1;
+            homeOf[e] = -1;
+        }
     };
+    // un experto esta en la tarjeta o en la ram, no en los dos. Quedan unos lugares libres para los que bajan
+    static constexpr int LAPS = 4;
+    int gaps = 0;
+    // los que van bajando: la tarjeta los deja en porch y de ahi pasan a su lugar
+    struct Fall { char* to; const char* from; uint64_t bytes; };
+    static constexpr int PORCH = 32;
+    std::vector<Fall> falling;
+    char* porch = nullptr;
+    uint64_t porchStep = 0;
+    void* half[2] = {};
     std::vector<Block> blocks;
     uint64_t ring = 0, ringBytes = 0;
     uint64_t coefA, coefF, told, qr, raw, rawNote, plain, look, low, fused, wide1, wide2, scoresAll, tops, cand, open, freq[2];
@@ -579,11 +594,17 @@ struct DeepRun : NemoRun {
 
 // saca un experto del archivo: puerta, valor y bajada seguidos
 inline void deepFetch(const std::vector<MappedFile>& maps,const DeepRun::Block& L,int e,char* to){
+    struct Bell{HANDLE h=CreateEventA(nullptr,TRUE,FALSE,nullptr);~Bell(){CloseHandle(h);}};
+    thread_local Bell bell;
     for(const TensorInfo* t : {L.gateHome,L.upHome,L.downHome}){
-        const uint64_t each=t->bytes/DeepRun::MANY;
-        const uint8_t* from=maps[t->file].base+t->offset+e*each;
-        memcpy(to,from,each);
-        VirtualUnlock((LPVOID)from,(SIZE_T)each);
+        const uint64_t each=t->bytes/DeepRun::MANY,from=t->offset+e*each;
+        OVERLAPPED at={};
+        at.Offset=(DWORD)from;
+        at.OffsetHigh=(DWORD)(from>>32);
+        at.hEvent=bell.h;
+        DWORD got=0;
+        bool ok=ReadFile(maps[t->file].file,to,(DWORD)each,nullptr,&at) || GetLastError()==ERROR_IO_PENDING;
+        if(!ok || !GetOverlappedResult(maps[t->file].file,&at,&got,TRUE) || got!=each) memcpy(to,maps[t->file].base+from,each);
         to+=each;
     }
 }
@@ -668,7 +689,7 @@ inline bool GpuModel::loadDeep(int threads){
     }
     for(const std::string& path : file.paths){
         MappedFile mapped;
-        mapped.file=CreateFileA(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+        mapped.file=CreateFileA(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr);
         if(mapped.file!=INVALID_HANDLE_VALUE) mapped.mapping=CreateFileMappingA(mapped.file,nullptr,PAGE_READONLY,0,0,nullptr);
         if(mapped.mapping) mapped.base=(const uint8_t*)MapViewOfFile(mapped.mapping,FILE_MAP_READ,0,0,0);
         maps.push_back(mapped);
@@ -890,8 +911,9 @@ inline bool GpuModel::loadDeep(int threads){
     uint64_t ramRoom=memory.ullAvailPhys>(6ULL<<30)?memory.ullAvailPhys-(6ULL<<30):0;
     if(hostBudget) ramRoom=std::min<uint64_t>(ramRoom,hostBudget>(3ULL<<30)?hostBudget-(3ULL<<30):0);
     if(const char* gb=std::getenv("SNEO_TEST_RAM_GB")) ramRoom=std::min<uint64_t>(ramRoom,(uint64_t)(std::atof(gb)*1073741824));
-    const int keep=(int)std::min<uint64_t>(MANY,ramRoom/each);
-    if(keep<48){
+    run.gaps=std::clamp(run.slotCount/16,1,8)*DeepRun::LAPS;
+    const int keep=(int)std::min<uint64_t>(MANY-std::min(MANY,run.slotCount)+run.gaps,ramRoom/each),disk=MANY-run.slotCount-(keep-run.gaps);
+    if(keep<std::min(48,MANY-run.slotCount+run.gaps)){
         problem="DeepSeek needs more free memory: "+std::to_string(ramRoom>>30)+" GB can be used and at least "+std::to_string((48*each>>30)+1)+" GB are needed. Close other programs";
         return false;
     }
@@ -923,6 +945,7 @@ inline bool GpuModel::loadDeep(int threads){
         std::iota(order.begin(),order.end(),0);
         std::stable_sort(order.begin(),order.end(),[&](int a,int b){return run.heat[i*512+a]>run.heat[i*512+b];});
         if(held+one*keep<=pinRoom) L.ram=pin(one*keep);
+        L.loose=!L.ram;
         if(!L.ram){
             run.loose.emplace_back(new(std::nothrow) char[one*keep]);
             L.ram=run.loose.back().get();
@@ -932,41 +955,69 @@ inline bool GpuModel::loadDeep(int threads){
             return false;
         }
         held+=one*keep;
-        L.lives.assign(order.begin(),order.begin()+keep);
+        // primero los de la tarjeta, que se leen por tandas en los mismos lugares
+        L.lives=order;
         double sum=1;
         for(int e=0;e<MANY;e++) sum+=run.heat[i*512+e];
         for(int e=0;e<MANY;e++) L.score[e]=float(run.heat[i*512+e]/sum*6*NemoRun::LIFE);
-        for(int h=0;h<keep;h++){
-            L.homeOf[L.lives[h]]=h;
-            wanted.push_back({i,h});
+    }
+    auto readAll=[&]{
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> readers;
+        for(int n=0;n<12;n++) readers.emplace_back([&]{
+            for(size_t at;(at=next++)<wanted.size() && !stopLoading;){
+                DeepRun::Block& L=run.blocks[wanted[at].first];
+                int e=wanted[at].second;
+                deepFetch(maps,L,e,L.find(e));
+            }
+        });
+        for(auto& r : readers) r.join();
+        wanted.clear();
+    };
+    for(int from=0;from<run.slotCount && !stopLoading;from+=keep){
+        const int to=std::min(run.slotCount,from+keep);
+        for(int i=0;i<40;i++) for(int s=from;s<to;s++){
+            DeepRun::Block& L=run.blocks[i];
+            L.homeOf[L.lives[s]]=s-from;
+            wanted.push_back({i,L.lives[s]});
+        }
+        readAll();
+        for(auto& L : run.blocks) for(int s=from;s<to;s++){
+            const uint64_t one=L.upBytes+L.downBytes;
+            const int e=L.lives[s];
+            if(cu.copyUp(L.slots+s*one,L.find(e),one)) {problem="expert copy";return false;}
+            L.homeOf[e]=-1;
+            L.slotOf[e]=s;
+            L.owner[s]=e;
         }
     }
-    std::atomic<size_t> next{0};
-    std::vector<std::thread> readers;
-    for(int n=0;n<6;n++) readers.emplace_back([&]{
-        for(size_t at;(at=next++)<wanted.size() && !stopLoading;){
-            DeepRun::Block& L=run.blocks[wanted[at].first];
-            int e=L.lives[wanted[at].second];
-            deepFetch(maps,L,e,L.find(e));
+    for(int i=0;i<40;i++){
+        DeepRun::Block& L=run.blocks[i];
+        std::vector<int> order=L.lives;
+        L.lives.assign(keep,-1);
+        for(int h=0;h<keep-run.gaps && run.slotCount+h<MANY;h++){
+            int e=order[run.slotCount+h];
+            L.lives[h]=e;
+            L.homeOf[e]=h;
+            wanted.push_back({i,e});
         }
-    });
-    for(auto& r : readers) r.join();
+    }
+    readAll();
     if(stopLoading) return false;
-    for(auto& L : run.blocks) for(int s=0;s<std::min(run.slotCount,keep);s++){
-        const uint64_t one=L.upBytes+L.downBytes;
-        if(cu.copyUp(L.slots+s*one,L.find(L.lives[s]),one)) break;
-        L.slotOf[L.lives[s]]=s;
-        L.owner[s]=L.lives[s];
-    }
     warmPinnedBytes=held;
     uint64_t most=0;
     for(auto& L : run.blocks) most=std::max(most,L.upBytes+L.downBytes);
-    if(keep<MANY) run.landing=pin(most*NemoRun::LAND*2);
-    run.wide=wide && (run.landing || keep==MANY);
+    run.landing=pin(most*NemoRun::LAND*2);
+    if(!(run.porch=pin((run.porchStep=most)*DeepRun::PORCH))){
+        problem="Insufficient memory for the DeepSeek experts";
+        return false;
+    }
+    run.wide=wide && run.landing;
+    for(void*& e : run.half) if(queue.eventCreate(&e,0)) run.wide=false;
     for(int i=0;i<NemoRun::SETS;i++) if(queue.eventCreate(&run.moved[i],0) || queue.eventCreate(&run.freed[i],0)) run.wide=false;
     if(queue.eventCreate(&run.cleared,0)) run.wide=false;
     std::cout<<"deep: "<<run.slotCount<<" of 384 experts per layer on the card, "<<(held>>20)<<" MB of experts in ram, reads "<<(run.wide?run.batch:NemoRun::SMALL)<<" tokens at a time";
-    if(keep<MANY) std::cout<<", "<<MANY-keep<<" per layer stay on the disk";
+    if(disk>0) std::cout<<", "<<disk<<" per layer stay on the disk";
     std::cout<<std::endl;
     ready=true;
     return true;
@@ -977,6 +1028,7 @@ inline void GpuModel::deepClose(){
     for(auto& g : deepRun->graphs) if(g.second) cudaQueue().execDestroy(g.second);
     for(auto& c : deepRun->clocks) for(void* e : {c.first,c.second}) cudaQueue().eventDestroy(e);
     for(int i=0;i<NemoRun::SETS;i++) for(void* e : {deepRun->moved[i],deepRun->freed[i]}) if(e) cudaQueue().eventDestroy(e);
+    for(void* e : deepRun->half) if(e) cudaQueue().eventDestroy(e);
     if(deepRun->cleared) cudaQueue().eventDestroy(deepRun->cleared);
     MappedFile& m=deepRun->bookMap;
     if(m.base) UnmapViewOfFile(m.base);
@@ -1255,10 +1307,39 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
             run.waitMs+=since(began);
             for(int k=0;k<n*USED;k++) if(wanted[k]>=MANY) broken="routing";
         };
-        auto call=[&](const DeepRun::Block& L,const std::vector<int>& all){
-            std::vector<WIN32_MEMORY_RANGE_ENTRY> parts;
-            for(int e : all) for(const TensorInfo* t : {L.gateHome,L.upHome,L.downHome}) parts.push_back({(PVOID)(maps[t->file].base+t->offset+e*(t->bytes/MANY)),(SIZE_T)(t->bytes/MANY)});
-            if(!parts.empty()) PrefetchVirtualMemory(GetCurrentProcess(),parts.size(),parts.data(),0);
+        auto settle=[&]{
+            if(run.falling.empty()) return;
+            queue.streamSync(copyStream);
+            pool.run((int)run.falling.size(),[&](int k){
+                const DeepRun::Fall& f=run.falling[k];
+                if(f.from) memcpy(f.to,f.from,f.bytes);
+            });
+            run.falling.clear();
+        };
+        // el lugar de un experto en la ram, ya con sus datos puestos
+        auto homeFor=[&](const DeepRun::Block& L,int e){
+            char* home=L.find(e);
+            for(auto& f : run.falling) if(f.to==home){settle();break;}
+            return home;
+        };
+        // el que deja la tarjeta baja a un lugar libre de la ram, si no hay queda solo en el disco
+        auto leave=[&](DeepRun::Block& L,int slot){
+            const int e=L.owner[slot];
+            if(e<0) return;
+            L.slotOf[e]=-1;
+            L.owner[slot]=-1;
+            if(L.homeOf[e]>=0) return;
+            for(int h=0;h<(int)L.lives.size();h++) if(L.lives[h]<0){
+                L.lives[h]=e;
+                L.homeOf[e]=h;
+                const uint64_t one=L.upBytes+L.downBytes;
+                char* home=homeFor(L,e);
+                if(run.falling.size()==DeepRun::PORCH) settle();
+                char* step=L.loose?run.porch+run.falling.size()*(run.porchStep):home;
+                if(queue.copyDown(step,L.slots+slot*one,one,copyStream)) broken="expert copy";
+                run.falling.push_back({home,L.loose?step:nullptr,one});
+                return;
+            }
         };
         auto lead=[&](int i){
             DeepRun::Block& L=run.blocks[i];
@@ -1271,7 +1352,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
             L.age(n);
             for(int e=0;e<MANY;e++) if(asked[e]){
                 (L.slotOf[e]>=0?order:late).push_back(e);
-                if(L.slotOf[e]<0 && !L.find(e)) away.push_back(e);
+                if(L.slotOf[e]<0 && (L.loose || !L.find(e))) away.push_back(e);
                 run.count(i,e,asked[e]);
                 L.score[e]+=asked[e]*std::min(1.f,NemoRun::LIFE/float(n));
             }
@@ -1282,7 +1363,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
             std::vector<int> ring(run.slotCount);
             std::iota(ring.begin(),ring.end(),0);
             std::sort(ring.begin(),ring.end(),[&](int a,int b){return L.used[a]!=L.used[b]?L.used[a]<L.used[b]:a<b;});
-            ring.resize(std::min<size_t>(team*NemoRun::SETS,late.size()));
+            ring.resize(std::min<size_t>(team*DeepRun::LAPS,late.size()));
             std::vector<char> leaves(run.slotCount);
             for(int slot : ring) leaves[slot]=1;
             std::stable_partition(order.begin(),order.end(),[&](int e){return leaves[L.slotOf[e]]!=0;});
@@ -1303,7 +1384,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
             for(int e : late){
                 if(crews.size()==1 || (int)crews.back().bring.size()==team) crews.push_back({tileCount,0,{}});
                 Crew& c=crews.back();
-                int slot=ring[(crews.size()-2)%NemoRun::SETS*team+c.bring.size()];
+                int slot=ring[(crews.size()-2)%DeepRun::LAPS*team+c.bring.size()];
                 c.bring.push_back({e,slot});
                 add(e,slot);
             }
@@ -1324,24 +1405,32 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                     go("nemoWide"+std::to_string(L.downType),H/128,many,256,1,Task{L.upBytes,L.downBytes/H,run.fused,list,rowsAt,homesAt,run.parts,H,FF,5,n,jobs},tables);
                 }
             };
-            call(L,away);
-            // los del disco llegan en el orden en que suben, de a muchos para que trabajen todos los hilos
+            settle();
+            // los del disco y los de la ram suelta llegan en el orden en que suben, de a muchos para que trabajen todos los hilos
             int landed=0,taken=0;
             auto pick=[&]{
                 if(taken==landed){
-                    queue.streamSync(copyStream);
+                    // la mitad que se va a llenar ya tiene que haber subido
+                    const int side=landed/NemoRun::LAND&1;
+                    if(landed) queue.eventRecord(run.half[side^1],copyStream);
+                    if(landed>=NemoRun::LAND*2) queue.eventSync(run.half[side]);
                     int many=std::min<int>(NemoRun::LAND,(int)away.size()-landed);
-                    pool.run(many,[&](int k){deepFetch(maps,L,away[landed+k],run.landing+(landed+k)%(NemoRun::LAND*2)*one);});
+                    pool.run(many,[&](int k){
+                        const int e=away[landed+k];
+                        char* to=run.landing+(landed+k)%(NemoRun::LAND*2)*one;
+                        if(const char* home=L.find(e)) memcpy(to,home,one);
+                        else deepFetch(maps,L,e,to);
+                    });
                     landed+=many;
                 }
                 return run.landing+taken++%(NemoRun::LAND*2)*one;
             };
             auto bring=[&](int c){
-                int set=(c-1)%NemoRun::SETS;
-                queue.streamWait(copyStream,c>NemoRun::SETS?run.freed[set]:run.cleared,0);
+                int set=(c-1)%DeepRun::LAPS;
+                queue.streamWait(copyStream,c>DeepRun::LAPS?run.freed[set]:run.cleared,0);
                 for(auto& b : crews[c].bring){
-                    const char* home=L.find(b.first);
-                    if(L.owner[b.second]>=0) L.slotOf[L.owner[b.second]]=-1;
+                    const char* home=L.loose?nullptr:L.find(b.first);
+                    leave(L,b.second);
                     L.owner[b.second]=b.first;
                     L.slotOf[b.first]=b.second;
                     if(queue.copyUp(L.slots+b.second*one,home?home:pick(),one,copyStream)) broken="expert copy";
@@ -1352,15 +1441,24 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
             work(crews[0]);
             queue.eventRecord(run.cleared,stream);
             queue.query(stream);
-            for(int c=1;c<(int)crews.size() && c<=NemoRun::SETS;c++) bring(c);
+            for(int c=1;c<(int)crews.size() && c<=DeepRun::LAPS;c++) bring(c);
             for(int c=1;c<(int)crews.size();c++){
-                queue.streamWait(stream,run.moved[(c-1)%NemoRun::SETS],0);
+                queue.streamWait(stream,run.moved[(c-1)%DeepRun::LAPS],0);
                 work(crews[c]);
-                queue.eventRecord(run.freed[(c-1)%NemoRun::SETS],stream);
+                queue.eventRecord(run.freed[(c-1)%DeepRun::LAPS],stream);
                 queue.query(stream);
-                if(c+NemoRun::SETS<(int)crews.size()) bring(c+NemoRun::SETS);
+                if(c+DeepRun::LAPS<(int)crews.size()) bring(c+DeepRun::LAPS);
             }
             for(int slot=0;slot<run.slotCount;slot++) if(L.owner[slot]>=0 && asked[L.owner[slot]]) L.used[slot]=run.clock+asked[L.owner[slot]];
+            // los que se quedaron arriba dejan su lugar de la ram, y si faltan libres salen los que menos piden
+            for(int e : L.owner) if(e>=0) L.forget(e);
+            int open=(int)std::count(L.lives.begin(),L.lives.end(),-1);
+            for(;open<run.gaps;open++){
+                int low=-1;
+                for(int e : L.lives) if(e>=0 && (low<0 || L.score[e]<L.score[low])) low=e;
+                if(low<0) break;
+                L.forget(low);
+            }
         };
         for(int i=0;ample && i<=40 && broken.empty();i++){
             pieces([&]{
@@ -1389,6 +1487,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
         }
         if(ample) run.clock+=n+1;
         // cada tramo va desde los expertos de una capa hasta que la siguiente decide los suyos
+        settle();
         for(int i=ample?41:0;i<=40 && broken.empty();i++){
             play([&]{
                 if(!i) enter();
@@ -1422,16 +1521,16 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
             Job* jobs=(Job*)run.jobsHost+i*n*USED;
             const uint64_t one=L.upBytes+L.downBytes;
             // el que solo esta en el disco se queda en la ram en lugar del que menos piden
-            if((int)L.lives.size()<MANY){
+            {
                 std::vector<char> asked(MANY);
                 std::vector<int> missing,quiet;
                 for(int k=0;k<n*USED;k++) asked[wanted[k]]=1;
                 for(int e=0;e<MANY;e++) if(asked[e] && L.slotOf[e]<0 && !L.find(e)) missing.push_back(e);
                 if(!missing.empty()){
-                    call(L,missing);
-                    for(int h=0;h<(int)L.lives.size();h++) if(!asked[L.lives[h]]) quiet.push_back(h);
+                    for(int h=0;h<(int)L.lives.size();h++) if(L.lives[h]>=0 && !asked[L.lives[h]]) quiet.push_back(h);
                     int swaps=(int)std::min(missing.size(),quiet.size());
                     std::partial_sort(quiet.begin(),quiet.begin()+swaps,quiet.end(),[&](int a,int b){return L.score[L.lives[a]]<L.score[L.lives[b]];});
+                    settle();
                     queue.streamSync(copyStream);
                     for(int k=0;k<swaps;k++){
                         L.homeOf[L.lives[quiet[k]]]=-1;
@@ -1450,7 +1549,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                 for(;done<n*USED;done++){
                     int e=wanted[done],slot=L.slotOf[e];
                     int weak=slot<0?L.weakest(run.clock):-1;
-                    const char* home=slot<0?L.find(e):nullptr;
+                    const char* home=slot<0?homeFor(L,e):nullptr;
                     if(home && share && (weak<0 || (L.owner[weak]>=0 && L.score[e]<=L.score[L.owner[weak]]+1))){
                         run.away.push_back({(const uint8_t*)home,&L,done/USED,run.handsHost+(size_t)done*H});
                         jobs[done]={0,0,done/USED,done};
@@ -1458,11 +1557,14 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                     }
                     if(slot<0){
                         if((slot=weak)<0) break;
-                        if(L.owner[slot]>=0) L.slotOf[L.owner[slot]]=-1;
+                        leave(L,slot);
                         L.owner[slot]=e;
                         L.slotOf[e]=slot;
-                        if(home) queue.copyUp(L.slots+slot*one,home,one,copyStream);
-                        else{
+                        if(home){
+                            queue.copyUp(L.slots+slot*one,home,one,copyStream);
+                            L.forget(e);
+                        }else{
+                            queue.streamSync(copyStream);
                             std::vector<char> made(one);
                             deepFetch(maps,L,e,made.data());
                             cudaLink().copyUp(L.slots+slot*one,made.data(),one);

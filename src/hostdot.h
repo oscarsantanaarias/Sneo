@@ -321,11 +321,26 @@ inline void groupCodes(const uint8_t* block, int g, float base, __m256i& mag, __
 
 // avx-vnni de las intel desde la 12a generacion multiplica bytes y suma de a cuatro en una instruccion
 // sin vnni van maddubs y madd que dan lo mismo porque los productos de estos pesos no llenan los 16 bits intermedios
+#ifdef _WIN32
+// hay equipos donde windows no la anuncia aunque el procesador la tenga, asi que se prueba con una cuenta
+inline bool vnniWorks() {
+    __try {
+        volatile int two = 2;
+        __m256i sum = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), _mm256_set1_epi8((char)two), _mm256_set1_epi8((char)-two));
+        return _mm256_movemask_epi8(_mm256_cmpeq_epi32(sum, _mm256_set1_epi32(-16))) == -1;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+#else
+inline bool vnniWorks() { return false; }
+#endif
+
 inline bool hostVnni() {
     static const bool found = []{
         int info[4] = {};
         __cpuidex(info, 7, 1);
-        return (info[0] & (1 << 4)) != 0;
+        return (info[0] & (1 << 4)) != 0 || vnniWorks();
     }();
     return found;
 }

@@ -68,7 +68,7 @@ router.get('/pool', async (req, res) => {
 });
 
 router.post('/pool', async (req, res) => {
-  const {slots, context, mainGpu, secondGpu, helperGpu, helperGb, helperFirst, frontLayers, draftLength, draftSure, draftSource, speculate, copyReach, cpuPlan, cpuUse, contextVram, contextRam, contextTopGb, contextIndex, warmShare, holdRam, ramWhole, pinShare, pinGb, vision, visionGpu} = req.body ?? {};
+  const {slots, context, mainGpu, secondGpu, helperGpu, helperGb, helperFirst, frontLayers, draftLength, draftSure, draftSource, speculate, copyReach, cpuPlan, cpuUse, contextVram, contextRam, contextTopGb, contextIndex, warmShare, holdRam, ramWhole, pinShare, pinGb, vision, visionGpu, temperature, topP, topK, minP} = req.body ?? {};
 
   if(slots !== undefined && !Array.isArray(slots)){
     return res.status(400).json({message: 'slots must be a list'});
@@ -143,6 +143,11 @@ router.post('/pool', async (req, res) => {
 
   if(Number.isFinite(contextTopGb) && contextTopGb >= 0 && contextTopGb <= 4096){
     body.contextTopGb = contextTopGb;
+  }
+
+  // -1 deja el valor que pide el modelo
+  for(const [name, value, top] of [['temperature', temperature, 2], ['topP', topP, 1], ['topK', topK, 1000], ['minP', minP, 1]]){
+    if(Number.isFinite(value) && (value === -1 || (value >= 0 && value <= top))) body[name] = name === 'topK' ? Math.round(value) : value;
   }
 
   if(['vram', 'ram'].includes(contextIndex)){

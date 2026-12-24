@@ -124,6 +124,8 @@ struct Engine {
     bool vision = false;
     int visionGpu = -1;
     double draftSure = 0.6;
+    // con -1 vale lo que pide el modelo
+    Sampling sampling{-1, -1, -1, -1};
     std::string running = "off";
     std::vector<PoolSlot> slots;
     PoolPlan plan;
@@ -791,10 +793,41 @@ void useCpu(const std::string& use) {
     idleSpinMicros = engine.cpuUse == "saver" ? 100 : 4000;
 }
 
+void readSampling(const Json& from) {
+    auto take = [&](const char* key, double now, double top) {
+        if(!from.has(key)) return now;
+        double value = from[key].num(-1);
+        return value < 0 ? -1.0 : std::min(value, top);
+    };
+    engine.sampling.temperature = take("temperature", engine.sampling.temperature, 2);
+    engine.sampling.topP = take("topP", engine.sampling.topP, 1);
+    engine.sampling.topK = (int)take("topK", engine.sampling.topK, 1000);
+    engine.sampling.minP = take("minP", engine.sampling.minP, 1);
+}
+
+std::string samplingJson() {
+    const Sampling& s = engine.sampling;
+    std::ostringstream out;
+    out << ",\"temperature\":" << s.temperature << ",\"topP\":" << s.topP << ",\"topK\":" << s.topK << ",\"minP\":" << s.minP;
+    return out.str();
+}
+
+Sampling usualSampling() {
+    Sampling usual;
+    if(brain.gpu && brain.gpu->muse) usual.topK = (int)metaWhole(brain.gpu->file, "general.sampling.top_k", 64);
+    std::lock_guard<std::mutex> guard(engine.lock);
+    const Sampling& s = engine.sampling;
+    if(s.temperature >= 0) usual.temperature = s.temperature;
+    if(s.topP >= 0) usual.topP = s.topP;
+    if(s.topK >= 0) usual.topK = s.topK;
+    if(s.minP >= 0) usual.minP = s.minP;
+    return usual;
+}
+
 void savePool() {
     std::ostringstream out;
     out << "{\"backend\":" << quoteJson(engine.backend) << ",\"speculate\":" << (engine.speculate ? "true" : "false") << ",\"draftSource\":" << quoteJson(engine.draftSource) << ",\"fastRouting\":" << (engine.fastRouting ? "true" : "false") << ",\"foresee\":" << (engine.foresee ? "true" : "false") << ",\"mainGpu\":" << engine.mainGpu << ",\"secondGpu\":" << (engine.secondGpu ? "true" : "false") << ",\"helperGpu\":" << engine.helperGpu << ",\"helperGb\":" << engine.helperGb << ",\"helperFirst\":" << (engine.helperFirst ? "true" : "false") << ",\"frontLayers\":" << engine.frontCap << ",\"draftLength\":" << engine.draftLength << ",\"copyReach\":" << engine.copyReach << ",\"cpuPlan\":" << quoteJson(engine.cpuPlan) << ",\"warmShare\":" << engine.warmShare << ",\"cpuUse\":" << quoteJson(engine.cpuUse) << ",\"tuned\":1,\"holdRam\":" << (engine.holdRam ? "true" : "false") << ",\"ramWhole\":" << (engine.ramWhole ? "true" : "false") << ",\"pinShare\":" << engine.pinShare << ",\"pinGb\":" << engine.pinGb << ",\"contextVram\":" << engine.contextVram << ",\"contextRam\":" << engine.contextRam << ",\"contextTopGb\":" << engine.contextTopGb << ",\"contextIndex\":\"" << (engine.contextIndexRam ? "ram" : "vram") << "\",\"vision\":" << (engine.vision ? "true" : "false") << ",\"visionGpu\":" << engine.visionGpu << ",\"draftSure\":" << engine.draftSure << ",\"context\":" << engine.context << ",\"acceptRequests\":" << (engine.acceptRequests ? "true" : "false") << ",\"doorPort\":" << engine.doorPort
-        << ",\"apiListen\":" << quoteJson(engine.apiListen) << ",\"model\":" << quoteJson(engine.modelPath.empty() ? engine.savedModel : engine.modelPath) << ",\"folder\":" << quoteJson(engine.modelFolder) << ",\"slots\":[";
+        << samplingJson() << ",\"apiListen\":" << quoteJson(engine.apiListen) << ",\"model\":" << quoteJson(engine.modelPath.empty() ? engine.savedModel : engine.modelPath) << ",\"folder\":" << quoteJson(engine.modelFolder) << ",\"slots\":[";
     for(size_t i = 0; i < engine.slots.size(); i++){
         const PoolSlot& s = engine.slots[i];
         out << (i ? "," : "") << "{\"node\":" << quoteJson(s.node) << ",\"kind\":\"" << kindName(s.kind) << "\",\"gb\":" << s.gb << ",\"percent\":" << s.percent << ",\"keep\":" << s.keep << "}";
@@ -848,6 +881,7 @@ void loadPool() {
     engine.vision = saved["vision"].truthy(false);
     engine.visionGpu = (int)saved["visionGpu"].num(-1);
     engine.draftSure = std::max(0.0, std::min(0.99, saved["draftSure"].num(0.6)));
+    readSampling(saved);
     engine.doorPort = (int)saved["doorPort"].num(9097);
     engine.apiListen = saved["apiListen"].str() == "network" ? "network" : "local";
     engine.savedModel = saved["model"].str();
@@ -1670,7 +1704,7 @@ std::string poolJson() {
         << ",\"pinned\":" << (brainState == 2 && brain.gpu ? brain.gpu->warmPinnedBytes : 0)
         << ",\"mainGpu\":" << engine.mainGpu << ",\"secondGpu\":" << (engine.secondGpu ? "true" : "false") << ",\"helperGpu\":" << engine.helperGpu << ",\"helperGb\":" << engine.helperGb << ",\"helperFirst\":" << (engine.helperFirst ? "true" : "false") << ",\"frontLayers\":" << engine.frontCap << ",\"frontEnd\":" << engine.frontEnd
         << ",\"draftLength\":" << engine.draftLength << ",\"draftSource\":" << quoteJson(engine.draftSource) << ",\"copyReach\":" << engine.copyReach << ",\"cpuPlan\":" << quoteJson(engine.cpuPlan) << ",\"warmShare\":" << engine.warmShare << ",\"cpuUse\":" << quoteJson(engine.cpuUse) << ",\"holdRam\":" << (engine.holdRam ? "true" : "false") << ",\"ramWhole\":" << (engine.ramWhole ? "true" : "false") << ",\"pinShare\":" << engine.pinShare << ",\"pinGb\":" << engine.pinGb << ",\"contextVram\":" << engine.contextVram << ",\"contextRam\":" << engine.contextRam << ",\"contextTopGb\":" << engine.contextTopGb << ",\"contextIndex\":\"" << (engine.contextIndexRam ? "ram" : "vram") << "\",\"vision\":" << (engine.vision ? "true" : "false") << ",\"visionGpu\":" << engine.visionGpu << ",\"visionReady\":" << (brainState == 2 && brain.gpu && brain.gpu->seeing ? "true" : "false") << ",\"visionProblem\":" << quoteJson(brain.gpu ? brain.gpu->visionProblem : std::string()) << ",\"draftSure\":" << engine.draftSure << ",\"speculate\":" << (engine.speculate ? "true" : "false")
-        << ",\"fastRouting\":" << (engine.fastRouting ? "true" : "false") << ",\"foresee\":" << (engine.foresee ? "true" : "false") << ",\"gpus\":[";
+        << samplingJson() << ",\"fastRouting\":" << (engine.fastRouting ? "true" : "false") << ",\"foresee\":" << (engine.foresee ? "true" : "false") << ",\"gpus\":[";
     for(size_t i = 0; i < engine.gpus.size(); i++){
         const GpuCard& g = engine.gpus[i];
         out << (i ? "," : "") << "{\"ordinal\":" << g.ordinal << ",\"name\":" << quoteJson(g.name) << ",\"vram\":" << g.vram << ",\"compute\":\"" << g.major << "." << g.minor << "\"}";
@@ -2028,7 +2062,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
         return;
     }
 
-    GenerateRequest request = readGenerateRequest(body);
+    GenerateRequest request = readGenerateRequest(body, usualSampling());
     request.messagesApi = messagesApi;
     ChatOptions options = chatOptions(body);
     if(brain.gpu && brain.gpu->file.arch != "qwen4exp"){
@@ -2703,6 +2737,7 @@ void handleClient(SOCKET client) {
             }
             // no recarga el modelo: los hilos leen el valor en la siguiente espera
             if(body.has("cpuUse")) useCpu(body["cpuUse"].str("full"));
+            readSampling(body);
             int pickedGpu = body.has("mainGpu") ? (int)body["mainGpu"].num(-1) : engine.mainGpu;
             if(pickedGpu < -1 || pickedGpu >= (int)engine.gpus.size()) pickedGpu = -1;
             bool helping = body.has("secondGpu") ? body["secondGpu"].truthy(true) : engine.secondGpu;

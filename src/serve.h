@@ -99,7 +99,15 @@ struct GenerateResult {
     std::vector<std::string> logprobs;
 };
 
-inline GenerateRequest readGenerateRequest(const Json& body) {
+// lo que se usa cuando el programa no manda estos valores
+struct Sampling {
+    double temperature = 1.0;
+    double topP = 0.95;
+    int topK = 20;
+    double minP = 0.0;
+};
+
+inline GenerateRequest readGenerateRequest(const Json& body, const Sampling& usual = {}) {
     GenerateRequest req;
     req.messages = body["messages"];
     req.tools = body["tools"];
@@ -107,10 +115,10 @@ inline GenerateRequest readGenerateRequest(const Json& body) {
     req.stream = body["stream"].truthy(false);
     req.includeUsage = body["stream_options"]["include_usage"].truthy(false);
     req.maxTokens = (int)body["max_tokens"].num(body["max_completion_tokens"].num(8192));
-    req.temperature = (float)body["temperature"].num(1.0);
-    req.topP = (float)body["top_p"].num(0.95);
-    req.topK = (int)body["top_k"].num(20);
-    req.minP = (float)body["min_p"].num(0.0);
+    req.temperature = (float)body["temperature"].num(usual.temperature);
+    req.topP = (float)body["top_p"].num(usual.topP);
+    req.topK = (int)body["top_k"].num(usual.topK);
+    req.minP = (float)body["min_p"].num(usual.minP);
     req.repeatPenalty = (float)body["repeat_penalty"].num(body["repetition_penalty"].num(1.0));
     req.effort = body["reasoning_effort"].str("medium");
     req.thinkBudget = (int)body["thinking_budget"].num(0);

@@ -1,4 +1,6 @@
 {
+  "Default sampling": "Muestreo por defecto",
+  "In order: temperature, top p, top k and min p. Used when a program that connects to Sneo does not send its own. Empty keeps what the model recommends. Saving does not reload the model.": "En orden: temperatura, top p, top k y min p. Se usan cuando un programa que se conecta a Sneo no manda los suyos. Vacío deja lo que recomienda el modelo. Guardar no recarga el modelo.",
   "Minimum draft confidence": "Confianza mínima del borrador",
   "Lower values let the draft propose more tokens. The main model still checks each one. Saving reloads the model.": "Los valores bajos permiten proponer más tokens. El modelo principal sigue comprobando cada uno. Al guardar se recarga el modelo.",
   "Remove this agent": "Quitar este agente",

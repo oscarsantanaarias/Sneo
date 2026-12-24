@@ -748,7 +748,7 @@ extern "C" __global__ void nemoNarrow(const float* x,u32* out,int pairs){
 }
 
 struct NemoTile{u64 weights;int first,have;};
-// mode 0: matriz normal, 1: matriz con su curva, 2: subida de expertos, 3: bajada de expertos
+// mode 0: matriz normal, 1: matriz con su curva, 2: subida de expertos, 3: bajada de expertos, 4 y 5: igual pero sin curva y todo en media precision
 struct NemoTask{u64 weights,stride;const u32* x;const NemoTile* tiles;const int *rowOf,*homeOf;void* out;int rows,cols,mode,count,from;};
 
 // filas de 128 bytes, cada una empieza en otro sitio para que los hilos no choquen al leer
@@ -769,7 +769,7 @@ template<int T> __device__ __forceinline__ void nemoWide(const NemoTask& job,con
     const u8* line=(const u8*)tile.weights+(job.mode>1?job.weights:0)+job.stride*(base+own);
     bool real=base+own<rows,asks=own<tile.have;
     u64 word=0;
-    if(asks) word=job.mode==2?job.rowOf[tile.first+own]:tile.first-(job.mode==3?job.from:0)+own;
+    if(asks) word=job.mode==2 || job.mode==4?job.rowOf[tile.first+own]:tile.first-(job.mode==3 || job.mode==5?job.from:0)+own;
     const u32* source=job.x+word*(cols/2);
     float sum[2][4][4];
     #pragma unroll
@@ -845,7 +845,8 @@ template<int T> __device__ __forceinline__ void nemoWide(const NemoTask& job,con
         // los pesos entran 16 veces mas grandes, los muy chicos pierden cifras en media precision
         float v=sum[i/16][i/4%4][i%4]/16;
         if(job.mode==1 || job.mode==2) v=nemoBent(v);
-        if(job.mode==2) ((u16*)job.out)[(u64)(tile.first-job.from+at)*rows+row]=nemoHalf(v);
+        if(job.mode==2 || job.mode==4) ((u16*)job.out)[(u64)(tile.first-job.from+at)*rows+row]=nemoHalf(v);
+        else if(job.mode==5) ((u16*)job.out)[(u64)job.homeOf[tile.first+at]*rows+row]=nemoHalf(v);
         else ((float*)job.out)[(u64)(job.mode==3?job.homeOf[tile.first+at]:tile.first+at)*rows+row]=v;
     }
 }
@@ -972,7 +973,7 @@ struct NemoRun {
     int marked = 0;
     uint64_t clock = 0;
     uint64_t hits = 0, misses = 0;
-    double waitMs = 0;
+    double waitMs = 0, handsMs = 0;
     std::map<std::string, std::pair<double, int>> spent;   // SNEO_NEMO_PROFILE: tiempo de cada pieza con el reloj de la tarjeta
     std::vector<std::pair<void*, void*>> clocks;
     std::vector<std::string> timed;

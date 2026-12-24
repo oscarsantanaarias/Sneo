@@ -88,7 +88,7 @@ inline void hostSwiglu(float* gate, const float* up, size_t count) {
 }
 
 inline bool hostDotType(uint32_t type) {
-    return type == 16 || type == 17 || type == 18 || type == 20 || type == 21 || type == 22 || type == 42 || type == 23 || type == 8 || type == 7 || type == 12 || type == 13 || type == 14 || type == 29 || type == 19 || type == 39 || type == 40;
+    return type == 16 || type == 17 || type == 18 || type == 20 || type == 21 || type == 22 || type == 42 || type == 23 || type == 8 || type == 7 || type == 12 || type == 13 || type == 14 || type == 29 || type == 19 || type == 39 || type == 40 || type == 41;
 }
 
 inline __m256i bitBytes(uint32_t bits) {
@@ -269,6 +269,13 @@ inline void groupCodes(const uint8_t* block, int g, float base, __m256i& mag, __
         mag = _mm256_sign_epi8(w, w);
         sign = w;
         scale = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(nvScale(block[2 * g]))), _mm_set1_ps(nvScale(block[2 * g + 1])), 1);
+    } else if constexpr(TYPE == 41){
+        // un bit por peso: 1 suma y 0 resta
+        uint32_t bits;
+        memcpy(&bits, block + 2 + 4 * g, 4);
+        mag = _mm256_set1_epi8(1);
+        sign = signBytes(~bits);
+        scale = _mm256_set1_ps(base);
     } else if constexpr(TYPE == 19){
         uint16_t qh;
         memcpy(&qh, block + 34 + 2 * g, 2);
@@ -342,6 +349,8 @@ template<int TYPE, bool RESIDUAL, int COUNT, bool VNNI>
 inline void rowDots(const uint8_t* row, int cols, const HostPacked& in, size_t at, float* out, size_t outStep) {
     constexpr int span = TYPE == 20 || TYPE == 8 || TYPE == 7 || TYPE == 39
         ? 32
+        : TYPE == 41
+        ? 128
         : TYPE == 42 || TYPE == 40
             ? 64
             : 256;
@@ -645,6 +654,7 @@ inline void productRowsOf(const HostProduct& job, int first, int end) {
         case 19: productRows<19, RESIDUAL, VNNI>(job, first, end); break;
         case 39: productRows<39, RESIDUAL, VNNI>(job, first, end); break;
         case 40: productRows<40, RESIDUAL, VNNI>(job, first, end); break;
+        case 41: productRows<41, RESIDUAL, VNNI>(job, first, end); break;
         default: productRows<42, RESIDUAL, VNNI>(job, first, end); break;
     }
 }

@@ -116,6 +116,15 @@ extern "C" __global__ void deepRecall(const float* told,const float* gate,float*
     for(int i=t;i<WIDE;i+=256) x[i]+=open*value[i];
 }
 
+// las filas de la tabla llegan como estan en el disco: 256 numeros de 3 bits en 110 bytes
+extern "C" __global__ void deepBook(const u8* rows,float* out,GridTables t){
+    int g=threadIdx.y,w[8];
+    float d[3];
+    unpackGroup(11,rows+(u64)blockIdx.x*110,g,w,d[0],d[1],d[2],t);
+    int i=threadIdx.x;
+    out[(u64)blockIdx.x*256+g*32+i]=(i8)(w[i/4]>>(8*(i%4)))*d[i/16];
+}
+
 extern "C" __global__ void deepNorm(const float* x,const float* gain,int width,float* out,i8* packed,float* scales,int* sums){
     __shared__ float share[8];
     u64 at=(u64)blockIdx.x*width;
@@ -137,19 +146,19 @@ __device__ __forceinline__ float deepTurn(float me,float other,bool odd,float an
 }
 
 // marca la posicion en los ultimos 64 numeros de cada fila
-extern "C" __global__ void deepSpin(float* x,int width,int rows,int per,int first,const float* freq){
+extern "C" __global__ void deepSpin(float* x,int width,int rows,int per,const int* place,const float* freq){
     int row=blockIdx.x*8+threadIdx.y,p=threadIdx.x;
     if(row>=rows) return;
     float* v=x+(u64)row*width+width-64+2*p;
-    float a=v[0],b=v[1],angle=(first+row/per)*freq[p];
+    float a=v[0],b=v[1],angle=(*place+row/per)*freq[p];
     v[0]=deepTurn(a,b,false,angle);
     v[1]=deepTurn(b,a,true,angle);
 }
 
 // la palabra para las que vienen: 512 numeros en un anillo
-extern "C" __global__ void deepKeep(const float* raw,const float* gain,const float* freq,int first,u16* ring){
+extern "C" __global__ void deepKeep(const float* raw,const float* gain,const float* freq,const int* place,u16* ring){
     __shared__ float share[8],y[512];
-    int r=blockIdx.x,t=threadIdx.x,p=first+r;
+    int r=blockIdx.x,t=threadIdx.x,p=*place+r;
     raw+=(u64)r*512;
     float a=raw[t],b=raw[256+t],n=1/sqrtf(nemoSum(share,a*a+b*b)/512+TINY);
     y[t]=a*n*gain[t];
@@ -161,9 +170,9 @@ extern "C" __global__ void deepKeep(const float* raw,const float* gain,const flo
 }
 
 // una o dos palabras seguidas quedan en un solo resumen, que se guarda para siempre
-extern "C" __global__ void deepSqueeze(const float* raw,const float* notes,float* past,int first,int ratio,const float* gain,const float* freq,float* plain,u16* cells){
+extern "C" __global__ void deepSqueeze(const float* raw,const float* notes,float* past,const int* place,int ratio,const float* gain,const float* freq,float* plain,u16* cells){
     __shared__ float share[8],y[512];
-    int r=blockIdx.x,t=threadIdx.x,p=first+r;
+    int r=blockIdx.x,t=threadIdx.x,p=*place+r;
     float v[2],sum=0;
     bool closes=(p+1)%ratio==0;
     for(int i=0;i<2;i++){
@@ -191,9 +200,9 @@ extern "C" __global__ void deepSqueeze(const float* raw,const float* notes,float
 }
 
 // la marca con la que se busca ese resumen
-extern "C" __global__ void deepMark(const float* raw,const float* gain,const float* freq,int first,int ratio,u16* marks){
+extern "C" __global__ void deepMark(const float* raw,const float* gain,const float* freq,const int* place,int ratio,u16* marks){
     __shared__ float y[128];
-    int r=blockIdx.x,t=threadIdx.x,p=first+r;
+    int r=blockIdx.x,t=threadIdx.x,p=*place+r;
     if((p+1)%ratio) return;
     raw+=(u64)r*128;
     __shared__ float share[4];
@@ -208,9 +217,9 @@ extern "C" __global__ void deepMark(const float* raw,const float* gain,const flo
 }
 
 // nota de cada resumen para cada palabra
-extern "C" __global__ void deepScan(const float* ask,const float* lift,const u16* marks,int first,int ratio,const u8* open,int blocks,float* scores,int room){
+extern "C" __global__ void deepScan(const float* ask,const float* lift,const u16* marks,const int* place,int ratio,const u8* open,int blocks,float* scores,int room){
     int c=blockIdx.x*256+threadIdx.x,r=blockIdx.y;
-    if(c>=(first+r+1)/ratio) return;
+    if(c>=(*place+r+1)/ratio) return;
     if(open && !open[(u64)r*blocks+c/8]){
         scores[(u64)r*room+c]=-1e30f;
         return;
@@ -229,22 +238,22 @@ extern "C" __global__ void deepScan(const float* ask,const float* lift,const u16
     scores[(u64)r*room+c]=sum/64;
 }
 
-extern "C" __global__ void deepPick(const float* scores,int first,int ratio,int room,int* list){
+extern "C" __global__ void deepPick(const float* scores,const int* place,int ratio,int room,int* list){
     int r=blockIdx.x;
-    nemoBest(scores+(u64)r*room,(first+r+1)/ratio,512,list+r*512);
+    nemoBest(scores+(u64)r*room,(*place+r+1)/ratio,512,list+r*512);
 }
 
 // en textos muy largos la capa 20 elige 2048 grupos de ocho resumenes y las siguientes solo buscan ahi
-extern "C" __global__ void deepPeak(const float* scores,int first,int room,float* tops,int blocks){
-    int b=blockIdx.x*256+threadIdx.x,r=blockIdx.y,count=first+r+1;
+extern "C" __global__ void deepPeak(const float* scores,const int* place,int room,float* tops,int blocks){
+    int b=blockIdx.x*256+threadIdx.x,r=blockIdx.y,count=*place+r+1;
     if(b*8>=count) return;
     float top=-1e30f;
     for(int c=b*8;c<min(count,b*8+8);c++) top=fmaxf(top,scores[(u64)r*room+c]);
     tops[(u64)r*blocks+b]=b==(count-1)/8?1e30f:top;
 }
 
-extern "C" __global__ void deepOpen(const float* tops,int first,int blocks,int* list,u8* open){
-    int r=blockIdx.x,count=(first+r+8)/8;
+extern "C" __global__ void deepOpen(const float* tops,const int* place,int blocks,int* list,u8* open){
+    int r=blockIdx.x,count=(*place+r+8)/8;
     list+=r*2048;
     open+=(u64)r*blocks;
     nemoBest(tops+(u64)r*blocks,count,2048,list);
@@ -254,8 +263,8 @@ extern "C" __global__ void deepOpen(const float* tops,int first,int blocks,int* 
 }
 
 // cada grupo de 32 hilos hace una cabeza: mira la ventana y los resumenes elegidos, y suma segun se va leyendo
-extern "C" __global__ void deepLook(const float* ask,const u16* ring,const u16* cells,const int* list,const float* sinks,int first,int ratio,const float* freq,float* out,i8* packed,float* scales,int* sums){
-    int r=blockIdx.y,h=blockIdx.x*8+threadIdx.x/32,lane=threadIdx.x&31,p=first+r;
+extern "C" __global__ void deepLook(const float* ask,const u16* ring,const u16* cells,const int* list,const float* sinks,const int* place,int ratio,const float* freq,float* out,i8* packed,float* scales,int* sums){
+    int r=blockIdx.y,h=blockIdx.x*8+threadIdx.x/32,lane=threadIdx.x&31,p=*place+r;
     int near=min(p+1,128),far=ratio?min((p+1)/ratio,512):0;
     u64 at=((u64)r*64+h)*512;
     ask+=at;
@@ -317,6 +326,7 @@ extern "C" __global__ void deepBend(const float* gate,const float* up,float* out
 template<int T> __device__ __forceinline__ void deepRise(const NemoJob* jobs,u64 stride,const float* x,const i8* packed,const float* scales,const int* sums,float* out,GridTables t){
     int row=blockIdx.x*8+threadIdx.y,n=blockIdx.y;
     NemoJob job=jobs[n];
+    if(!job.up) return;   // este lo calcula la cpu
     u64 at=(u64)WIDE*job.row;
     const u8* line=(const u8*)job.up+stride*row;
     float gate[1],up[1];
@@ -328,11 +338,11 @@ template<int T> __device__ __forceinline__ void deepRise(const NemoJob* jobs,u64
 DEEP_RISE(10) DEEP_RISE(11) DEEP_RISE(12) DEEP_RISE(16) DEEP_RISE(17) DEEP_RISE(18) DEEP_RISE(19) DEEP_RISE(21) DEEP_RISE(22) DEEP_RISE(29) DEEP_RISE(41)
 
 // los seis expertos de cada palabra, ordenados por nota mas preferencia, y su peso ya repartido
-extern "C" __global__ void deepRoute(const float* scores,const float* bias,int* ids,float* shares){
+extern "C" __global__ void deepRoute(const float* scores,const float* bias,int* ids,float* shares,const float* x,float* told){
     __shared__ float rank[12];
     __shared__ int who[12];
     int t=threadIdx.x,r=blockIdx.x;
-    float x=scores[r*384+t],score=sqrtf(x>20?x:log1pf(expf(x))),key=score+bias[t];
+    float s=scores[r*384+t],score=sqrtf(s>20?s:log1pf(expf(s))),key=score+bias[t];
     int wanted[6];
     float got[6],sum=0;
     for(int k=0;k<6;k++){
@@ -356,22 +366,71 @@ extern "C" __global__ void deepRoute(const float* scores,const float* bias,int* 
         sum+=got[k];
         __syncthreads();
     }
+    // la cpu recibe la entrada antes que los nombres, asi al ver los nombres ya puede trabajar
+    if(told){
+        for(int i=t;i<WIDE;i+=384) told[r*WIDE+i]=x[r*WIDE+i];
+        __threadfence_system();
+        __syncthreads();
+    }
     if(!t) for(int k=0;k<6;k++){
         shares[r*6+k]=got[k]/(sum+TINY)*1.5f;
         ids[r*6+k]=wanted[k];
     }
 }
 
-extern "C" __global__ void deepGather(const float* parts,const float* shares,float* y){
+extern "C" __global__ void deepGather(const float* parts,const float* shares,float* y,const NemoJob* jobs,const volatile float* hands,const volatile int* ready){
     u64 r=blockIdx.y;
     int j=blockIdx.x*256+threadIdx.x;
     float v=0;
-    for(int k=0;k<6;k++) v+=shares[r*6+k]*parts[(r*6+k)*WIDE+j];
+    // lo que hizo la cpu se lee de la ram cuando avisa que esta
+    if(ready) while(!*ready);
+    __threadfence_system();
+    for(int k=0;k<6;k++) v+=shares[r*6+k]*(ready && !jobs[r*6+k].up?hands[(r*6+k)*WIDE+j]:parts[(r*6+k)*WIDE+j]);
+    y[r*WIDE+j]+=v;
+}
+)";
+
+// lectura de textos largos: cada experto trabaja una vez para todas las palabras que lo pidieron
+const char* deepWideSource = R"(
+NEMO_WIDE(19) NEMO_WIDE(29) NEMO_WIDE(41)
+
+// pasa a media precision y cambia el orden entre palabra y grupo de cabezas
+extern "C" __global__ void deepDeal(const float* from,u32* to,int width,int lines,int parts){
+    u64 pair=(u64)blockIdx.x*256+threadIdx.x,half=width/2;
+    if(pair>=half*lines*parts) return;
+    int line=pair/half,i=pair%half;
+    const float* x=from+((u64)(line%lines)*parts+line/lines)*width+2*i;
+    to[pair]=nemoPair(x[0],x[1]);
+}
+extern "C" __global__ void deepBack(const float* from,u32* to,int width,int lines,int parts){
+    u64 pair=(u64)blockIdx.x*256+threadIdx.x,half=width/2;
+    if(pair>=half*lines*parts) return;
+    int line=pair/half,i=pair%half;
+    const float* x=from+((u64)(line%parts)*lines+line/parts)*width+2*i;
+    to[pair]=nemoPair(x[0],x[1]);
+}
+
+// la puerta y el valor de cada pedido se juntan antes de la bajada
+extern "C" __global__ void deepFuse(const u16* both,u32* out){
+    int pair=blockIdx.x*256+threadIdx.x;
+    u64 r=blockIdx.y;
+    if(pair>=1152) return;
+    both+=r*4608+2*pair;
+    out[r*1152+pair]=nemoPair(deepBent(half(both[0]),half(both[2304])),deepBent(half(both[1]),half(both[2305])));
+}
+
+extern "C" __global__ void deepBlend(const u16* parts,const float* shares,float* y){
+    u64 r=blockIdx.y;
+    int j=blockIdx.x*256+threadIdx.x;
+    float v=0;
+    for(int k=0;k<6;k++) v+=shares[r*6+k]*half(parts[(r*6+k)*WIDE+j]);
     y[r*WIDE+j]+=v;
 }
 )";
 
 struct DeepRun : NemoRun {
+    static constexpr int LONG = 8192;   // las palabras que entran juntas en un texto largo
+    static uint64_t desk(uint64_t words) { return (words * USED / 64 + 512) * 16 + words * USED * 8; }
     static constexpr int WIDE = 5120, FF = 2304, MANY = 384, USED = 6, RING = 640, COLS = 24;
     struct Block : Layer {
         Matrix attnKv, attnQa, attnQb, outA, outB, gate, gateShared, upShared, downShared, squeeze, note, markIn, markAsk, lift, recall;
@@ -383,14 +442,61 @@ struct DeepRun : NemoRun {
     };
     std::vector<Block> blocks;
     uint64_t ring = 0, ringBytes = 0;
-    uint64_t coefA, coefF, told, qr, raw, rawNote, plain, look, low, wide1, wide2, scoresAll, tops, cand, open, freq[2];
+    uint64_t coefA, coefF, told, qr, raw, rawNote, plain, look, low, fused, wide1, wide2, scoresAll, tops, cand, open, freq[2];
     // la tabla de grupos de palabras: 768 millones de filas en el disco
     ModelFile book;
     MappedFile bookMap;
     const TensorInfo* bookRows = nullptr;
-    float* bookHost = nullptr;
+    uint8_t* bookHost = nullptr;
+    uint64_t bookSeen = 0;
     std::vector<int64_t> stir, sizes, starts, clean;
     int empty = 0;
+    // los expertos que faltan en la tarjeta, calculados por la cpu
+    struct Call { const uint8_t* at; const Block* block; int word; float* out; };
+    std::vector<Call> away;
+    HostPacked entry;
+    std::vector<HostPacked> packs = std::vector<HostPacked>(FEW * USED);
+    std::vector<float> both = std::vector<float>(FEW * USED * 2 * FF);
+    void work(ThreadPool& pool, const float* words, int n) {
+        entry.fill(words, n * WIDE);
+        std::vector<HostProduct> list(away.size());
+        for(size_t i = 0; i < away.size(); i++){
+            const Call& c = away[i];
+            HostProduct& p = list[i];
+            p.weight.data = c.at;
+            p.weight.type = c.block->upType;
+            p.weight.rows = 2 * FF;
+            p.weight.cols = WIDE;
+            p.weight.stride = c.block->upBytes / (2 * FF);
+            p.input = &entry;
+            p.first = c.word;
+            p.output = both.data() + i * 2 * FF;
+        }
+        hostMultiply(pool, list, false);
+        pool.run((int)away.size(), [&](int i){
+            float* v = both.data() + (size_t)i * 2 * FF;
+            for(int k = 0; k < FF; k++){
+                v[k] = std::min(v[k], 10.f);
+                v[FF + k] = std::min(std::max(v[FF + k], -10.f), 10.f);
+            }
+            hostSwiglu(v, v + FF, FF);
+            packs[i].fill(v, FF);
+        });
+        for(size_t i = 0; i < away.size(); i++){
+            const Call& c = away[i];
+            HostProduct& p = list[i];
+            p.weight.data = c.at + c.block->upBytes;
+            p.weight.type = c.block->downType;
+            p.weight.rows = WIDE;
+            p.weight.cols = FF;
+            p.weight.stride = c.block->downBytes / WIDE;
+            p.input = &packs[i];
+            p.first = 0;
+            p.output = c.out;
+        }
+        hostMultiply(pool, list, false);
+        away.clear();
+    }
     // las filas que le tocan a la ultima palabra de words segun ella y las tres anteriores
     void lines(int which, const int* words, int have, int64_t* out) const {
         uint64_t mixed = 0;
@@ -490,7 +596,8 @@ inline bool GpuModel::loadDeep(int threads){
     if(cu.luid && !cu.luid(luid,&nodes,cu.device)) vramBudget.open(luid);
     size_t freeNow=0,total=0;
     cu.info(&freeNow,&total);
-    if(!useCuda() || !queue.ready || !buildModule(std::string(quantKernelSource)+nemoSource+deepSource,module)){
+    const bool wide=!amdCards && !legacy && cu.major>=8;
+    if(!useCuda() || !queue.ready || !buildModule(std::string(quantKernelSource)+nemoSource+(wide?nemoWideSource:"")+deepSource+(wide?deepWideSource:""),module)){
         problem="DeepSeek CUDA failed "+module.log;
         return false;
     }
@@ -670,25 +777,38 @@ inline bool GpuModel::loadDeep(int threads){
         if(!run.freq[kind] || cu.copyUp(run.freq[kind],turns,128)) return false;
     }
 
-    const uint64_t N=NemoRun::SMALL,rows=contextLimit+1,U=N*DeepRun::USED;
+    const uint64_t S=NemoRun::SMALL,N=wide?NemoRun::PIECE_ROWS:S,rows=contextLimit+8;
+    // cuantas mas palabras entran juntas menos veces hay que traer cada experto, pero cada una pide 170 KB
+    cu.info(&freeNow,&total);
+    run.batch=std::min(DeepRun::LONG,std::max(contextLimit,(int)N));
+    while(run.batch>(int)N && (freeNow<(2ULL<<30)+48*each || (freeNow-(2ULL<<30)-run.batch*(170ULL<<10))/each<48)) run.batch/=2;
+    const uint64_t M=wide?run.batch:S,U=S*DeepRun::USED,crowd=NemoRun::CROWD;
     auto room=[&](std::initializer_list<std::pair<uint64_t*,uint64_t>> all){
         for(auto& a : all) if(!(*a.first=grab(a.second*4))) return false;
         return true;
     };
-    if(!room({{&run.words,N*H},{&run.lanes,N*4*H},{&run.coefA,N*24},{&run.coefF,N*24},{&run.x,N*H},{&run.y,N*H},{&run.told,N*5*H},{&run.qr,N*1280},{&run.q,N*32768},
-              {&run.raw,N*512},{&run.rawNote,N*512},{&run.plain,N*512},{&run.marks,N*128},{&run.ask,N*4096},{&run.lift,N*32},{&run.notes,N*rows},{&run.list,N*512},
-              {&run.tops,N*(rows/8+1)},{&run.cand,N*2048},{&run.open,N*(rows/8+4)/4},{&run.answer,N*32768},{&run.low,N*8192},{&run.wide1,N*FF},{&run.wide2,N*FF},
-              {&run.scores,N*MANY},{&run.shares,U},{&run.parts,U*H},{&run.middle,U*FF},{&run.jobs,U*6},
-              {&run.packed,N*8192},{&run.scales,N*1024},{&run.sums,N*1024},{&run.logits,(uint64_t)std::max(1,verifyLimit)*129280}})) return false;
-    run.idsHost=(int*)pin(40*U*4);
-    run.jobsHost=pin(40*U*24);
+    if(!room({{&run.words,N*H},{&run.lanes,M*4*H},{&run.coefA,N*24},{&run.coefF,M*24},{&run.x,N*H},{&run.y,M*H},{&run.narrow,wide?N*16384:1},{&run.thin,wide?M*H/2:1},{&run.qr,N*1280},{&run.q,N*32768},
+              {&run.raw,N*512},{&run.rawNote,N*512},{&run.plain,N*512},{&run.marks,N*128},{&run.ask,N*4096},{&run.lift,N*32},{&run.notes,S*rows},{&run.list,M*512},
+              {&run.tops,S*(rows/8+1)},{&run.cand,S*2048},{&run.open,contextLimit>16384?M*(rows/8+4)/4:1},{&run.answer,N*32768},{&run.low,N*8192},{&run.wide1,N*FF},{&run.wide2,N*FF},
+              {&run.scores,N*MANY},{&run.shares,M*DeepRun::USED},{&run.parts,std::max(U*H,M*DeepRun::USED*H/2)},{&run.middle,wide?crowd*FF:U*FF},{&run.fused,wide?crowd*FF/2:1},{&run.jobs,std::max(U*6,DeepRun::desk(M)/4)},{&run.place,(M/N+3)*(N/S)},
+              {&run.packed,N*8192},{&run.scales,N*1024},{&run.sums,N*1024},{&run.told,N*5*H},{&run.logits,(uint64_t)std::max(1,verifyLimit)*129280}})) return false;
+    run.idsHost=(int*)pin(40*M*DeepRun::USED*4);
+    run.jobsHost=pin(40*std::max(U*24,DeepRun::desk(M)));
     run.wordsHost=(float*)pin(N*H*4);
-    run.bookHost=(float*)pin(2*N*6144*4);
+    run.bookHost=(uint8_t*)pin(2*M*DeepRun::COLS*110);
+    const uint64_t few=NemoRun::FEW*H*4;
+    run.placeHost=(int*)pin((M/N+3)*(N/S)*4);
+    run.latentHost=(float*)pin(few);
+    run.handsHost=(float*)pin(few*DeepRun::USED+64);
     pool.start(std::max(0,std::min(threads,std::clamp((int)std::thread::hardware_concurrency()*2/3,8,16))-1));
-    if(!run.idsHost || !run.jobsHost || !run.wordsHost || !run.bookHost || queue.hostDevice(&run.idsSeen,run.idsHost,0) || queue.streamCreate(&stream,0) || queue.streamCreate(&copyStream,0) || queue.eventCreate(&moved[0],0)){
+    if(!run.idsHost || !run.jobsHost || !run.wordsHost || !run.bookHost || !run.placeHost || !run.latentHost || !run.handsHost || queue.hostDevice(&run.idsSeen,run.idsHost,0) || queue.hostDevice(&run.bookSeen,run.bookHost,0) || queue.hostDevice(&run.jobsSeen,run.jobsHost,0) ||
+       queue.hostDevice(&run.latentSeen,run.latentHost,0) || queue.hostDevice(&run.handsSeen,run.handsHost,0) || queue.streamCreate(&stream,0) || queue.streamCreate(&copyStream,0) || queue.eventCreate(&moved[0],0)){
         problem="DeepSeek could not prepare the card";
         return false;
     }
+
+    run.ready=(std::atomic<int>*)((char*)run.handsHost+few*DeepRun::USED);
+    run.readySeen=run.handsSeen+few*DeepRun::USED;
 
     // el resto de la tarjeta es para los expertos, el mismo numero de puestos en cada capa
     cu.info(&freeNow,&total);
@@ -774,7 +894,13 @@ inline bool GpuModel::loadDeep(int threads){
         L.owner[s]=L.lives[s];
     }
     warmPinnedBytes=held;
-    std::cout<<"deep: "<<run.slotCount<<" of 384 experts per layer on the card, "<<(held>>20)<<" MB of experts in ram";
+    uint64_t most=0;
+    for(auto& L : run.blocks) most=std::max(most,L.upBytes+L.downBytes);
+    if(keep<MANY) run.landing=pin(most*NemoRun::LAND*2);
+    run.wide=wide && (run.landing || keep==MANY);
+    for(int i=0;i<NemoRun::SETS;i++) if(queue.eventCreate(&run.moved[i],0) || queue.eventCreate(&run.freed[i],0)) run.wide=false;
+    if(queue.eventCreate(&run.cleared,0)) run.wide=false;
+    std::cout<<"deep: "<<run.slotCount<<" of 384 experts per layer on the card, "<<(held>>20)<<" MB of experts in ram, reads "<<(run.wide?run.batch:NemoRun::SMALL)<<" tokens at a time";
     if(keep<MANY) std::cout<<", "<<MANY-keep<<" per layer stay on the disk";
     std::cout<<std::endl;
     ready=true;
@@ -783,6 +909,9 @@ inline bool GpuModel::loadDeep(int threads){
 
 inline void GpuModel::deepClose(){
     if(!deepRun) return;
+    for(auto& g : deepRun->graphs) if(g.second) cudaQueue().execDestroy(g.second);
+    for(int i=0;i<NemoRun::SETS;i++) for(void* e : {deepRun->moved[i],deepRun->freed[i]}) if(e) cudaQueue().eventDestroy(e);
+    if(deepRun->cleared) cudaQueue().eventDestroy(deepRun->cleared);
     MappedFile& m=deepRun->bookMap;
     if(m.base) UnmapViewOfFile(m.base);
     if(m.mapping) CloseHandle(m.mapping);
@@ -790,10 +919,17 @@ inline void GpuModel::deepClose(){
     deepRun.reset();
 }
 
+inline bool GpuModel::deepRoom(int slot){
+    if(slot<0 || slot>=4) return false;
+    void*& room=hostSnapshots[slot];
+    if(!room && cudaLink().hostAlloc(&room,(size_t)deepRun->ringBytes,0)) room=nullptr;
+    return room!=nullptr;
+}
+
 inline bool GpuModel::deepKeep(int slot,bool keep){
     if(!ready || !deepRun || !useCuda() || slot<0 || slot>=4) return false;
-    void*& room=hostSnapshots[slot];
-    if(!room && (!keep || cudaLink().hostAlloc(&room,(size_t)deepRun->ringBytes,0))) return false;
+    if(keep?!deepRoom(slot):!hostSnapshots[slot]) return false;
+    void* room=hostSnapshots[slot];
     CudaQueue& queue=cudaQueue();
     bool ok=waitStream()==0 && (keep?queue.copyDown(room,deepRun->ring,(size_t)deepRun->ringBytes,stream):queue.copyUp(deepRun->ring,room,(size_t)deepRun->ringBytes,stream))==0;
     ok=ok && waitStream()==0;
@@ -825,24 +961,66 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
     const TensorInfo* emb=findTensor(file,"token_embd.weight");
     std::string broken;
     std::vector<float> result;
-    int n=0;
+    int n=0,start=0;       // las palabras de este trozo y donde empieza dentro de la tanda
+    bool ample=false;      // texto largo, por el camino ancho
+    uint64_t slim=0;       // la entrada en media precision que leen las matrices
+    struct Task{uint64_t weights,stride,x,tiles,rowOf,homeOf,out;int rows,cols,mode,count,from;};
+    auto at4=[&](uint64_t p,uint64_t width){return p+start*width*4;};
     auto go=[&](const std::string& name,int gridX,int gridY,int blockX,int blockY,auto... values){
         void* args[]={(void*)&values...};
         void* fn=kernelFunction(module,name.c_str());
         if((!fn || cudaLink().launch(fn,gridX,gridY,1,blockX,blockY,1,0,stream,args,nullptr)) && broken.empty()) broken=name;
     };
-    auto pack=[&](uint64_t from,int width){go("quantizeInput",(width*n+255)/256,1,32,8,from,width*n,run.packed,run.scales,run.sums);};
-    auto mul=[&](const NemoRun::Matrix& m,uint64_t from,uint64_t to){
-        go((n==1?"nemoMul":"nemoMany")+std::to_string(m.type),(m.rows+7)/8,n>1?(n+7)/8:1,32,8,m.at,m.stride,from,run.packed,run.scales,run.sums,to,m.rows,m.cols,0,n,tables);
+    auto narrow=[&](uint64_t from,int width,uint64_t to){
+        go("nemoNarrow",(n*(width/2)+255)/256,1,256,1,from,to,n*(width/2));
+        slim=to;
     };
+    auto tile=[&](const NemoRun::Matrix& m,uint64_t to){
+        go("nemoWide"+std::to_string(m.type),(m.rows+127)/128,(n+63)/64,256,1,Task{m.at,m.stride,slim,0,0,0,to,m.rows,m.cols,0,n,0},tables);
+    };
+    auto pack=[&](uint64_t from,int width){
+        if(ample) narrow(from,width,run.narrow);
+        else go("quantizeInput",(width*n+255)/256,1,32,8,from,width*n,run.packed,run.scales,run.sums);
+    };
+    auto mul=[&](const NemoRun::Matrix& m,uint64_t from,uint64_t to){
+        if(ample) tile(m,to);
+        else go((n==1?"nemoMul":"nemoMany")+std::to_string(m.type),(m.rows+7)/8,n>1?(n+7)/8:1,32,8,m.at,m.stride,from,run.packed,run.scales,run.sums,to,m.rows,m.cols,0,n,tables);
+    };
+    struct Job{uint64_t up,down;int row,at;};
+    static const bool measure=std::getenv("SNEO_DEEP_PROFILE")!=nullptr;
     for(size_t from=0;from<ids.size() && broken.empty();from+=n){
-        n=(int)std::min<size_t>(NemoRun::SMALL,ids.size()-from);
-        for(int cut : cutRows) if(cut>(int)from && cut<(int)from+n) n=cut-(int)from;
+        n=(int)std::min<size_t>(run.wide && !everyRow?run.batch:NemoRun::SMALL,ids.size()-from);
+        ample=run.wide && n>NemoRun::SMALL;
+        if(!ample) for(int cut : cutRows) if(cut>(int)from && cut<(int)from+n) n=cut-(int)from;
         if(stopGenerating) {broken="generation cancelled";break;}
         const int at=(int)tokens.size();
         queue.streamSync(stream);
         tokens.insert(tokens.end(),ids.begin()+from,ids.begin()+from+n);
-        for(int r=0;r<n;r++) dequantRow(emb->type,maps[emb->file].base+emb->offset+ids[from+r]*(emb->bytes/129280),run.wordsHost+r*H,H);
+        const int whole=n;
+        start=0;
+        auto open=[&]{for(int r=0;r<n;r++) dequantRow(emb->type,maps[emb->file].base+emb->offset+ids[from+start+r]*(emb->bytes/129280),run.wordsHost+r*H,H);};
+        if(!ample) open();
+        // los trozos terminan tambien donde haya que guardar el chat
+        std::vector<int> ends;
+        for(int e=0;e<whole;){
+            int next=ample?std::min(whole,e+NemoRun::PIECE_ROWS):whole;
+            for(int cut : cutRows) if(ample && cut>(int)from+e && cut<(int)from+next) next=cut-(int)from;
+            ends.push_back(e=next);
+        }
+        const int EACH=NemoRun::PIECE_ROWS/NemoRun::SMALL;
+        uint64_t place=run.place;
+        for(int p=0;p<(int)ends.size();p++) for(int s=0;s<EACH && (ample || !s);s++) run.placeHost[p*EACH+s]=at+(p?ends[p-1]:0)+s*NemoRun::SMALL;
+        auto pieces=[&](auto step){
+            for(int p=0;p<(int)ends.size() && broken.empty();p++){
+                start=p?ends[p-1]:0;
+                n=ends[p]-start;
+                place=run.place+(uint64_t)p*EACH*4;
+                step();
+            }
+            start=0;
+            n=whole;
+            place=run.place;
+        };
         // las filas de la tabla se le piden todas juntas al disco
         std::vector<int64_t> lines(2*n*DeepRun::COLS);
         std::vector<WIN32_MEMORY_RANGE_ENTRY> pages;
@@ -850,129 +1028,390 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
         const uint8_t* book=run.bookMap.base+run.bookRows->offset;
         for(int64_t line : lines) pages.push_back({(PVOID)(book+line*110),110});
         PrefetchVirtualMemory(GetCurrentProcess(),pages.size(),pages.data(),0);
-        pool.run((int)lines.size(),[&](int k){dequantRow(11,book+lines[k]*110,run.bookHost+(size_t)k*256,256);});
-        queue.copyUp(run.words,run.wordsHost,(size_t)n*H*4,stream);
-        go("deepEnter",H/256,n,256,1,run.words,run.lanes,run.coefF);
+        pool.run((int)(lines.size()+255)/256,[&](int part){
+            for(size_t k=part*256;k<std::min<size_t>(lines.size(),part*256+256);k++) memcpy(run.bookHost+k*110,book+lines[k]*110,110);
+        });
         const bool last=from+n==ids.size(),speak=everyRow || last;
+        const int skip=everyRow?0:n-1,many=n-skip;
+        // con pocas palabras los pasos son siempre los mismos: se graban una vez y se repiten
+        const bool replay=!ample && n<=NemoRun::FEW && speak && run.slotCount>=n*USED;
+        const int span=std::min(contextLimit,((at+n-1)/4096+1)*4096),mode=((span/4096)*2+everyRow)*8+n-1;
+        int part=0;
         std::fill(run.idsHost,run.idsHost+40*n*USED,-1);
-        for(int i=0,recalled=0,searched=-1;i<40 && broken.empty();i++){
+        auto play=[&](auto steps){
+            if(!replay){
+                steps();
+                return;
+            }
+            void*& graph=run.graphs[mode*64+part++];
+            if(!graph){
+                void* taken=nullptr;
+                if(queue.beginCapture(stream,0)) broken="graph";
+                else{
+                    steps();
+                    if((queue.endCapture(stream,&taken) || queue.instantiate(&graph,taken,0)) && broken.empty()) broken="graph";
+                    if(taken) queue.graphDestroy(taken);
+                }
+            }
+            if(broken.empty() && queue.graphLaunch(graph,stream)) broken="graph launch";
+        };
+        const uint64_t none=0;
+        auto attend=[&](int i){
             DeepRun::Block& L=run.blocks[i];
+            const uint64_t lanes=at4(run.lanes,4*H),coefF=at4(run.coefF,24),y=at4(run.y,H),list=at4(run.list,512);
             if(L.recallGate){
-                queue.copyUp(run.answer,run.bookHost+(size_t)recalled++*n*6144,(size_t)n*6144*4,stream);
+                go("deepBook",n*DeepRun::COLS,1,32,8,run.bookSeen+(uint64_t)(i>1?whole+start:start)*DeepRun::COLS*110,run.answer,tables);
                 pack(run.answer,6144);
                 mul(L.recall,run.answer,run.told);
-                go("deepRecall",4,n,256,1,run.told,L.recallGate,run.lanes);
+                go("deepRecall",4,n,256,1,run.told,L.recallGate,lanes);
             }
-            const uint64_t ring=run.ring+(uint64_t)i*DeepRun::RING*1024,freq=run.freq[L.ratio>0],none=0;
-            go("deepMix",n,1,256,1,run.lanes,L.mixAttn[0],L.mixAttn[1],L.mixAttn[2],run.coefA);
-            go("deepJoin",n,1,256,1,run.lanes,run.coefF,L.norm,run.x,run.packed,run.scales,run.sums);
+            const uint64_t ring=run.ring+(uint64_t)i*DeepRun::RING*1024,freq=run.freq[L.ratio>0];
+            go("deepMix",n,1,256,1,lanes,L.mixAttn[0],L.mixAttn[1],L.mixAttn[2],run.coefA);
+            go("deepJoin",n,1,256,1,lanes,coefF,L.norm,run.x,run.packed,run.scales,run.sums);
+            if(ample) narrow(run.x,H,run.narrow);
             mul(L.attnKv,run.x,run.raw);
-            go("deepKeep",n,1,256,1,run.raw,L.kvNorm,freq,at,ring);
+            go("deepKeep",n,1,256,1,run.raw,L.kvNorm,freq,place,ring);
             if(L.cells){
                 mul(L.squeeze,run.x,run.raw);
                 if(L.ratio==2) mul(L.note,run.x,run.rawNote);
-                go("deepSqueeze",n,1,256,1,run.raw,run.rawNote,L.past,at,L.ratio,L.squeezeNorm,freq,run.plain,L.cells);
+                go("deepSqueeze",n,1,256,1,run.raw,run.rawNote,L.past,place,L.ratio,L.squeezeNorm,freq,run.plain,L.cells);
             }
             if(L.markAsk.at) mul(L.lift,run.x,run.lift);
             mul(L.attnQa,run.x,run.qr);
             if(L.cells){
                 pack(run.plain,512);
                 mul(L.markIn,run.plain,run.marks);
-                go("deepMark",n,1,128,1,run.marks,L.markNorm,freq,at,L.ratio,L.marks);
+                go("deepMark",n,1,128,1,run.marks,L.markNorm,freq,place,L.ratio,L.marks);
             }
             go("deepNorm",n,1,256,1,run.qr,L.qNorm,1280,run.qr,run.packed,run.scales,run.sums);
+            if(ample) narrow(run.qr,1280,run.narrow);
             mul(L.attnQb,run.qr,run.q);
             if(L.markAsk.at){
                 mul(L.markAsk,run.qr,run.ask);
-                go("deepSpin",n*4,1,32,8,run.ask,128,n*32,32,at,freq);
-                const int rows=(at+n)/L.ratio,groups=(rows+7)/8;
-                const bool narrow=searched>=0 && run.blocks[searched].source==20 && groups>2048;
-                if(rows){
-                    go("deepScan",(rows+255)/256,n,256,1,run.ask,run.lift,run.blocks[L.source].marks,at,L.ratio,narrow?run.open:none,groups,run.notes,rows);
-                    go("deepPick",n,1,1024,1,run.notes,at,L.ratio,rows,run.list);
+                go("deepSpin",n*4,1,32,8,run.ask,128,n*32,32,place,freq);
+                const int rows=span/L.ratio,groups=(rows+7)/8;
+                for(int s=0;s<n;s+=NemoRun::SMALL){
+                    const int some=std::min(NemoRun::SMALL,n-s);
+                    const uint64_t here=place+s/NemoRun::SMALL*4,open=run.open+(uint64_t)(start+s)*groups;
+                    go("deepScan",(rows+255)/256,some,256,1,run.ask+s*4096ULL*4,run.lift+s*32*4,run.blocks[L.source].marks,here,L.ratio,i>20 && groups>2048?open:none,groups,run.notes,rows);
+                    go("deepPick",some,1,1024,1,run.notes,here,L.ratio,rows,list+s*2048);
                     if(i==20 && groups>2048){
-                        go("deepPeak",(groups+255)/256,n,256,1,run.notes,at,rows,run.tops,groups);
-                        go("deepOpen",n,1,1024,1,run.tops,at,groups,run.cand,run.open);
+                        go("deepPeak",(groups+255)/256,some,256,1,run.notes,here,rows,run.tops,groups);
+                        go("deepOpen",some,1,1024,1,run.tops,here,groups,run.cand,open);
                     }
                 }
-                searched=i;
             }
-            go("deepSpin",n*8,1,32,8,run.q,512,n*64,64,at,freq);
-            go("deepLook",8,n,256,1,run.q,ring,L.source<0?none:run.blocks[L.source].cells,run.list,L.sinks,at,L.ratio,freq,run.answer,run.packed,run.scales,run.sums);
-            go("deepGroups"+std::to_string(L.outA.type),1024,n,32,8,L.outA.at,L.outA.stride,run.answer,run.packed,run.scales,run.sums,run.low,tables);
-            pack(run.low,8192);
-            mul(L.outB,run.low,run.y);
-            go("deepSpread",H/256,n,256,1,run.lanes,run.y,run.coefA);
+            go("deepSpin",n*8,1,32,8,run.q,512,n*64,64,place,freq);
+            go("deepLook",8,n,256,1,run.q,ring,L.source<0?none:run.blocks[L.source].cells,list,L.sinks,place,L.ratio,freq,run.answer,run.packed,run.scales,run.sums);
+            if(ample){
+                go("deepDeal",n*64,1,256,1,run.answer,run.narrow,4096,n,8);
+                for(int g=0;g<8;g++) go("nemoWide"+std::to_string(L.outA.type),8,(n+63)/64,256,1,Task{L.outA.at+g*1024*L.outA.stride,L.outA.stride,run.narrow+(uint64_t)g*n*8192,0,0,0,run.low+(uint64_t)g*n*4096,1024,4096,0,n,0},tables);
+                go("deepBack",n*16,1,256,1,run.low,run.narrow,1024,n,8);
+                slim=run.narrow;
+            }else{
+                go("deepGroups"+std::to_string(L.outA.type),1024,n,32,8,L.outA.at,L.outA.stride,run.answer,run.packed,run.scales,run.sums,run.low,tables);
+                pack(run.low,8192);
+            }
+            mul(L.outB,run.low,y);
+            go("deepSpread",H/256,n,256,1,lanes,y,run.coefA);
 
-            go("deepMix",n,1,256,1,run.lanes,L.mixFf[0],L.mixFf[1],L.mixFf[2],run.coefF);
-            go("deepJoin",n,1,256,1,run.lanes,run.coefA,L.ffNorm,run.x,run.packed,run.scales,run.sums);
+            go("deepMix",n,1,256,1,lanes,L.mixFf[0],L.mixFf[1],L.mixFf[2],coefF);
+            go("deepJoin",n,1,256,1,lanes,run.coefA,L.ffNorm,run.x,run.packed,run.scales,run.sums);
+            if(ample) narrow(run.x,H,run.thin+(uint64_t)start*H*2);
             mul(L.router,run.x,run.scores);
-            go("deepRoute",n,1,384,1,run.scores,L.bias,run.idsSeen+(uint64_t)i*n*USED*4,run.shares);
+            go("deepRoute",n,1,384,1,run.scores,L.bias,run.idsSeen+((uint64_t)i*whole+start)*USED*4,at4(run.shares,USED),run.x,replay?run.latentSeen:none);
+            // mientras se buscan los expertos la tarjeta hace el que comparten todas
             mul(L.gateShared,run.x,run.wide1);
             mul(L.upShared,run.x,run.wide2);
             go("deepBend",n*FF/256,1,256,1,run.wide1,run.wide2,run.wide1,run.packed,run.scales,run.sums);
-            mul(L.downShared,run.wide1,run.y);
-
-            if(queue.streamSync(stream)) broken="the card stopped";
-            const int* wanted=run.idsHost+i*n*USED;
-            for(int k=0;k<n*USED;k++) if(wanted[k]<0 || wanted[k]>=MANY) broken="routing";
+            if(ample) narrow(run.wide1,FF,run.narrow);
+            mul(L.downShared,run.wide1,y);
+            for(int k=0;k<2;k++) if(ample && cutRows[k]==(int)from+start+n && deepRoom(cutSlots[k])){
+                char* room=(char*)hostSnapshots[cutSlots[k]];
+                queue.copyDown(room+(ring-run.ring),ring,DeepRun::RING*1024,stream);
+                if(L.past) queue.copyDown(room+(L.past-run.ring),L.past,DeepRun::RING*4096,stream);
+                savedTokens[cutSlots[k]]=at+start+n;
+                cutKept[k]=true;
+            }
+        };
+        auto enter=[&]{
+            if(!start) queue.copyUp(run.place,run.placeHost,ends.size()*(ample?EACH:1)*4,stream);
+            queue.copyUp(run.words,run.wordsHost,(size_t)n*H*4,stream);
+            go("deepEnter",H/256,n,256,1,run.words,at4(run.lanes,4*H),at4(run.coefF,24));
+        };
+        auto experts=[&](int i,int first,int count){
+            DeepRun::Block& L=run.blocks[i];
+            go("nemoCall",std::max(n*H/256,(count+255)/256),1,256,1,run.jobsSeen+(uint64_t)(i*n*USED+first)*sizeof(Job),run.jobs,count,run.x,n*H/32,run.packed,run.scales,run.sums);
+            go("deepRise"+std::to_string(L.upType),FF/8,count,32,8,run.jobs,L.upBytes/(2*FF),run.x,run.packed,run.scales,run.sums,run.middle,tables);
+            go("quantizeInput",count*FF/256,1,32,8,run.middle,count*FF,run.packed,run.scales,run.sums);
+            go("nemoExpert"+std::to_string(L.downType),H/8,count,32,8,run.jobs,1,L.downBytes/H,run.middle,run.packed,run.scales,run.sums,run.parts,H,FF,tables);
+        };
+        auto speech=[&]{
+            go("deepJoin",n,1,256,1,at4(run.lanes,4*H),at4(run.coefF,24),run.headNorm,run.x,run.packed,run.scales,run.sums);
+            const uint64_t x=run.x+(uint64_t)(n-many)*H*4;
+            const int all=n;
+            n=many;
+            if(all>many) pack(x,H);
+            mul(run.head,x,run.logits);
+            n=all;
+        };
+        // texto largo: cada experto trabaja una vez para todas las palabras que lo pidieron. Primero los que ya estan
+        // en la tarjeta, y los demas van pasando por unos pocos puestos
+        struct Tile{uint64_t weights;int first,have;};
+        struct Crew{int tile,tiles;std::vector<std::pair<int,int>> bring;};
+        auto listen=[&](int* wanted){
+            auto began=std::chrono::steady_clock::now();
+            for(int k=0,turns=0;k<n*USED && broken.empty();){
+                if(((std::atomic<int>*)wanted)[k].load(std::memory_order_acquire)>=0) k++;
+                else if(++turns%256==0){
+                    int state=queue.query(stream);
+                    if(state && state!=600) broken="the card stopped";
+                }
+            }
+            run.waitMs+=since(began);
+            for(int k=0;k<n*USED;k++) if(wanted[k]>=MANY) broken="routing";
+        };
+        auto call=[&](const DeepRun::Block& L,const std::vector<int>& all){
+            std::vector<WIN32_MEMORY_RANGE_ENTRY> parts;
+            for(int e : all) for(const TensorInfo* t : {L.gateHome,L.upHome,L.downHome}) parts.push_back({(PVOID)(maps[t->file].base+t->offset+e*(t->bytes/MANY)),(SIZE_T)(t->bytes/MANY)});
+            if(!parts.empty()) PrefetchVirtualMemory(GetCurrentProcess(),parts.size(),parts.data(),0);
+        };
+        auto lead=[&](int i){
+            DeepRun::Block& L=run.blocks[i];
+            int* wanted=run.idsHost+i*n*USED;
+            listen(wanted);
+            if(!broken.empty()) return;
+            int asked[DeepRun::MANY]={},spot[DeepRun::MANY];
+            for(int k=0;k<n*USED;k++) asked[wanted[k]]++;
+            std::vector<int> order,late,away;
+            L.age(n);
+            for(int e=0;e<MANY;e++) if(asked[e]){
+                (L.slotOf[e]>=0?order:late).push_back(e);
+                if(L.slotOf[e]<0 && !L.find(e)) away.push_back(e);
+                run.count(i,e,asked[e]);
+                L.score[e]+=asked[e]*std::min(1.f,NemoRun::LIFE/float(n));
+            }
+            run.hits+=order.size();
+            run.misses+=late.size();
+            // los menos pedidos dejan su puesto a los que van pasando
+            const int team=std::clamp(run.slotCount/16,1,8);
+            std::vector<int> ring(run.slotCount);
+            std::iota(ring.begin(),ring.end(),0);
+            std::sort(ring.begin(),ring.end(),[&](int a,int b){return L.used[a]!=L.used[b]?L.used[a]<L.used[b]:a<b;});
+            ring.resize(std::min<size_t>(team*NemoRun::SETS,late.size()));
+            std::vector<char> leaves(run.slotCount);
+            for(int slot : ring) leaves[slot]=1;
+            std::stable_partition(order.begin(),order.end(),[&](int e){return leaves[L.slotOf[e]]!=0;});
+            const uint64_t one=L.upBytes+L.downBytes;
+            char* desk=run.jobsHost+i*DeepRun::desk(n);
+            Tile* tiles=(Tile*)desk;
+            const int tileRoom=n*USED/64+512;
+            int *rowOf=(int*)(tiles+tileRoom),*homeOf=rowOf+n*USED,tileCount=0,jobCount=0;
+            std::vector<Crew> crews(1);
+            auto add=[&](int e,int slot){
+                spot[e]=jobCount;
+                for(int f=0;f<asked[e];f+=64) tiles[tileCount++]={L.slots+slot*one,jobCount+f,std::min(64,asked[e]-f)};
+                jobCount+=asked[e];
+                crews.back().tiles=tileCount-crews.back().tile;
+            };
+            crews[0]={0,0,{}};
+            for(int e : order) add(e,L.slotOf[e]);
+            for(int e : late){
+                if(crews.size()==1 || (int)crews.back().bring.size()==team) crews.push_back({tileCount,0,{}});
+                Crew& c=crews.back();
+                int slot=ring[(crews.size()-2)%NemoRun::SETS*team+c.bring.size()];
+                c.bring.push_back({e,slot});
+                add(e,slot);
+            }
+            for(int k=0;k<n*USED;k++){
+                int at=spot[wanted[k]]++;
+                rowOf[at]=k/USED;
+                homeOf[at]=k;
+            }
+            const uint64_t rowsAt=run.jobs+tileRoom*sizeof(Tile),homesAt=rowsAt+n*USED*4;
+            queue.copyUp(run.jobs,desk,DeepRun::desk(n),stream);
+            auto work=[&](const Crew& c){
+                // en run.middle caben 4096 pedidos, 64 trozos nunca pasan de ahi
+                for(int k=c.tile;k<c.tile+c.tiles;k+=64){
+                    const int many=std::min(64,c.tile+c.tiles-k),jobs=tiles[k].first,count=tiles[k+many-1].first+tiles[k+many-1].have-jobs;
+                    const uint64_t list=run.jobs+k*sizeof(Tile);
+                    go("nemoWide"+std::to_string(L.upType),2*FF/128,many,256,1,Task{0,L.upBytes/(2*FF),run.thin,list,rowsAt,homesAt,run.middle,2*FF,H,4,n,jobs},tables);
+                    go("deepFuse",5,count,256,1,run.middle,run.fused);
+                    go("nemoWide"+std::to_string(L.downType),H/128,many,256,1,Task{L.upBytes,L.downBytes/H,run.fused,list,rowsAt,homesAt,run.parts,H,FF,5,n,jobs},tables);
+                }
+            };
+            call(L,away);
+            // los del disco llegan en el orden en que suben, de a muchos para que trabajen todos los hilos
+            int landed=0,taken=0;
+            auto pick=[&]{
+                if(taken==landed){
+                    queue.streamSync(copyStream);
+                    int many=std::min<int>(NemoRun::LAND,(int)away.size()-landed);
+                    pool.run(many,[&](int k){deepFetch(maps,L,away[landed+k],run.landing+(landed+k)%(NemoRun::LAND*2)*one);});
+                    landed+=many;
+                }
+                return run.landing+taken++%(NemoRun::LAND*2)*one;
+            };
+            auto bring=[&](int c){
+                int set=(c-1)%NemoRun::SETS;
+                queue.streamWait(copyStream,c>NemoRun::SETS?run.freed[set]:run.cleared,0);
+                for(auto& b : crews[c].bring){
+                    const char* home=L.find(b.first);
+                    if(L.owner[b.second]>=0) L.slotOf[L.owner[b.second]]=-1;
+                    L.owner[b.second]=b.first;
+                    L.slotOf[b.first]=b.second;
+                    if(queue.copyUp(L.slots+b.second*one,home?home:pick(),one,copyStream)) broken="expert copy";
+                }
+                queue.eventRecord(run.moved[set],copyStream);
+                queue.query(copyStream);
+            };
+            work(crews[0]);
+            queue.eventRecord(run.cleared,stream);
+            queue.query(stream);
+            for(int c=1;c<(int)crews.size() && c<=NemoRun::SETS;c++) bring(c);
+            for(int c=1;c<(int)crews.size();c++){
+                queue.streamWait(stream,run.moved[(c-1)%NemoRun::SETS],0);
+                work(crews[c]);
+                queue.eventRecord(run.freed[(c-1)%NemoRun::SETS],stream);
+                queue.query(stream);
+                if(c+NemoRun::SETS<(int)crews.size()) bring(c+NemoRun::SETS);
+            }
+            for(int slot=0;slot<run.slotCount;slot++) if(L.owner[slot]>=0 && asked[L.owner[slot]]) L.used[slot]=run.clock+asked[L.owner[slot]];
+        };
+        for(int i=0;ample && i<=40 && broken.empty();i++){
+            pieces([&]{
+                if(!i){
+                    queue.streamSync(stream);
+                    open();
+                    enter();
+                }else{
+                    go("deepBlend",H/256,n,256,1,run.parts+(uint64_t)start*USED*H*2,at4(run.shares,USED),at4(run.y,H));
+                    go("deepSpread",H/256,n,256,1,at4(run.lanes,4*H),at4(run.y,H),at4(run.coefF,24));
+                }
+                if(i<40) attend(i);
+                else if(speak && start+n==whole){
+                    const int all=n;
+                    start+=n-1;
+                    n=1;
+                    ample=false;
+                    speech();
+                    ample=true;
+                    start-=all-1;
+                    n=all;
+                }
+            });
+            if(i<40 && broken.empty()) lead(i);
+            if(stopGenerating && broken.empty()) broken="generation cancelled";
+        }
+        if(ample) run.clock+=n+1;
+        // cada tramo va desde los expertos de una capa hasta que la siguiente decide los suyos
+        for(int i=ample?41:0;i<=40 && broken.empty();i++){
+            play([&]{
+                if(!i) enter();
+                else{
+                    if(replay) experts(i-1,0,n*USED);
+                    go("deepGather",H/256,n,256,1,run.parts,run.shares,run.y,run.jobs,run.handsSeen,replay?run.readySeen:none);
+                    go("deepSpread",H/256,n,256,1,run.lanes,run.y,run.coefF);
+                }
+                if(i<40) attend(i);
+                else if(speak) speech();
+            });
+            // la tarjeta ya sigue con los suyos, mientras la cpu hace los que faltaban
+            if(!run.away.empty()){
+                queue.query(stream);
+                auto began=std::chrono::steady_clock::now();
+                run.helped+=run.away.size();
+                run.work(pool,run.latentHost,n);
+                run.ready->store(1,std::memory_order_release);
+                run.handsMs+=since(began);
+            }
+            if(i==40) break;
+            DeepRun::Block& L=run.blocks[i];
+            int* wanted=run.idsHost+i*n*USED;
+            listen(wanted);
             if(!broken.empty()) break;
             L.age(n);
             for(int k=0;k<n*USED;k++){
                 L.score[wanted[k]]++;
                 run.count(i,wanted[k],1);
             }
-            struct Job{uint64_t up,down;int row,at;};
             Job* jobs=(Job*)run.jobsHost+i*n*USED;
             const uint64_t one=L.upBytes+L.downBytes;
+            // el que solo esta en el disco se queda en la ram en lugar del que menos piden
+            if((int)L.lives.size()<MANY){
+                std::vector<char> asked(MANY);
+                std::vector<int> missing,quiet;
+                for(int k=0;k<n*USED;k++) asked[wanted[k]]=1;
+                for(int e=0;e<MANY;e++) if(asked[e] && L.slotOf[e]<0 && !L.find(e)) missing.push_back(e);
+                if(!missing.empty()){
+                    call(L,missing);
+                    for(int h=0;h<(int)L.lives.size();h++) if(!asked[L.lives[h]]) quiet.push_back(h);
+                    int swaps=(int)std::min(missing.size(),quiet.size());
+                    std::partial_sort(quiet.begin(),quiet.begin()+swaps,quiet.end(),[&](int a,int b){return L.score[L.lives[a]]<L.score[L.lives[b]];});
+                    queue.streamSync(copyStream);
+                    for(int k=0;k<swaps;k++){
+                        L.homeOf[L.lives[quiet[k]]]=-1;
+                        L.lives[quiet[k]]=missing[k];
+                        L.homeOf[missing[k]]=quiet[k];
+                    }
+                    pool.run(swaps,[&](int k){deepFetch(maps,L,missing[k],L.find(missing[k]));});
+                }
+            }
+            const bool share=replay && hostDotType(L.upType) && hostDotType(L.downType);
             // si no caben todos los que piden estas palabras se hace en varias tandas
             for(int done=0;done<n*USED && broken.empty();){
                 run.clock++;
                 if(done) queue.streamSync(stream);
-                const int first=done;
+                int first=done,sent=0;
                 for(;done<n*USED;done++){
                     int e=wanted[done],slot=L.slotOf[e];
+                    int weak=slot<0?L.weakest(run.clock):-1;
+                    const char* home=slot<0?L.find(e):nullptr;
+                    if(home && share && (weak<0 || (L.owner[weak]>=0 && L.score[e]<=L.score[L.owner[weak]]+1))){
+                        run.away.push_back({(const uint8_t*)home,&L,done/USED,run.handsHost+(size_t)done*H});
+                        jobs[done]={0,0,done/USED,done};
+                        continue;
+                    }
                     if(slot<0){
-                        if((slot=L.weakest(run.clock))<0) break;
+                        if((slot=weak)<0) break;
                         if(L.owner[slot]>=0) L.slotOf[L.owner[slot]]=-1;
                         L.owner[slot]=e;
                         L.slotOf[e]=slot;
-                        std::vector<char> made;
-                        const char* home=L.find(e);
-                        if(!home){
-                            made.resize(one);
+                        if(home) queue.copyUp(L.slots+slot*one,home,one,copyStream);
+                        else{
+                            std::vector<char> made(one);
                             deepFetch(maps,L,e,made.data());
-                            home=made.data();
+                            cudaLink().copyUp(L.slots+slot*one,made.data(),one);
                         }
-                        cudaLink().copyUp(L.slots+slot*one,home,one);
+                        sent++;
                         run.misses++;
                     }else run.hits++;
                     L.used[slot]=run.clock;
                     jobs[done]={L.slots+slot*one,L.slots+slot*one+L.upBytes,done/USED,done};
                 }
-                const int count=done-first;
-                queue.copyUp(run.jobs,jobs+first,count*sizeof(Job),stream);
-                pack(run.x,H);
-                go("deepRise"+std::to_string(L.upType),FF/8,count,32,8,run.jobs,L.upBytes/(2*FF),run.x,run.packed,run.scales,run.sums,run.middle,tables);
-                go("quantizeInput",count*FF/256,1,32,8,run.middle,count*FF,run.packed,run.scales,run.sums);
-                go("nemoExpert"+std::to_string(L.downType),H/8,count,32,8,run.jobs,1,L.downBytes/H,run.middle,run.packed,run.scales,run.sums,run.parts,H,FF,tables);
+                run.ready->store(run.away.empty(),std::memory_order_release);
+                if(sent){
+                    queue.eventRecord(moved[0],copyStream);
+                    queue.query(copyStream);
+                    queue.streamWait(stream,moved[0],0);
+                }
+                if(!replay) experts(i,first,done-first);
             }
-            go("deepGather",H/256,n,256,1,run.parts,run.shares,run.y);
-            go("deepSpread",H/256,n,256,1,run.lanes,run.y,run.coefF);
+        }
+        if(measure && replay){
+            static int words=0;
+            if(++words%32==0){
+                std::cout<<"deep: 32 steps, waiting for the card "<<(int)run.waitMs<<" ms, cpu experts "<<(int)run.handsMs<<" ms ("<<run.helped<<"), on the card "<<run.hits<<", sent "<<run.misses<<std::endl;
+                run.waitMs=run.handsMs=0;
+                run.helped=run.hits=run.misses=0;
+            }
         }
         if(broken.empty() && speak){
-            const int skip=everyRow?0:n-1,many=n-skip,all=n;
-            go("deepJoin",n,1,256,1,run.lanes,run.coefF,run.headNorm,run.x,run.packed,run.scales,run.sums);
-            const uint64_t x=run.x+(uint64_t)skip*H*4;
-            n=many;
-            if(skip) pack(x,H);
-            mul(run.head,x,run.logits);
-            n=all;
             size_t old=result.size(),size=(size_t)many*129280;
             result.resize(old+size);
             if(queue.streamSync(stream) || cudaLink().copyDown(result.data()+old,run.logits,size*4)) broken="the card stopped";
         }
-        for(int k=0;k<2;k++) if(broken.empty() && cutRows[k]==(int)from+n && deepKeep(cutSlots[k],true)) cutKept[k]=true;
+        for(int k=0;k<2;k++) if(broken.empty() && !ample && cutRows[k]==(int)from+n && deepKeep(cutSlots[k],true)) cutKept[k]=true;
     }
     if(!broken.empty()){
         reset();

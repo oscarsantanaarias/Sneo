@@ -1614,7 +1614,7 @@ template<int TYPE, int N, bool DIRECT>
 __device__ __forceinline__ void typedRows(const u8* weights, u64 rowBytes, const i8* packed, const float* scales, const int* sums, const i8* fine, const float* fineScales, const int* fineSums, float* output, int rows, int cols, int stageBytes, const GridTables& t, int place = blockIdx.x) {
     extern __shared__ __align__(16) u8 stage[];
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int row = place * 8 + warp;
+    int row = place * (DIRECT ? 8 : (int)(blockDim.x >> 5)) + warp;
     if(row >= rows) return;
     const u8* line = weights + rowBytes * row;
     const u8* line0 = line;

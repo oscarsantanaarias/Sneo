@@ -86,8 +86,7 @@ export const startData = async () => {
     model: defaultModel,
     accessMode: 'manual',
     language: 'en',
-    contextMessages: 16,
-    maxToolLoops: 7
+    contextMessages: 16
   });
 
   await ensureJson(paths.modelsFile, {
@@ -149,6 +148,9 @@ export const updateChats = (change) => {
   return next;
 };
 
+// pasos por pregunta: 7 y 50 los guardaba la app sola y cortaban tareas largas, los bucles los para watch.js
+const stepsOf = value => [0, 7, 50].includes(Number(value) || 0) ? 200 : Math.min(500, Math.max(1, Number(value)));
+
 export const readSettings = async () => {
   const data = await readJson(paths.settingsFile, {});
 
@@ -159,7 +161,7 @@ export const readSettings = async () => {
     allowNetwork: data.allowNetwork === true,
     language: ['es', 'en'].includes(data.language) ? data.language : 'en',
     contextMessages: Number(data.contextMessages || 16),
-    maxToolLoops: Number(data.maxToolLoops || 7),
+    maxToolLoops: stepsOf(data.maxToolLoops),
     numCtx: Number(data.numCtx) > 0 ? Number(data.numCtx) : null,
     temperature: typeof data.temperature === 'number' ? data.temperature : null,
     thinkDepth: ['off', 'light', 'normal', 'deep', 'full'].includes(data.thinkDepth) ? data.thinkDepth : 'normal',

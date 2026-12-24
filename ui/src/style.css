@@ -879,6 +879,34 @@ textarea:focus {
   justify-content: flex-end;
 }
 
+.message-delete {
+  order: -1;
+  align-self: center;
+  margin-right: 6px;
+  padding: 6px 8px;
+  color: var(--text-dim);
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.message-row-user:hover .message-delete,
+.message-delete:focus-visible {
+  opacity: 1;
+}
+
+.message-delete:hover {
+  color: var(--accent);
+}
+
+@media (hover: none) {
+  .message-delete {
+    opacity: 1;
+  }
+}
+
 .user-bubble {
   max-width: min(78%, 560px);
   padding: 9px 14px;

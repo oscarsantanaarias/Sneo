@@ -1798,7 +1798,7 @@ Do not delete files unless the user clearly asks.
     currentUser.content = currentUser.content.slice(0, summaryLength) + `ACTIVE TOOLS IN THIS SESSION (${activeToolNames.length}): ${activeToolNames.join(', ')}.\n\n${currentUser.content.slice(summaryLength)}`;
   }
   const asksForTool = /\b(ghidra|ida|decompil|disassembl|xref|read_file|list_files|search_files|grep|sandbox|terminal|run_command|web_search|web_fetch|plugin|memory|re_search|re_map)\b/i.test(String(message || ''));
-  const maxToolLoops = Math.max(1, Number(settings.maxToolLoops) || 50);
+  const maxToolLoops = Math.max(1, Number(settings.maxToolLoops) || 200);
   const verifyTools = ['sandbox_run', 'run_command'];
   const announcesWork = (text) => /\b(i['’ ]?will|i'?ll|let me|i'?m going to|i am going to|i need to|i have to|tengo que|debo|let me actually|i apologize.*let me|you['’]re right.*let me|first,?\s+i|next,?\s+i|voy a|vamos a|empiezo|primero (voy|creo|armo|hago)|let'?s (start|build|create|set ?up|do)|building|writing|creating|generating|implementing|coding|scaffolding|setting up|construyendo|creando|escribiendo|armando|generando|implementando)\b/i.test(String(text || ''));
 
@@ -2213,7 +2213,7 @@ Do not delete files unless the user clearly asks.
     onEvent?.({type: 'tool', tool: stopReason ? `stopped (${stopReason}), writing what was found` : 'final synthesis: concluding with what was investigated'});
     messages.push({role: 'user', content: stopReason
       ? `STOP using tools now: ${stopNote} With what you already found, give the user your best concrete answer: what you found, in which files or functions, and what is still unconfirmed. Do not call tools.`
-      : 'You can no longer use tools (step budget is used up). With EVERYTHING you investigated so far, give the user your BEST concrete answer/conclusion: what you found, in which files/functions, and your hypothesis. If something is unconfirmed, say it explicitly. Do NOT ask for a more concrete instruction, do NOT call tools: reply with what you have.'});
+      : 'You can no longer use tools (this turn reached its limit of steps). With EVERYTHING you investigated so far, give the user your BEST concrete answer/conclusion: what you found, in which files/functions, and your hypothesis. If something is unconfirmed, say it explicitly. Do NOT ask for a more concrete instruction, do NOT call tools: reply with what you have. If the task is not finished, end by saying what is left and that writing "continue" goes on from here.'});
 
     let finalAnswer = '';
 

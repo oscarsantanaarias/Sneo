@@ -326,3 +326,31 @@ test('a project image is served as an image and nothing else is', async () => {
   assert.equal((await get('gone.png')).status, 404);
   assert.equal((await get('../../outside.png')).status, 500);
 });
+
+test('deleting a question takes its answer and nothing else', async () => {
+  const api = async (url, method, body) => {
+    const res = await fetch(`${base}/api${url}`, {method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    return {status: res.status, body: await res.json()};
+  };
+  const {chat} = (await api('/chats', 'POST', {title: 'secret one'})).body;
+  const say = (role, content, more) => ({role, content, ...more});
+  await api(`/chats/${chat.id}`, 'PUT', {messages: [say('assistant', 'hello'), say('user', 'secret one'), say('assistant', 'part'), say('user', 'also this', {steer: true}), say('assistant', 'done'), say('user', 'two'), say('assistant', 'answer two')]});
+
+  assert.equal((await api(`/chats/${chat.id}/messages/1`, 'DELETE', {content: 'other text'})).status, 409);
+  assert.equal((await api(`/chats/${chat.id}/messages/2`, 'DELETE', {content: 'part'})).status, 409);
+  assert.equal((await api(`/chats/${chat.id}/messages/1`, 'DELETE', {content: 'secret one'})).body.count, 4);
+  assert.equal((await api(`/chats/${chat.id}/messages/1`, 'DELETE', {content: 'two'})).body.count, 2);
+
+  const saved = await (await fetch(`${base}/api/chats/${chat.id}`)).json();
+  assert.deepEqual(saved.chat.messages.map(item => item.content), ['hello']);
+  assert.equal(saved.chat.title, 'New chat');
+});
+
+test('the old step limits of 7 and 50 no longer cut a task', async () => {
+  for(const [saved, steps] of [[7, 200], [50, 200], [undefined, 200], [8, 8], [120, 120], [9000, 500]]){
+    writeSettings({maxToolLoops: saved});
+    assert.equal((await readSettings()).maxToolLoops, steps);
+  }
+
+  writeSettings();
+});

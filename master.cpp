@@ -2396,7 +2396,25 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
         for(const GpuModel::Shelf& s : shelves) most = std::max(most, reuseOf(ids, s.tokens, s.turn, s.first));
         return most;
     };
-    hooks.forward = [&](const std::vector<int>& ids, size_t, std::vector<float>& logits) {
+    // el mismo texto se puede partir de otra forma al volver en la charla: si dice lo mismo valen las palabras que ya se leyeron
+    auto sameWords = [&](std::vector<int>& ids, const std::vector<int>& held) {
+        size_t same = 0;
+        while(same < held.size() && same < ids.size() && held[same] == ids[same]) same++;
+        if(same < 2 || same == held.size() || same == ids.size()) return;
+        std::string had, now;
+        for(size_t i = same; i < held.size(); i++) had += tokenizer.tokenText(held[i]);
+        size_t next = same;
+        while(next < ids.size() && now.size() < had.size()) now += tokenizer.tokenText(ids[next++]);
+        if(now.compare(0, had.size(), had) != 0) return;
+        std::vector<int> joined = held, rest;
+        if(now.size() > had.size()) rest = tokenizer.encode(now.substr(had.size()), false);
+        joined.insert(joined.end(), rest.begin(), rest.end());
+        joined.insert(joined.end(), ids.begin() + next, ids.end());
+        if(joined.size() > held.size()) ids = joined;
+    };
+    hooks.forward = [&](const std::vector<int>& given, size_t, std::vector<float>& logits) {
+        std::vector<int> ids = given;
+        if(first && options.deep) sameWords(ids, brain.tokens());
         std::vector<int> feed = ids;
         auto run = [&](const std::vector<int>& part) {
             std::vector<int> positions(part.size());

@@ -384,6 +384,11 @@ struct GpuModel {
     void deepClose();
     bool deepRoom(int slot);
     bool deepKeep(int slot, bool keep);
+    bool loadDeepDraft();
+    bool deepGuess(int token, double temperature, double least, std::mt19937_64& random);
+    DraftTree deepChain(int token, double temperature, double least);
+    bool deepAccept(int count);
+    bool deepSettle(int count);
     std::vector<float> forwardDeep(const std::vector<int>& ids,const std::vector<int>& positions);
     bool loadNemo(int threads);
     std::vector<float> forwardNemo(const std::vector<int>& ids,const std::vector<int>& positions);
@@ -4773,6 +4778,7 @@ struct GpuModel {
         }
         int count = (int)accepted.size();
         if(nemo) return nemoAccept(count);
+        if(deep) return deepAccept(count);
         if(gemma){
             if(count < 1 || count > gemmaBuffers.everyCap) return false;
             tokens.resize(std::min(tokens.size(), savedTokens[1]));
@@ -4822,6 +4828,11 @@ struct GpuModel {
     }
 
     bool markRows(int rows) {
+        if(deep){
+            if(rows < 1 || rows > NEMO_TRAIL || (int)tokens.size() + rows > contextLimit) return false;
+            savedTokens[1] = tokens.size();
+            return true;
+        }
         if(nemo){
             if(rows < 1 || rows > NEMO_TRAIL || (int)tokens.size() + rows > contextLimit) return false;
             savedTokens[1] = tokens.size();
@@ -4840,7 +4851,7 @@ struct GpuModel {
     }
 
     bool rewindRows() {
-        if(muse){
+        if(muse || deep){
             if(savedTokens[1]>tokens.size()) return false;
             tokens.resize(savedTokens[1]);
             return true;
@@ -8572,3 +8583,4 @@ struct GpuModel {
 #include "nemo.h"
 #include "nemodraft.h"
 #include "deep.h"
+#include "deepdraft.h"

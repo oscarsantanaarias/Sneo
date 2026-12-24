@@ -201,6 +201,18 @@ struct Brain {
             // el borrador de nemochonk va en la carpeta DFlash2, al lado del modelo
             std::filesystem::path chonk = std::filesystem::path(path).parent_path() / "DFlash2" / "model.safetensors";
             if(wantDraft && std::filesystem::path(path).filename().string().rfind("NemoChonk", 0) == 0 && std::filesystem::exists(chonk)) next->draftBlock = chonk.string();
+            // el de deepseek es un archivo aparte, en la misma carpeta o en la de otra version del modelo
+            if(wantDraft && !std::getenv("SNEO_NO_DRAFT") && std::filesystem::path(path).filename().string().rfind("DeepSeek-V4.1-Flash", 0) == 0){
+                const std::filesystem::path home = std::filesystem::path(path).parent_path();
+                std::error_code code;
+                std::vector<std::filesystem::path> places = {home};
+                for(const auto& entry : std::filesystem::directory_iterator(home.parent_path(), code)) if(entry.is_directory(code) && entry.path() != home) places.push_back(entry.path());
+                next->draftBlock.clear();
+                for(const auto& place : places) for(const auto& entry : std::filesystem::directory_iterator(place, code)){
+                    const std::string name = entry.path().filename().string();
+                    if(next->draftBlock.empty() && name.rfind("DeepSeek-V4.1-Flash", 0) == 0 && name.find("DSpark") != std::string::npos && entry.path().extension() == ".gguf") next->draftBlock = entry.path().string();
+                }
+            }
             next->relayLimit = std::max(2, std::min(33, std::max(draftLength, copyReach) + 1));
             next->graphRows = std::max(5, std::min(9, std::max(draftLength, copyReach) + 1));
             next->foresee = foresee;

@@ -721,6 +721,13 @@ template<int T> __device__ __forceinline__ void nemoOpen(const u8* line,int cols
         float d=half(word(block+80)),m=half(word(block+82));
         scale=make_float2(d*(block[2*g]&15),d*(block[2*g+1]&15));
         less=make_float2(m*(block[2*g]>>4),m*(block[2*g+1]>>4));
+    }else if(T==41){
+        // un bit por peso: 1 suma y 0 resta
+        const u8* block=line+(u64)(u/4)*18;
+        u32 bits=load32(block+2+4*(u%4));
+        #pragma unroll
+        for(int i=0;i<8;i++) w[i]=(int)__vsub4(((((bits>>(4*i))&15u)*0x204081u)&0x01010101u)<<1,0x01010101u);
+        scale.x=scale.y=half(word(block));
     }else{
         const int per=groupsPerBlock(T);
         unpackGroup(T,line+(u64)(u/per)*blockBytes(T),u%per,w,scale.x,scale.y,less.x,t);
@@ -1005,9 +1012,9 @@ struct NemoRun {
         double ms[2] = {}, words[2] = {};
         uint64_t lastTime = 0;
         size_t lastSize = 0;
-        int mode = 0, rest = 4, rounds = 0;
+        int mode = 0, rest = 4, rounds = 0, most = REACH + 1;
         bool worth(uint64_t now, size_t size) {
-            if(lastSize && size > lastSize && size - lastSize <= REACH + 1){
+            if(lastSize && size > lastSize && (int)(size - lastSize) <= most){
                 ms[mode] = ms[mode] * 0.97 + (now - lastTime) / 1000.0;
                 words[mode] = words[mode] * 0.97 + (size - lastSize);
             }

@@ -2396,25 +2396,57 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
         for(const GpuModel::Shelf& s : shelves) most = std::max(most, reuseOf(ids, s.tokens, s.turn, s.first));
         return most;
     };
-    // el mismo texto se puede partir de otra forma al volver en la charla: si dice lo mismo valen las palabras que ya se leyeron
+    // el mismo texto se puede partir de otra forma al volver en la charla: si dice lo mismo valen las palabras que ya se leyeron.
+    // devuelve cuantas de las leidas siguen valiendo
     auto sameWords = [&](std::vector<int>& ids, const std::vector<int>& held) {
-        size_t same = 0;
-        while(same < held.size() && same < ids.size() && held[same] == ids[same]) same++;
-        if(same < 2 || same == held.size() || same == ids.size()) return;
-        std::string had, now;
-        for(size_t i = same; i < held.size(); i++) had += tokenizer.tokenText(held[i]);
-        size_t next = same;
-        while(next < ids.size() && now.size() < had.size()) now += tokenizer.tokenText(ids[next++]);
-        if(now.compare(0, had.size(), had) != 0) return;
-        std::vector<int> joined = held, rest;
-        if(now.size() > had.size()) rest = tokenizer.encode(now.substr(had.size()), false);
-        joined.insert(joined.end(), rest.begin(), rest.end());
-        joined.insert(joined.end(), ids.begin() + next, ids.end());
-        if(joined.size() > held.size()) ids = joined;
+        size_t mine = 0, theirs = 0;
+        while(mine < held.size() && theirs < ids.size() && held[mine] == ids[theirs]) { mine++; theirs++; }
+        if(mine < 2) return held.size();
+        size_t goodMine = mine, goodTheirs = theirs, x = 0, y = 0;
+        std::string had, now, before = tokenizer.tokenText(held[mine - 1]);
+        while(true){
+            if(x == had.size()){
+                if(mine == held.size()) break;
+                had = tokenizer.tokenText(held[mine++]);
+                x = 0;
+            }
+            // la respuesta vuelve sin los saltos de linea con los que empezo
+            const bool blank = x < had.size() && std::isspace((unsigned char)had[x]), opening = before == "</think>";
+            if(y == now.size() && !(blank && opening && theirs < ids.size() && !std::isspace((unsigned char)tokenizer.tokenText(ids[theirs])[0]))){
+                if(theirs == ids.size()) break;
+                now = tokenizer.tokenText(ids[theirs++]);
+                y = 0;
+            }
+            if(blank && opening && (y == now.size() || !std::isspace((unsigned char)now[y]))) x++;
+            else if(x < had.size() && y < now.size() && had[x] == now[y]) { x++; y++; before.clear(); }
+            else if(x < had.size() && y < now.size()) break;
+            if(x == had.size() && y == now.size()){
+                goodMine = mine;
+                goodTheirs = theirs;
+                if(had == "</think>") before = had;
+            }
+        }
+        std::vector<int> joined(held.begin(), held.begin() + goodMine);
+        if(mine == held.size() && x == had.size() && y < now.size()){
+            // lo leido termina a mitad de una palabra de la charla nueva
+            joined = held;
+            goodMine = held.size();
+            std::vector<int> rest = tokenizer.encode(now.substr(y), false);
+            joined.insert(joined.end(), rest.begin(), rest.end());
+            goodTheirs = theirs;
+        }
+        joined.insert(joined.end(), ids.begin() + goodTheirs, ids.end());
+        if(joined.size() < 2) return held.size();
+        ids = joined;
+        return std::min(goodMine, ids.size() - 1);
     };
     hooks.forward = [&](const std::vector<int>& given, size_t, std::vector<float>& logits) {
         std::vector<int> ids = given;
-        if(first && options.deep) sameWords(ids, brain.tokens());
+        if(first && options.deep){
+            const size_t valid = sameWords(ids, brain.tokens()), had = brain.tokens().size();
+            // las ultimas 500 se pueden quitar sin leer nada otra vez
+            if(!side && valid < had && had - valid <= 500) brain.tokens().resize(valid);
+        }
         std::vector<int> feed = ids;
         auto run = [&](const std::vector<int>& part) {
             std::vector<int> positions(part.size());
@@ -2521,11 +2553,11 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
     uint64_t helperRowsBefore = brain.gpu ? brain.gpu->helper.rows : 0;
     double helperWaitBefore = brain.gpu ? brain.gpu->helperWaitMs : 0;
     std::string helperProblem = brain.gpu ? brain.gpu->helper.problem : "";
-    if(brain.gpu && engine.speculate && body["speculate"].truthy(brain.gpu->file.arch == "qwen4exp" || brain.gpu->drafting || brain.gpu->museFlash || brain.gpu->hy4 || brain.gpu->nemo)){
+    if(brain.gpu && engine.speculate && body["speculate"].truthy(brain.gpu->file.arch == "qwen4exp" || brain.gpu->drafting || brain.gpu->museFlash || brain.gpu->hy4 || brain.gpu->nemo || brain.gpu->deep)){
         hooks.guessStart = brain.gpu->tiedDraft || brain.gpu->hy4 ? 2 : 0;
         hooks.contextLimit = brain.gpu->contextLimit;
         hooks.verifyLimit = brain.gpu->hy4 ? brain.gpu->hyBuffers.everyCap : brain.gpu->drafting || brain.gpu->flash.ready ? brain.gpu->relayLimit : brain.gpu->verifyLimit;
-        if(brain.gpu->nemo){
+        if(brain.gpu->nemo || brain.gpu->deep){
             hooks.verifyLimit = GpuModel::NEMO_TRAIL;
             hooks.copyLeast = 8;
         }
@@ -2610,6 +2642,38 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
             hooks.treeKeep = [&](const std::vector<int>& path){
                 uint64_t asked = nowMicros();
                 bool ok = brain.gpu->nemoSettle((int)path.size());
+                commitMs += (nowMicros() - asked) / 1000.0;
+                return ok;
+            };
+        }
+        if(brain.gpu->deep && brain.gpu->deepRun->guess.ready){
+            static DraftPlanner planner;
+            hooks.planner = &planner;
+            NemoRun::Draft& draft = brain.gpu->deepRun->draft;
+            draft.lastSize = 0;
+            draft.rest = 4;
+            hooks.tree = [&](int token, DraftTree& tree, std::mt19937_64& random){
+                uint64_t asked = nowMicros();
+                if(!draft.worth(asked, brain.tokens().size()) || !brain.gpu->deepGuess(token, request.temperature, request.minP, random)) return false;
+                tree = brain.gpu->deepChain(token, request.temperature, request.minP);
+                proposeMs += (nowMicros() - asked) / 1000.0;
+                return tree.nodes.size() > 1;
+            };
+            hooks.treeRows = [&](const DraftTree& tree, std::vector<float>& rows){
+                uint64_t asked = nowMicros();
+                std::vector<int> ids, positions;
+                for(const DraftNode& node : tree.nodes){
+                    ids.push_back(node.id);
+                    positions.push_back((int)brain.tokens().size() + node.depth);
+                }
+                if(!brain.gpu->markRows((int)ids.size())) return false;
+                rows = brain.gpu->forwardAll(ids, positions);
+                verifyMs += (nowMicros() - asked) / 1000.0;
+                return !rows.empty();
+            };
+            hooks.treeKeep = [&](const std::vector<int>& path){
+                uint64_t asked = nowMicros();
+                bool ok = brain.gpu->deepSettle((int)path.size());
                 commitMs += (nowMicros() - asked) / 1000.0;
                 return ok;
             };

@@ -280,7 +280,9 @@ extern "C" __global__ void deepOpen(const float* tops,const int* place,int block
 // con pocas palabras sobran nucleos: cada cabeza reparte sus filas en 16 partes y luego se juntan
 extern "C" __global__ void deepGlance(const float* ask,const u16* ring,const u16* cells,const int* list,const float* sinks,const int* place,int ratio,float* out){
     int r=blockIdx.y,h=(blockIdx.x&7)*8+threadIdx.x/32,part=blockIdx.x/8,lane=threadIdx.x&31,p=*place+r;
-    int near=min(p+1,128),far=ratio?min((p+1)/ratio,512):0;
+    // en el borrador todas miran las 128 de antes y las cinco del grupo
+    if(ratio<0) p=*place+4;
+    int near=ratio<0?min(*place,128)+5:min(p+1,128),far=ratio>0?min((p+1)/ratio,512):0;
     ask+=((u64)r*64+h)*512;
     out+=(((u64)r*64+h)*16+part)*514;
     float q[16],v[16],k[16],top=part?-1e30f:sinks[h],all=part?0:1;
@@ -593,6 +595,8 @@ extern "C" __global__ void deepBlend(const u16* parts,const float* shares,float*
 }
 )";
 
+extern const char* deepGuessSource;
+
 struct DeepRun : NemoRun {
     static constexpr int LONG = 8192;   // las palabras que entran juntas en un texto largo
     static uint64_t desk(uint64_t words) { return (words * USED / 64 + 512) * 16 + words * USED * 8; }
@@ -619,12 +623,31 @@ struct DeepRun : NemoRun {
     std::vector<Fall> falling;
     char* porch = nullptr;
     uint64_t porchStep = 0;
+    // puestos de paso: parte de los que faltan sube y los hace la tarjeta mientras la cpu hace el resto
+    static constexpr int GUESTS = 4;
+    uint64_t guests = 0, visits = 0;
+    float portion = std::getenv("SNEO_DEEP_GUESTS") ? (float)std::atof(std::getenv("SNEO_DEEP_GUESTS")) : 0.35f;
+    char* guestHost = nullptr;
+    bool helps = false;   // la cpu puede con todos los expertos que falten
     uint64_t gaze = 0, gazed = 0;
     // con muchas palabras se piden casi todos: los del disco de la capa siguiente se leen mientras trabaja esta
     static constexpr int EARLY = 24;
     char* early = nullptr;
     void* half[2] = {};
     std::vector<Block> blocks;
+    // el borrador, sus tres capas usan los mismos pasos
+    struct Guess {
+        struct Pick { int ids[16]; float notes[16]; int pick; float sure; };
+        static constexpr int PICKS = 5 * sizeof(Pick), BACK = PICKS + 360, DESK = 64 + 5 * WIDE * 4 + BACK;
+        Block layers[3];
+        Matrix join;
+        uint64_t joinNorm = 0, norm = 0, trust = 0, left = 0, right = 0, taps = 0, place = 0, picks = 0, notes = 0, homes[3] = {};
+        int targets[3] = {-1, -1, -1}, mask = 0, turns = 0;
+        uint32_t seen[3][128] = {};
+        char* desk = nullptr;
+        void* graph = nullptr;
+        bool ready = false;
+    } guess;
     uint64_t ring = 0, ringBytes = 0;
     uint64_t coefA, coefF, told, qr, raw, rawNote, plain, look, low, fused, wide1, wide2, scoresAll, tops, cand, open, freq[2];
     // la tabla de grupos de palabras: 768 millones de filas en el disco
@@ -638,47 +661,60 @@ struct DeepRun : NemoRun {
     // los expertos que faltan en la tarjeta, calculados por la cpu
     struct Call { const uint8_t* at; const Block* block; int word; float* out; };
     std::vector<Call> away;
-    HostPacked entry;
-    std::vector<HostPacked> packs = std::vector<HostPacked>(FEW * USED);
-    std::vector<float> both = std::vector<float>(FEW * USED * 2 * FF);
+    HostPacked entry, rows, bent;
+    std::vector<float> both = std::vector<float>(FEW * USED * 2 * FF), gates = std::vector<float>(FEW * USED * FF), made = std::vector<float>(FEW * USED * WIDE);
     void work(ThreadPool& pool, const float* words, int n) {
+        // las palabras que piden el mismo experto van seguidas, asi sus pesos se leen una sola vez
+        std::stable_sort(away.begin(), away.end(), [](const Call& a, const Call& b){ return a.at < b.at; });
+        const int all = (int)away.size();
         entry.fill(words, n * WIDE);
-        std::vector<HostProduct> list(away.size());
-        for(size_t i = 0; i < away.size(); i++){
-            const Call& c = away[i];
-            HostProduct& p = list[i];
-            p.weight.data = c.at;
-            p.weight.type = c.block->upType;
+        rows.levels.resize((size_t)all * 2 * WIDE);
+        rows.units.resize((size_t)all * WIDE / 16);
+        rows.sums.resize((size_t)all * WIDE / 16);
+        std::vector<HostProduct> list;
+        for(int i = 0; i < all; i++){
+            const size_t w = away[i].word;
+            memcpy(&rows.levels[(size_t)i * 2 * WIDE], &entry.levels[w * 2 * WIDE], 2 * WIDE);
+            memcpy(&rows.units[(size_t)i * WIDE / 16], &entry.units[w * WIDE / 16], WIDE / 4);
+            memcpy(&rows.sums[(size_t)i * WIDE / 16], &entry.sums[w * WIDE / 16], WIDE / 4);
+            if(i && away[i].at == away[i - 1].at){
+                list.back().count++;
+                continue;
+            }
+            HostProduct p;
+            p.weight.data = away[i].at;
+            p.weight.type = away[i].block->upType;
             p.weight.rows = 2 * FF;
             p.weight.cols = WIDE;
-            p.weight.stride = c.block->upBytes / (2 * FF);
-            p.input = &entry;
-            p.first = c.word;
-            p.output = both.data() + i * 2 * FF;
+            p.weight.stride = away[i].block->upBytes / (2 * FF);
+            p.input = &rows;
+            p.first = i;
+            p.output = both.data() + (size_t)i * 2 * FF;
+            list.push_back(p);
         }
         hostMultiply(pool, list, false);
-        pool.run((int)away.size(), [&](int i){
-            float* v = both.data() + (size_t)i * 2 * FF;
+        pool.run(all, [&](int i){
+            float *v = both.data() + (size_t)i * 2 * FF, *to = gates.data() + (size_t)i * FF;
             for(int k = 0; k < FF; k++){
                 v[k] = std::min(v[k], 10.f);
                 v[FF + k] = std::min(std::max(v[FF + k], -10.f), 10.f);
             }
             hostSwiglu(v, v + FF, FF);
-            packs[i].fill(v, FF);
+            memcpy(to, v, FF * 4);
         });
-        for(size_t i = 0; i < away.size(); i++){
-            const Call& c = away[i];
-            HostProduct& p = list[i];
-            p.weight.data = c.at + c.block->upBytes;
-            p.weight.type = c.block->downType;
+        bent.fill(gates.data(), all * FF);
+        for(HostProduct& p : list){
+            const Block& L = *away[p.first].block;
+            p.weight.data += L.upBytes;
+            p.weight.type = L.downType;
             p.weight.rows = WIDE;
             p.weight.cols = FF;
-            p.weight.stride = c.block->downBytes / WIDE;
-            p.input = &packs[i];
-            p.first = 0;
-            p.output = c.out;
+            p.weight.stride = L.downBytes / WIDE;
+            p.input = &bent;
+            p.output = made.data() + (size_t)p.first * WIDE;
         }
         hostMultiply(pool, list, false);
+        for(int i = 0; i < all; i++) memcpy(away[i].out, made.data() + (size_t)i * WIDE, WIDE * 4);
         away.clear();
     }
     // las filas que le tocan a la ultima palabra de words segun ella y las tres anteriores
@@ -787,7 +823,7 @@ inline bool GpuModel::loadDeep(int threads){
     size_t freeNow=0,total=0;
     cu.info(&freeNow,&total);
     const bool wide=!amdCards && !legacy && cu.major>=8;
-    if(!useCuda() || !queue.ready || !buildModule(std::string(quantKernelSource)+nemoSource+(wide?nemoWideSource:"")+deepSource+(wide?deepWideSource:""),module)){
+    if(!useCuda() || !queue.ready || !buildModule(std::string(quantKernelSource)+nemoSource+(wide?nemoWideSource:"")+deepSource+(wide?deepWideSource:"")+(draftBlock.empty()?"":deepGuessSource),module)){
         problem="DeepSeek CUDA failed "+module.log;
         return false;
     }
@@ -948,9 +984,10 @@ inline bool GpuModel::loadDeep(int threads){
     const uint64_t RING=DeepRun::RING;
     int squeezers=0;
     for(auto& L : run.blocks) squeezers+=L.cells && L.ratio==2;
-    run.ringBytes=40*RING*1024+squeezers*RING*4096;
+    // las tres ultimas son del borrador
+    run.ringBytes=43*RING*1024+squeezers*RING*4096;
     if(!(run.ring=grab(run.ringBytes))) return false;
-    uint64_t rest=run.ring+40*RING*1024;
+    uint64_t rest=run.ring+43*RING*1024;
     for(auto& L : run.blocks) if(L.cells && L.ratio==2){L.past=rest;rest+=RING*4096;}
 
     // angulos de la posicion: los normales y los estirados para textos largos
@@ -1000,9 +1037,25 @@ inline bool GpuModel::loadDeep(int threads){
     run.ready=(std::atomic<int>*)((char*)run.handsHost+few*DeepRun::USED);
     run.readySeen=run.handsSeen+few*DeepRun::USED;
 
+    if(!draftBlock.empty()){
+        if(loadDeepDraft()){
+            run.draft.most=6;
+            std::cout<<"deep: draft "<<std::filesystem::path(draftBlock).filename().string()<<", up to 5 tokens at a time"<<std::endl;
+        }else{
+            std::cout<<problem<<", writing without it"<<std::endl;
+            problem.clear();
+        }
+    }
+
+    uint64_t largest=0;
+    for(auto& L : run.blocks) largest=std::max(largest,L.upBytes+L.downBytes);
+    run.guests=grab(largest*DeepRun::GUESTS);
+    run.guestHost=pin(largest*DeepRun::GUESTS);
+    if(!run.guests || !run.guestHost) return false;
+
     // el resto de la tarjeta es para los expertos, el mismo numero de puestos en cada capa
     cu.info(&freeNow,&total);
-    uint64_t allowed=0,mine=0,spare=700ULL<<20;
+    uint64_t allowed=0,mine=0,spare=350ULL<<20;
     if(vramBudget.read(allowed,mine) && allowed) freeNow=(size_t)std::min<uint64_t>(freeNow,allowed>mine?allowed-mine:0);
     run.slotCount=(int)std::min<uint64_t>(MANY,freeNow>spare?(freeNow-spare)/each:0);
     if(run.slotCount<8){
@@ -1021,6 +1074,16 @@ inline bool GpuModel::loadDeep(int threads){
         problem="DeepSeek needs more free memory: "+std::to_string(ramRoom>>30)+" GB can be used and at least "+std::to_string((48*each>>30)+1)+" GB are needed. Close other programs";
         return false;
     }
+
+    // los puentes se piden antes que los expertos: con la ram llena ya no los dan
+    uint64_t most=0;
+    for(auto& L : run.blocks) most=std::max(most,L.upBytes+L.downBytes);
+    run.landing=pin(most*NemoRun::LAND*2);
+    if(!(run.porch=pin((run.porchStep=most)*DeepRun::PORCH))){
+        problem="Insufficient memory for the DeepSeek experts";
+        return false;
+    }
+    if(disk>0) run.early=pin(most*DeepRun::EARLY*2);
 
     // la tarjeta y la ram empiezan con los expertos mas pedidos otras veces
     if(!heatSave.empty()){
@@ -1108,16 +1171,10 @@ inline bool GpuModel::loadDeep(int threads){
     }
     readAll();
     if(stopLoading) return false;
+    run.helps=keep>=128;
+    for(auto& L : run.blocks) run.helps=run.helps && hostDotType(L.upType) && hostDotType(L.downType);
     warmPinnedBytes=held;
-    uint64_t most=0;
-    for(auto& L : run.blocks) most=std::max(most,L.upBytes+L.downBytes);
-    run.landing=pin(most*NemoRun::LAND*2);
-    if(!(run.porch=pin((run.porchStep=most)*DeepRun::PORCH))){
-        problem="Insufficient memory for the DeepSeek experts";
-        return false;
-    }
     run.wide=wide && run.landing;
-    if(disk>0) run.early=pin(most*DeepRun::EARLY*2);
     for(void*& e : run.half) if(queue.eventCreate(&e,0)) run.wide=false;
     for(int i=0;i<NemoRun::SETS;i++) if(queue.eventCreate(&run.moved[i],0) || queue.eventCreate(&run.freed[i],0)) run.wide=false;
     if(queue.eventCreate(&run.cleared,0)) run.wide=false;
@@ -1133,6 +1190,7 @@ inline void GpuModel::deepClose(){
     for(auto& g : deepRun->graphs) if(g.second) cudaQueue().execDestroy(g.second);
     for(auto& c : deepRun->clocks) for(void* e : {c.first,c.second}) cudaQueue().eventDestroy(e);
     for(int i=0;i<NemoRun::SETS;i++) for(void* e : {deepRun->moved[i],deepRun->freed[i]}) if(e) cudaQueue().eventDestroy(e);
+    if(deepRun->guess.graph) cudaQueue().execDestroy(deepRun->guess.graph);
     for(void* e : deepRun->half) if(e) cudaQueue().eventDestroy(e);
     if(deepRun->cleared) cudaQueue().eventDestroy(deepRun->cleared);
     MappedFile& m=deepRun->bookMap;
@@ -1270,7 +1328,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
         const bool last=from+n==ids.size(),speak=everyRow || last;
         const int skip=everyRow?0:n-1,many=n-skip;
         // con pocas palabras los pasos son siempre los mismos: se graban una vez y se repiten
-        const bool replay=!ample && n<=NemoRun::FEW && speak && run.slotCount>=n*USED;
+        const bool replay=!ample && n<=NemoRun::FEW && speak && (run.slotCount>=n*USED || run.helps);
         const int span=std::min(contextLimit,((at+n-1)/4096+1)*4096),mode=((span/4096)*2+everyRow)*8+n-1;
         int part=0;
         std::fill(run.idsHost,run.idsHost+40*n*USED,-1);
@@ -1301,6 +1359,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                 mul(L.recall,run.answer,run.told);
                 go("deepRecall",4,n,256,1,run.told,L.recallGate,lanes);
             }
+            for(int k=0;run.guess.ready && k<3;k++) if(run.guess.targets[k]==i) go("deepTap",H/256,n,256,1,lanes,run.guess.taps+(uint64_t)k*H*4,ample?start+NemoRun::PIECE_ROWS-whole:0);
             const uint64_t ring=run.ring+(uint64_t)i*DeepRun::RING*1024,freq=run.freq[L.ratio>0];
             go("deepWeigh",20,n,256,1,lanes,L.mixAttn[0],run.q);
             go("deepMix",n,1,32,1,run.q,L.mixAttn[1],L.mixAttn[2],run.coefA);
@@ -1462,6 +1521,23 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
             int at=-1;
             for(int s=0;s<run.slotCount;s++) if(L.owner[s]>=0 && L.used[s]!=run.clock && (at<0 || L.score[L.owner[s]]<L.score[L.owner[at]])) at=s;
             return at;
+        };
+        // el borrador guarda lo que el modelo penso de las ultimas palabras
+        auto learn=[&](int rows,uint64_t taps,uint64_t spots){
+            DeepRun::Guess& d=run.guess;
+            const int all=n;
+            for(int s=0;s<rows;s+=NemoRun::SMALL){
+                n=std::min(NemoRun::SMALL,rows-s);
+                const uint64_t from=taps+(uint64_t)s*3*H*4,here=spots+s/NemoRun::SMALL*4;
+                pack(from,3*H);
+                mul(d.join,from,run.x);
+                go("deepNorm",n,1,256,1,run.x,d.joinNorm,H,run.x,run.packed,run.scales,run.sums);
+                for(int l=0;l<3;l++){
+                    mul(d.layers[l].attnKv,run.x,run.raw);
+                    go("deepKeep",n,1,256,1,run.raw,d.layers[l].kvNorm,run.freq[0],here,run.ring+(40ULL+l)*DeepRun::RING*1024);
+                }
+            }
+            n=all;
         };
         struct Early{std::vector<int> who;std::future<void> job;} early[2];
         auto lead=[&](int i){
@@ -1632,6 +1708,17 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
             if(stopGenerating && broken.empty()) broken="generation cancelled";
         }
         if(ample) run.clock+=n+1;
+        if(ample && run.guess.ready && broken.empty()){
+            const int rows=std::min(whole,128);
+            int* spots=(int*)(run.guess.desk+32);
+            for(int s=0;s<2;s++) spots[s]=at+whole-rows+s*NemoRun::SMALL;
+            queue.copyUp(run.guess.place+192,spots,8,stream);
+            ample=false;
+            learn(rows,run.guess.taps+(uint64_t)(NemoRun::PIECE_ROWS-rows)*3*H*4,run.guess.place+192);
+            ample=true;
+            // lo guardado a mitad de la lectura tambien lleva lo del borrador
+            for(int k=0;k<2;k++) if(cutKept[k]) queue.copyDown((char*)hostSnapshots[cutSlots[k]]+40ULL*DeepRun::RING*1024,run.ring+40ULL*DeepRun::RING*1024,3ULL*DeepRun::RING*1024,stream);
+        }
         // cada tramo va desde los expertos de una capa hasta que la siguiente decide los suyos
         settle();
         for(int i=ample?41:0;i<=40 && broken.empty();i++){
@@ -1643,7 +1730,10 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                     go("deepSpread",H/256,n,256,1,run.lanes,run.y,run.coefF);
                 }
                 if(i<40) attend(i);
-                else if(speak) speech();
+                else{
+                    if(speak) speech();
+                    if(run.guess.ready) learn(n,run.guess.taps,place);
+                }
             });
             // la tarjeta ya sigue con los suyos, mientras la cpu hace los que faltaban
             if(!run.away.empty()){
@@ -1722,8 +1812,32 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                     L.used[slot]=run.clock;
                     jobs[done]={L.slots+slot*one,L.slots+slot*one+L.upBytes,done/USED,done};
                 }
+                int guests=0;
+                if(run.away.size()>2){
+                    // suben los que mas palabras piden
+                    std::vector<std::pair<int,int>> asks;
+                    for(int k=first;k<done;k++) if(!jobs[k].up){
+                        auto it=std::find_if(asks.begin(),asks.end(),[&](auto& a){return a.second==wanted[k];});
+                        if(it==asks.end()) asks.push_back({1,wanted[k]});
+                        else it->first++;
+                    }
+                    std::stable_sort(asks.begin(),asks.end(),[](auto& a,auto& b){return a.first>b.first;});
+                    guests=std::min<int>(DeepRun::GUESTS,(int)(asks.size()*run.portion+0.5));
+                    if(L.loose && guests) pool.run(guests*8,[&](int k){
+                        const uint64_t from=one*(k%8)/8,to=one*(k%8+1)/8;
+                        memcpy(run.guestHost+k/8*one+from,L.find(asks[k/8].second)+from,to-from);
+                    });
+                    for(int g=0;g<guests;g++){
+                        const int e=asks[g].second;
+                        const char* home=L.find(e);
+                        queue.copyUp(run.guests+g*one,L.loose?run.guestHost+g*one:home,one,copyStream);
+                        for(int k=first;k<done;k++) if(!jobs[k].up && wanted[k]==e) jobs[k]={run.guests+g*one,run.guests+g*one+L.upBytes,k/USED,k};
+                        run.away.erase(std::remove_if(run.away.begin(),run.away.end(),[&](const DeepRun::Call& c){return c.at==(const uint8_t*)home;}),run.away.end());
+                    }
+                    run.visits+=guests;
+                }
                 run.ready->store(run.away.empty(),std::memory_order_release);
-                if(sent){
+                if(sent || guests){
                     queue.eventRecord(moved[0],copyStream);
                     queue.query(copyStream);
                     queue.streamWait(stream,moved[0],0);
@@ -1760,9 +1874,9 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
         if(measure && replay){
             static int words=0;
             if(++words%32==0){
-                std::cout<<"deep: 32 steps, waiting for the card "<<(int)run.waitMs<<" ms, cpu experts "<<(int)run.handsMs<<" ms ("<<run.helped<<"), on the card "<<run.hits<<", sent "<<run.misses<<std::endl;
+                std::cout<<"deep: 32 steps, waiting for the card "<<(int)run.waitMs<<" ms, cpu experts "<<(int)run.handsMs<<" ms ("<<run.helped<<"), on the card "<<run.hits<<", sent "<<run.misses<<", passing by "<<run.visits<<std::endl;
                 run.waitMs=run.handsMs=0;
-                run.helped=run.hits=run.misses=0;
+                run.helped=run.hits=run.misses=run.visits=0;
             }
         }
         if(broken.empty() && speak){

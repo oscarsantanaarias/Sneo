@@ -619,8 +619,13 @@ inline bool GpuModel::loadGlm(const std::string& path, int threads) {
     cache.slotOf.assign((size_t)s.layers * s.experts, -1);
     cache.owner.assign(cache.slots, -1);
     cache.heat.assign((size_t)s.layers * s.experts, 0);
-    cache.free.clear();
-    for(int i = cache.slots - 1; i >= 0; i--) cache.free.push_back(i);
+    // aca todos los lugares son del mismo tamano
+    cache.grain = std::max<uint64_t>(cache.slotBytes, 1);
+    cache.sizeOf.assign(s.layers, 0);
+    cache.sizes.emplace_back();
+    cache.sizes[0].count = cache.slots;
+    for(int i = 0; i < cache.slots; i++) cache.placeOf.push_back(i);
+    for(int i = cache.slots - 1; i >= 0; i--) cache.giveBack(i);
     cache.warmOf.assign((size_t)s.layers * s.experts, -1);
     cache.warmOwner.clear();
     cache.warmFree.clear();
@@ -656,11 +661,10 @@ inline bool GpuModel::loadGlm(const std::string& path, int threads) {
             if(cache.heat[i] && !hyLayers[i / s.experts].dense) order.push_back((int)i);
         }
         std::sort(order.begin(), order.end(), [&](int x, int y){ return cache.heat[x] > cache.heat[y]; });
-        int place = std::min((int)order.size(), (int)cache.free.size());
+        int place = std::min((int)order.size(), cache.slots);
         if(place > 0) loadSay("Placing the " + std::to_string(place) + " most used experts on the gpu");
         for(int i = 0; i < place && !failed; i++){
-            int slot = cache.free.back();
-            cache.free.pop_back();
+            int slot = cache.take(order[i] / s.experts);
             hyUpload(order[i] / s.experts, order[i] % s.experts, slot);
         }
         cache.uploads = 0;
@@ -1116,7 +1120,7 @@ inline std::vector<float> GpuModel::forwardGlm(const std::vector<int>& ids, cons
     static int calls = 0;
     if(hyCache.total - hyCache.heatSaved > 200000) hySaveHeat();
     if(ids.size() > 1 || ++calls % 64 == 0){
-        std::cout << "glm5-next: experts found in video memory " << (hyCache.total ? 100 * hyCache.hits / hyCache.total : 0) << "% of " << hyCache.total << ", uploads " << hyCache.uploads << ", skipped " << hyCache.skipped << ", free slots " << hyCache.free.size() << ", ram free " << hyRamFreeGb() << " GB, ms in this call: total " << since(clock) << " cpu experts " << hyCache.cpuMs << " (" << (int)(hyCache.cpuBytes / 1048576.0 / std::max(0.001, hyCache.cpuMs)) << " GB/s) waiting for the gpu " << hyCache.waitMs << " uploads " << hyCache.uploadMs << std::endl;
+        std::cout << "glm5-next: experts found in video memory " << (hyCache.total ? 100 * hyCache.hits / hyCache.total : 0) << "% of " << hyCache.total << ", uploads " << hyCache.uploads << ", skipped " << hyCache.skipped << ", free slots " << hyCache.left() << ", ram free " << hyRamFreeGb() << " GB, ms in this call: total " << since(clock) << " cpu experts " << hyCache.cpuMs << " (" << (int)(hyCache.cpuBytes / 1048576.0 / std::max(0.001, hyCache.cpuMs)) << " GB/s) waiting for the gpu " << hyCache.waitMs << " uploads " << hyCache.uploadMs << std::endl;
         hyCache.cpuMs = hyCache.waitMs = hyCache.uploadMs = 0;
         hyCache.cpuBytes = 0;
     }

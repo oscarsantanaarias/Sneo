@@ -36,6 +36,9 @@ struct HyLayer {
     // los expertos se leen del archivo mapeado y la cpu los calcula
     Matrix hostGate, hostUp, hostDown;
     uint64_t gateBytes = 0, upBytes = 0, downBytes = 0;
+
+    // compuerta, subida y bajada seguidas, cada una redondeada a 256
+    uint64_t expertSpan() const { return (gateBytes + 255) / 256 * 256 + (upBytes + 255) / 256 * 256 + (downBytes + 255) / 256 * 256; }
 };
 
 struct HyShape {
@@ -111,7 +114,35 @@ struct HyCache {
     std::vector<int> slotOf;
     std::vector<int> owner;
     std::vector<uint32_t> heat;
-    std::vector<int> free;
+    // los expertos de cada capa pesan distinto: cada tamano tiene sus lugares y placeOf dice donde empieza cada lugar, en pasos de grain
+    struct Size {
+        uint64_t bytes = 0;
+        int layers = 0, from = 0, count = 0;
+        std::vector<int> free;
+    };
+    std::vector<Size> sizes;
+    std::vector<int> sizeOf, placeOf, places;
+    uint64_t grain = 64 << 10, held = 0;
+
+    uint64_t at(int slot) const { return base + (uint64_t)placeOf[slot] * grain; }
+
+    int take(int layer) {
+        std::vector<int>& left = sizes[sizeOf[layer]].free;
+        if(left.empty()) return -1;
+        int slot = left.back();
+        left.pop_back();
+        return slot;
+    }
+
+    size_t left() const {
+        size_t all = 0;
+        for(const Size& size : sizes) all += size.free.size();
+        return all;
+    }
+
+    void giveBack(int slot) {
+        for(Size& size : sizes) if(slot >= size.from && slot < size.from + size.count) size.free.push_back(slot);
+    }
     // la copia de slotOf en la gpu que usa el relevo se vuelve a subir cuando cambia
     bool mapDirty = true;
     // lugares que se estan llenando y expertos que van en camino, y cada cuantos pasos el calor baja a la mitad

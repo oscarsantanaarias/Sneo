@@ -54,7 +54,7 @@ The update of Hy4-flash runs in Sneo. It is 133 GB at Q4_K_M and wants a 24 GB c
 - Download both parts of the Q4_K_M from [Xylolabs/Hy4.1-flash-GGUF](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) into one folder.
 - For faster writing, make a `dfly2` folder next to them and put `model-00132-of-00132.safetensors` from [tencent/Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) in it (1.7 GB). That file holds the model's own draft layers; the one from Hy4-flash is for the older model. Without it Hy4.1 still runs, only slower.
 
-On an RTX 3090 with 96 GB of DDR5 it writes code at 48 tok/s and prose at 46 with its draft (28 and 27 without it), and reads a 9,000-token prompt at 422 tok/s, at temperature 0.
+On an RTX 3090 with 96 GB of DDR5 it writes code at 56 tok/s and prose at 54 with its draft, and reads a 9,000-token prompt at about 425 tok/s, at temperature 0.
 
 ## Hy4-flash (preview)
 

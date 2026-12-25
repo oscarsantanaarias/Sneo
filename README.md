@@ -52,7 +52,7 @@ These come from earlier tests of their own, so do not compare them with the tabl
 
 | Model | File | Code | Text | Reading |
 |---|---|---:|---:|---:|
-| Hy4.1-flash (preview) | Q4_K_M, 133 GB | 48 | 46 | 422 |
+| Hy4.1-flash (preview) | Q4_K_M, 133 GB | 56 | 54 | 425 |
 | Hy4-flash (preview) | Q4_K_M, 157 GB | 60–75 | about 40 | 400–500 |
 | GLM-5.3-Flash Coder (preview) | IQ2_XXS, 47 GB | about 20 | not measured | about 300 |
 

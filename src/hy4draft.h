@@ -155,7 +155,7 @@ inline bool GpuModel::hyLoadDraft(const std::string& modelPath) {
     file.close();
     if(!g.problem.empty()) return false;
 
-    int rows = 6;
+    int rows = g.scores ? slots : 6;
     g.x = grab((uint64_t)rows * d * 4);
     g.hidden = grab((uint64_t)rows * d * 4);
     g.cat = grab((uint64_t)2 * d * 4);
@@ -180,7 +180,7 @@ inline bool GpuModel::hyLoadDraft(const std::string& modelPath) {
     g.maskRow.resize(d);
     dequantRow(embed.type, embed.data + (uint64_t)id * embed.stride, g.maskRow.data(), d);
     const char* length = getenv("SNEO_HY_DRAFTS");
-    g.length = std::max(1, std::min(5, length ? atoi(length) : 5));
+    g.length = std::max(1, std::min(g.scores ? slots : 5, length ? atoi(length) : 5));
     const char* sure = getenv("SNEO_HY_DRAFT_SURE");
     g.sure = sure ? (float)atof(sure) : 0.6f;
     g.ready = true;
@@ -274,6 +274,8 @@ inline std::vector<int> GpuModel::hyPropose(int token, int most) {
     hyNormRows(g.x, d, g.hidden, d, g.finalNorm, 0, rows, 1, d, 1e-5f);
 
     // cada token sale de su fila corregida con el token anterior y la cabeza del modelo
+    // en hy4.1 la cabeza no depende de la palabra anterior: sale de una vez para todas las filas
+    if(g.scores) hyProject(head, g.hidden, b.every, count);
     int previous = token;
     float* prevRow = g.hostRows + (size_t)rows * d;
     for(int k = 0; k < count && !failed; k++){
@@ -285,17 +287,17 @@ inline std::vector<int> GpuModel::hyPropose(int token, int most) {
         hyProject(g.hcUp, g.cat, g.mid + 4ULL * d, 1);
         go("hySwiglu", blocks(d), 1, 256, 1, g.mid, g.mid + 4ULL * d, g.mid + 8ULL * d, d, 0.0f);
         hyProject(g.hcDown, g.mid + 8ULL * d, g.corr, 1);
+        uint64_t scored = g.scores ? b.every + 4ULL * k * s.vocab : b.vocab;
         if(g.scores){
             go("hyCopy", 1, 1, 256, 1, g.zeros, g.low, 128);
             go("hyFuseAdd", 1, 1, 256, 1, g.low, g.corr, g.steps128 + 4ULL * k * 128, 128);
             hyProject(g.words, g.low, g.delta, 1);
-            hyProject(head, h, b.vocab, 1);
-            go("hyAdd", blocks(s.vocab), 1, 256, 1, b.vocab, g.delta, s.vocab);
+            go("hyAdd", blocks(s.vocab), 1, 256, 1, scored, g.delta, s.vocab);
         } else {
             go("hyAdd", blocks(d), 1, 256, 1, g.corr, h, d);
             hyProject(head, g.corr, b.vocab, 1);
         }
-        go("hyArgmaxProb", 1, 1, 1024, 1, b.vocab, s.vocab, g.mappedPick, g.mappedPick + 4);
+        go("hyArgmaxProb", 1, 1, 1024, 1, scored, s.vocab, g.mappedPick, g.mappedPick + 4);
         if(waitStream() != 0) failed = true;
         previous = g.hostPick[0];
         if(previous < 0 || previous >= s.vocab) break;

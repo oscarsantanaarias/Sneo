@@ -1210,7 +1210,7 @@ const compileErrors = async (projectPath, file) => {
   compilerEnv = compilerEnv || findCompiler();
   const compiler = await compilerEnv.catch(() => null);
   if(!compiler) return '';
-  const args = ['/nologo', '/Zs', '/EHsc', '/std:c++17', '/I', projectPath, '/I', path.join(projectPath, 'src'), safeJoin(projectPath, cleanText(file))];
+  const args = ['/nologo', '/Zs', '/EHsc', '/std:c++17', '/I', projectPath, '/I', path.join(projectPath, 'include'), '/I', path.join(projectPath, 'src'), safeJoin(projectPath, cleanText(file))];
   return await promisify(execFile)(compiler.program, args, {cwd: projectPath, env: compiler.env, windowsHide: true, timeout: 60000})
     .then(() => '', (e) => `${e.stdout || ''}`.split(/\r?\n/).filter(line => /error/i.test(line)).slice(0, 12).join('\n') || String(e.message).slice(0, 300));
 };
@@ -1222,9 +1222,9 @@ const toolRebuild = async (args) => {
     compile: async (file) => await compileErrors(projectPath, file),
     readSource: async (file) => await fs.readFile(safeJoin(projectPath, cleanText(file)), 'utf8'),
     // un texto puede estar en otro archivo del proyecto, por ejemplo un mapa en su .h
-    readSources: async () => {
+    readSources: async (onlyHeaders) => {
       const names = await fs.readdir(projectPath, {recursive: true});
-      const own = names.filter(file => /\.(c|cc|cpp|h|hpp|inl)$/i.test(file) && !/^(original|node_modules|\.git)[\\/]/.test(file));
+      const own = names.filter(file => (onlyHeaders ? /\.(h|hpp|inl)$/i : /\.(c|cc|cpp|h|hpp|inl)$/i).test(file) && !/^(original|node_modules|\.git)[\\/]/.test(file));
       return (await Promise.all(own.map(file => fs.readFile(path.join(projectPath, file), 'utf8')))).join('\n');
     },
     // todas en una carpeta y una sola vez, quien llama a quien ya lo dice rebuild.json

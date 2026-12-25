@@ -670,6 +670,7 @@ inline bool GpuModel::loadGlm(const std::string& path, int threads) {
         cache.uploads = 0;
         std::cout << "glm5-next: " << place << " experts placed in video memory from " << (order.empty() ? std::string("no heat map yet, it learns while you use it") : std::filesystem::path(cache.heatPath).filename().string()) << std::endl;
     }
+    hyOpenHelper(sizes + quantKernelSource + modelKernelSource + gemmaKernelSource + hyKernelSource, blob);
     hyFillRam();
     cache.cpuPlain = !getenv("SNEO_HY_CPU_FINE");
     cache.cpuRows = getenv("SNEO_HY_CPU_ROWS") ? atoi(getenv("SNEO_HY_CPU_ROWS")) : 192;
@@ -835,6 +836,9 @@ inline void GpuModel::glmExperts(int l, int n) {
     static const int asked = getenv("SNEO_GLM_TAIL") ? atoi(getenv("SNEO_GLM_TAIL")) : 0;
     int tail = asked > 0 ? std::min(used, asked) : tailSkip > 0 ? std::min(used, 6) : used;
     go("hyFill", blocks((uint64_t)n * latent), 1, 256, 1, b.routedOut, n * latent);
+    bool helping = helper.ready && cache.helpSlots > 0;
+    for(uint32_t type : {L.hostGate.type, L.hostUp.type, L.hostDown.type}) helping = helping && hyQuickType(type);
+    std::vector<int> helpSlot, helpPair;
     int hits = 0;
     int* hitSlot = b.hostHits;
     int* hitPair = b.hostHits + used * glmShape.hitRows;
@@ -849,6 +853,10 @@ inline void GpuModel::glmExperts(int l, int n) {
             if(i % used >= tail){
                 onCpu[i] = 0;
                 cache.skipped++;
+            }else if(helping && cache.helpOf[key] >= 0){
+                onCpu[i] = 0;
+                helpSlot.push_back(cache.helpOf[key]);
+                helpPair.push_back(i);
             }
             continue;
         }
@@ -861,8 +869,27 @@ inline void GpuModel::glmExperts(int l, int n) {
     if(hits > 0) glmBatch(L, hits);
     if(hyFlushOn()) cudaQueue().query(stream);
     auto cpuFrom = std::chrono::steady_clock::now();
+    bool helped = !helpSlot.empty() && hyHelperLaunch(L, n, helpSlot, helpPair);
+    if(helped && cudaLink().setCurrent(helper.context) == 0){
+        cudaQueue().query(nullptr);
+        cudaLink().setCurrent(cudaLink().context);
+    }
     hyExpertsHost(L, n, onCpu);
     cache.cpuMs += since(cpuFrom);
+    if(helped){
+        // lo de la segunda tarjeta se suma a lo de la cpu antes de subirlo
+        auto helpFrom = std::chrono::steady_clock::now();
+        int code = cudaLink().setCurrent(helper.context);
+        if(code == 0) while((code = cudaQueue().eventQuery(helper.done)) == 600 && since(helpFrom) < 3000) _mm_pause();
+        if(code != 0){
+            launchProblem = helper.name + " stopped helping";
+            failed = true;
+        }else helperAwake();
+        cudaLink().setCurrent(cudaLink().context);
+        for(int k = 0; !failed && k < n * latent; k++) b.hostMoe[k] += cache.helpHostOut[k];
+        helper.rows += helpSlot.size();
+        helperWaitMs += since(helpFrom);
+    }
     go("hyAdd", blocks((uint64_t)n * latent), 1, 256, 1, b.routedOut, b.mappedMoe, n * latent);
     if(hyFlushOn()) cudaQueue().query(stream);
     hySwapIn(l, n, b.hostIds);

@@ -938,11 +938,9 @@ inline void GpuModel::hyOpenHelper(const std::string& source, const std::vector<
     if(!useHelper || cu.count < 2 || !cu.deviceGet || !cu.retain || !cu.attribute || getenv("SNEO_HY_NO_HELPER")) return;
     // medido con una 3090 y una 1070: la primera sola escribe a 52 palabras por segundo y con la segunda ayudando a 50
     // en automatico se queda libre, si se eligio a mano en los ajustes ayuda
-    if(hyBuffers.relayMax > 0 && useGraphs){
-        if(helperOrdinal < 0){
-            helper.problem = "not used in automatic, pick it in the settings to use it with this model";
-            return;
-        }
+    if((glm || (hyBuffers.relayMax > 0 && useGraphs)) && helperOrdinal < 0){
+        helper.problem = "not used in automatic, pick it in the settings to use it with this model";
+        return;
     }
     for(int d = 0; d < cu.count && helper.device < 0; d++){
         int dev = -1, major = 0, minor = 0;
@@ -982,7 +980,9 @@ inline void GpuModel::hyOpenHelper(const std::string& source, const std::vector<
         helper.allocations.push_back(ptr);
         return ptr;
     };
-    uint64_t C = (uint64_t)chunk, pairs = C * s.used, latent = (uint64_t)s.latent, ew = (uint64_t)s.expertWidth, wide = std::max(latent, ew);
+    // glm solo le pide ayuda al escribir, los textos largos van por otro camino
+    cache.helpRows = glm ? glmShape.hitRows : chunk;
+    uint64_t C = (uint64_t)cache.helpRows, pairs = C * s.used, latent = (uint64_t)s.latent, ew = (uint64_t)s.expertWidth, wide = std::max(latent, ew);
     uint64_t table = ok ? take(blob.size()) : 0;
     ok = ok && cu.copyUp(table, blob.data(), blob.size()) == 0;
     if(ok) helper.tables = {table, table + 2048, table + 6144, table + 14336, table + 15360, table + 17408, table + 17536, table + 17552};
@@ -1048,11 +1048,12 @@ inline void GpuModel::hyOpenHelper(const std::string& source, const std::vector<
             break;
         }
         cache.helpOf[order[i]] = i;
+        if(i % 64 == 63) helperPeak();
     }
     cu.setCurrent(cu.context);
     if(!ok || place <= 0){
         if(helper.problem.empty()) helper.problem = place <= 0 ? helper.name + " has no room or no heat map yet for experts" : "could not set up " + helper.name;
-        std::cout << "hy_v4_flash: second card not used: " << helper.problem << std::endl;
+        std::cout << (glm ? "glm5-next" : "hy_v4_flash") << ": second card not used: " << helper.problem << std::endl;
         cache.helpOf.assign(cache.helpOf.size(), -1);
         cache.helpSlots = 0;
         closeHelper();
@@ -1061,7 +1062,7 @@ inline void GpuModel::hyOpenHelper(const std::string& source, const std::vector<
     helper.ready = true;
     helper.perLayer = place / std::max(1, s.layers - 1);
     helper.bytes = (uint64_t)place * cache.slotBytes;
-    std::cout << "hy_v4_flash: " << place << " more experts on " << helper.name << " (" << (helper.bytes >> 20) << " MB), it computes them while the cpu does the rest" << std::endl;
+    std::cout << (glm ? "glm5-next: " : "hy_v4_flash: ") << place << " more experts on " << helper.name << " (" << (helper.bytes >> 20) << " MB), it computes them while the cpu does the rest" << std::endl;
 }
 
 // la parte de la capa que esta en la segunda tarjeta: entra la fila latente y sale la suma pesada, todo en su cola
@@ -1082,7 +1083,7 @@ inline bool GpuModel::hyHelperLaunch(HyLayer& L, int n, const std::vector<int>& 
         if(!fn || cu.launch(fn, gx, gy, 1, bx, by, 1, 0, nullptr, args, nullptr) != 0) ok = false;
     };
     int* hostSlots = cache.helpHostLists;
-    int* hostPairs = cache.helpHostLists + (uint64_t)chunk * used;
+    int* hostPairs = cache.helpHostLists + (uint64_t)cache.helpRows * used;
     memcpy(hostSlots, slots.data(), (size_t)h * 4);
     memcpy(hostPairs, pairsList.data(), (size_t)h * 4);
     ok = ok && queue.copyUp(cache.helpIn, b.hostLatent, (size_t)n * latent * 4, nullptr) == 0;

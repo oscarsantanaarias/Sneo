@@ -588,9 +588,97 @@ inline void blockDots(const uint8_t* row, int cols, const HostPacked& in, size_t
     }
 }
 
+// la misma cuenta que rowDots para un solo nivel con avx-vnni: abre las escalas de los 256 pesos juntas y deja solo
+// cinco o seis pasos por cada 32. los pesos con signo entran corridos 128 y lo que sobra se quita con las sumas ya hechas
+template<int TYPE, int COUNT>
+inline void quickDots(const uint8_t* row, int cols, const HostPacked& in, size_t at, float* out, size_t outStep) {
+    constexpr int LANES = COUNT == 1 ? 4 : 2;
+    constexpr uint64_t bytes = TYPE == 23 ? 136 : TYPE == 12 ? 144 : 176;
+    const __m256i nibble = _mm256_set1_epi8(15);
+    __m256 acc[COUNT][LANES], extra[COUNT];
+    for(int t = 0; t < COUNT; t++){
+        for(int a = 0; a < LANES; a++) acc[t][a] = _mm256_setzero_ps();
+        extra[t] = _mm256_setzero_ps();
+    }
+    size_t first = at / 32, step = (size_t)cols / 32;
+    for(int b = 0; b < cols / 256; b++){
+        const uint8_t* block = row + b * bytes;
+        __m256 scale, less;
+        int32_t head;
+        memcpy(&head, block, 4);
+        __m128 halves = _mm_cvtph_ps(_mm_cvtsi32_si128(head));
+        if constexpr(TYPE == 23){
+            int32_t low;
+            memcpy(&low, block + 4, 4);
+            __m128i pairs = _mm_cvtepu8_epi16(_mm_cvtsi32_si128(low));
+            pairs = _mm_and_si128(_mm_or_si128(pairs, _mm_slli_epi16(pairs, 4)), _mm_set1_epi8(15));
+            __m256i top = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)((uint32_t)head >> 16)), _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14)), _mm256_set1_epi32(3));
+            __m256i level = _mm256_sub_epi32(_mm256_or_si256(_mm256_cvtepu8_epi32(pairs), _mm256_slli_epi32(top, 4)), _mm256_set1_epi32(32));
+            scale = _mm256_mul_ps(_mm256_broadcastss_ps(halves), _mm256_cvtepi32_ps(level));
+            less = _mm256_mul_ps(scale, _mm256_set1_ps(128.0f));
+        } else {
+            uint32_t s[3];
+            memcpy(s, block + 4, 12);
+            // juntas en un registro: guardarlas en dos trozos y leerlas de golpe frena al procesador
+            uint64_t sc = (s[0] & 0x3f3f3f3fu) | ((uint64_t)((s[2] & 0x0f0f0f0fu) | (((s[0] >> 6) & 0x03030303u) << 4)) << 32);
+            uint64_t mn = (s[1] & 0x3f3f3f3fu) | ((uint64_t)(((s[2] >> 4) & 0x0f0f0f0fu) | (((s[1] >> 6) & 0x03030303u) << 4)) << 32);
+            scale = _mm256_mul_ps(_mm256_broadcastss_ps(halves), _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)sc))));
+            less = _mm256_mul_ps(_mm256_broadcastss_ps(_mm_movehdup_ps(halves)), _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)mn))));
+        }
+        alignas(32) float factor[COUNT][8];
+        const int8_t* x[COUNT];
+        #define EVENS(v) _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(_mm256_loadu_ps(v), _mm256_loadu_ps((v) + 8), 0x88)), 0xD8))
+        for(int t = 0; t < COUNT; t++){
+            size_t place = first + t * step + 8 * (size_t)b;
+            __m256 unit = EVENS(in.units.data() + 2 * place);
+            __m256 sum = _mm256_cvtepi32_ps(_mm256_castps_si256(EVENS((const float*)(in.sums.data() + 2 * place))));
+            _mm256_store_ps(factor[t], _mm256_mul_ps(scale, unit));
+            extra[t] = _mm256_fmadd_ps(_mm256_mul_ps(less, unit), sum, extra[t]);
+            x[t] = in.levels.data() + 64 * place;
+        }
+        #undef EVENS
+        auto add = [&](int g, __m256i w){
+            for(int t = 0; t < COUNT; t++){
+                __m256i dot = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w, _mm256_loadu_si256((const __m256i*)(x[t] + 64 * g)));
+                acc[t][g % LANES] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), _mm256_broadcast_ss(&factor[t][g]), acc[t][g % LANES]);
+            }
+        };
+        if constexpr(TYPE == 23){
+            const __m256i table = _mm256_broadcastsi128_si256(_mm_add_epi8(_mm_loadu_si128((const __m128i*)nonLinear4), _mm_set1_epi8((char)128)));
+            for(int g = 0; g < 8; g++){
+                __m256i raw = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(block + 8 + 16 * g)));
+                raw = _mm256_srlv_epi64(raw, _mm256_setr_epi64x(0, 0, 4, 4));
+                add(g, _mm256_shuffle_epi8(table, _mm256_and_si256(raw, nibble)));
+            }
+        } else {
+            const __m256i sixteen = _mm256_set1_epi8(16);
+            __m256i top = TYPE == 13 ? _mm256_loadu_si256((const __m256i*)(block + 16)) : _mm256_setzero_si256();
+            for(int g = 0; g < 8; g += 2){
+                __m256i raw = _mm256_loadu_si256((const __m256i*)(block + (TYPE == 12 ? 16 : 48) + 16 * g));
+                __m256i one = _mm256_and_si256(raw, nibble), two = _mm256_and_si256(_mm256_srli_epi16(raw, 4), nibble);
+                if constexpr(TYPE == 13){
+                    one = _mm256_or_si256(one, _mm256_and_si256(_mm256_slli_epi16(top, 4), sixteen));
+                    two = _mm256_or_si256(two, _mm256_and_si256(_mm256_slli_epi16(top, 3), sixteen));
+                    top = _mm256_srli_epi16(top, 2);
+                }
+                add(g, one);
+                add(g + 1, two);
+            }
+        }
+    }
+    for(int t = 0; t < COUNT; t++){
+        __m256 all = _mm256_sub_ps(acc[t][0], extra[t]);
+        for(int a = 1; a < LANES; a++) all = _mm256_add_ps(all, acc[t][a]);
+        __m128 h = _mm_add_ps(_mm256_castps256_ps128(all), _mm256_extractf128_ps(all, 1));
+        h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+        out[(size_t)t * outStep] = _mm_cvtss_f32(_mm_add_ss(h, _mm_movehdup_ps(h)));
+    }
+}
+
 template<int TYPE, bool RESIDUAL, int COUNT, bool VNNI>
 inline void dotsOf(const uint8_t* row, int cols, const HostPacked& in, size_t at, float* out, size_t outStep) {
     if constexpr(TYPE == 18 || TYPE == 21 || TYPE == 22) blockDots<TYPE, RESIDUAL, COUNT, VNNI>(row, cols, in, at, out, outStep);
+    else if constexpr(VNNI && !RESIDUAL && (TYPE == 12 || TYPE == 13 || TYPE == 23)) quickDots<TYPE, COUNT>(row, cols, in, at, out, outStep);
     else rowDots<TYPE, RESIDUAL, COUNT, VNNI>(row, cols, in, at, out, outStep);
 }
 

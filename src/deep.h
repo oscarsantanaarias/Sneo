@@ -1075,6 +1075,7 @@ inline bool GpuModel::loadDeep(int threads){
         if(in.read((char*)saved.data(),NemoRun::EXPERTS*4)){
             uint32_t top=*std::max_element(saved.begin(),saved.end());
             for(size_t i=0;i<saved.size();i++) run.heat[i]=top>65536?(uint32_t)((uint64_t)saved[i]*65536/top):saved[i];
+            if(top) heatSource=run.heatFile;
         }
         run.keeper=std::thread([&run]{run.keepHeat();});
     }

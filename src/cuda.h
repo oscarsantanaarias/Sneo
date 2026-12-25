@@ -443,7 +443,7 @@ inline uint64_t textHash(const std::string& text) {
     return h;
 }
 
-// el nombre lleva la forma del modelo y la tarjeta: al armar una version nueva de esa misma forma se borra la vieja
+// el nombre lleva la forma del modelo, la tarjeta y el codigo. los guardados no se borran solos: los limpia el usuario
 inline std::string kernelFileName(const std::string& source, const std::string& tail, const char* extension) {
     size_t shapeEnd = 0;
     while(source.compare(shapeEnd, 8, "#define ") == 0){
@@ -454,17 +454,6 @@ inline std::string kernelFileName(const std::string& source, const std::string& 
     char name[64];
     snprintf(name, sizeof(name), "%016llx-%016llx.%s", (unsigned long long)textHash(source.substr(0, shapeEnd + 256) + tail), (unsigned long long)textHash(source + tail), extension);
     return name;
-}
-
-inline void dropOlderKernels(const std::filesystem::path& kept) {
-    std::string name = kept.filename().string();
-    std::string family = name.substr(0, 17);
-    std::error_code code;
-    for(const auto& entry : std::filesystem::directory_iterator(kept.parent_path(), code)){
-        std::string other = entry.path().filename().string();
-        bool legacy = other.find('-') == std::string::npos && other.size() >= 20 && other.size() <= 22;
-        if(other != name && (legacy || other.compare(0, 17, family) == 0)) std::filesystem::remove(entry.path(), code);
-    }
 }
 
 inline std::string compileCode(const std::string& source, const std::string& arch, std::string& log, bool cacheGlobals = false) {
@@ -521,7 +510,6 @@ inline std::string compileCode(const std::string& source, const std::string& arc
         ptxText(program, &ptx[0]);
         std::filesystem::create_directories(cached.parent_path());
         std::ofstream(cached, std::ios::binary) << ptx;
-        dropOlderKernels(cached);
     }
     destroy(&program);
     return ptx;
@@ -656,7 +644,6 @@ inline std::string compileCard(const std::string& source, std::string& log) {
         codeText(program, &code[0]);
         std::filesystem::create_directories(cached.parent_path());
         std::ofstream(cached, std::ios::binary) << code;
-        dropOlderKernels(cached);
     }
     destroy(&program);
     return code;

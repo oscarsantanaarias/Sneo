@@ -10,6 +10,12 @@ NEMO_TYPE(19) NEMO_TYPE(29) NEMO_TYPE(41)
 #define RING 640
 #define TINY 1e-20f
 
+// un rato corto de trabajo entre pedidos: si ve la segunda tarjeta parada, el driver le baja el reloj
+extern "C" __global__ void deepAwake(int ticks){
+    const u32 from=(u32)clock();
+    while((u32)clock()-from<(u32)ticks);
+}
+
 // cuanto lee cada canal, cuanto recibe y como se mezclan entre ellos: 4 + 4 + 16 numeros por palabra
 extern "C" __global__ void deepWeigh(const float* h,const float* fn,float* out){
     __shared__ float part[8][25];
@@ -636,6 +642,8 @@ struct DeepRun : NemoRun {
         float *wordsHost = nullptr, *outHost = nullptr;
         Job* jobsHost = nullptr;
         double waited = 0;
+        std::chrono::steady_clock::time_point looked, sleepy;   // cuando se miro el reloj y cuando estaba bajo
+        unsigned best = 0;
     } aid;
     // los que van bajando: la tarjeta los deja en porch y de ahi pasan a su lugar
     struct Fall { char* to; const char* from; uint64_t bytes; };
@@ -960,6 +968,21 @@ inline void GpuModel::deepAidLand(int layer,bool launched){
     if(launched){
         cu.setCurrent(helper.context);
         while((state=cudaQueue().eventQuery(helper.done))==600 && since(began)<3000) _mm_pause();
+        // solo hace falta cuando el reloj ya bajo: se mira cada segundo y dura diez
+        DeepRun::Aid& a=run.aid;
+        NvmlLink& nv=nvmlLink();
+        if(since(a.looked)>1000 && nv.getClock && helper.card){
+            unsigned clock=0;
+            a.looked=std::chrono::steady_clock::now();
+            if(!nv.getClock(helper.card,0,&clock)){
+                a.best=std::max(a.best,clock);
+                if(clock*10<a.best*9) a.sleepy=a.looked;
+            }
+        }
+        void* fn=state || since(a.sleepy)>10000?nullptr:kernelFunction(helper.module,"deepAwake");
+        int ticks=1500000;   // menos de 1 ms
+        void* args[]={&ticks};
+        if(fn && !cu.launch(fn,1,1,1,1,1,1,0,nullptr,args,nullptr)) cudaQueue().query(nullptr);
         cu.setCurrent(cu.context);
     }
     run.aid.waited+=since(began);

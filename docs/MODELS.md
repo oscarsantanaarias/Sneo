@@ -48,7 +48,7 @@ DeepSeek V4.1 Flash runs from the GSQ-RCO IQ1_S files (97 GB). It needs an NVIDI
 
 A second NVIDIA card (GTX 10 series or newer) takes the most used experts that do not fit on the main one and computes them beside the CPU. Experts that had to stay on the disk move to RAM when other programs free it.
 
-On an RTX 3090 with 96 GB of DDR5-6400 it writes code at about **39 tok/s** and prose at about 31 with its draft (42 and 31 with a GTX 1070 helping), and reads a 9,000-token prompt at about 520 tok/s, at temperature 0. Loading takes about a minute. Pictures, AMD cards and the pool are not supported for this model yet. We are still working on its speed.
+On an RTX 3090 with 96 GB of DDR5-6400 it writes code at about **39 tok/s** and prose at about 31 with its draft (42 and 31 with a GTX 1070 helping), and reads a 9,000-token prompt at about 520 tok/s, at temperature 0. In long sessions Sneo keeps the clock of the second card from dropping between its jobs. Loading takes about a minute. Pictures, AMD cards and the pool are not supported for this model yet. We are still working on its speed.
 
 ## Hy4.1-flash (preview)
 

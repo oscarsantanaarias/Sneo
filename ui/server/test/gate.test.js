@@ -206,6 +206,9 @@ test('tool decisions follow the permission mode', () => {
   assert.equal(decideTool('plan', 'ghidra', {command: 'RENAME_FUNC 00401000 Init'}), 'refuse');
   assert.equal(decideTool('manual', 'ida', {command: 'RENAME 401000 Init'}), 'ask');
   assert.equal(decideTool('manual', 'ghidra', {command: 'PATCH 00401000 90 90'}), 'ask');
+  assert.equal(decideTool('manual', 'ida', {command: 'LIBS'}), 'ask');
+  assert.equal(decideTool('manual', 're_rebuild', {action: 'next'}), 'run');
+  assert.equal(decideTool('manual', 're_rebuild', {action: 'unblock'}), 'ask');
 });
 
 test('tool kinds', () => {

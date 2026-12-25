@@ -13,7 +13,7 @@ import { normalizeMode, toolKind } from './gate.js';
 import { LoopWatch, silentNote } from './watch.js';
 import { calibrateRatio, clipText, countChars, defaultRatio, estimateTokens, fitMessages, outputLimit, placeSummary, withoutThinking } from './fit.js';
 import { subAgentToolSchemas, toolSchemas } from './toolSchemas.js';
-import { memoryList } from './memory.js';
+import { memoryList, pickMemories } from './memory.js';
 import { ensurePluginsLoaded, getPluginTools, isPluginTool, runPluginTool, reloadPlugins, listPlugins } from './plugins.js';
 import { chatProject, getProjectPath } from './projects.js';
 import { resolveCall, unknownTool, writesFiles } from './toolAliases.js';
@@ -43,16 +43,16 @@ const toon = (value) => {
   return JSON.stringify(value);
 };
 
-const buildMemoryBlock = async () => {
+const buildMemoryBlock = async (asked) => {
   try {
-    const items = await memoryList();
+    const items = pickMemories(await memoryList(), asked);
 
     if(!items.length){
       return '';
     }
 
-    const lines = items.slice(0, 40).map(item => `- ${item.text}`).join('\n');
-    return `\n\nMEMORY (what you learned before, respect it):\n${lines}`;
+    const lines = items.map(item => `- ${item.text}`).join('\n');
+    return `\n\nMEMORY (saved in other chats; use it only if it helps with the current message, and never bring up old topics yourself):\n${lines}`;
   } catch(e) {
     return '';
   }
@@ -308,7 +308,7 @@ export const parseToolCall = (text) => {
   return parseXmlToolCall(text) || parsePyStyleCall(text) || parsePythonIdaCall(text) || parseWriteTag(text) || parseReverseCommand(text);
 };
 
-const reverseCommands = 'DECOMP_XREF|DECOMPILE|DECOMP|DISASM|XREFS|XREF|XFROM|FUNC|CURRENT|HELP|PING|NAME|TRACE|MAKEFUNC|RENAME_FUNC|RENAME_SYMBOL|RENAME_LABEL|RENAME_LOCAL|RENAME|NEARSTR|READPTR|WRITERS|READERS|CALLERS|FINDPTR|STRUCT|VTABLE|VTDUMP|PCODE|RETYPE|DEFSTRUCT|SETFIELD|MKPTRS|RTTI|SETCONV';
+const reverseCommands = 'START|LIBS|FUNCTION|DECOMP_XREF|DECOMPILE|DECOMP|DISASM|XREFS|XREF|XFROM|FUNC|CURRENT|HELP|PING|NAME|TRACE|MAKEFUNC|RENAME_FUNC|RENAME_SYMBOL|RENAME_LABEL|RENAME_LOCAL|RENAME|NEARSTR|READPTR|WRITERS|READERS|CALLERS|FINDPTR|STRUCT|VTABLE|VTDUMP|PCODE|RETYPE|DEFSTRUCT|SETFIELD|MKPTRS|RTTI|SETCONV';
 const reverseCommandRe = new RegExp(`^\\s*\`*\\s*(ida|IDA|ghidra|Ghidra|GHIDRA)\\s*:?\\s+["'\`]?((?:STR|WSTR|FIND|EXPORT|IMPORTXREF)(?:[ \\t]+[^\\n"'\`]+)?|(?:BYTES|PATCHBYTES|PATCH)(?:[ \\t]+[0-9A-Fa-f?]{1,16})+|(?:${reverseCommands})(?:[ \\t]+(?=[^\\s"'\`]*[0-9A-Z_:])[^\\s"'\`]+(?:[ \\t]+[^\\s"'\`]+){0,2})?)["'\`]?\\s*\`*\\s*$`);
 
 const parseReverseCommand = (text) => {
@@ -1222,9 +1222,9 @@ export const getAgentAnswer = async (options = {}) => {
 
   const skills = secure ? [] : await loadSkills();
   const skillsBlock = buildSkillsBlock(skills);
-  const memoryBlock = !secure && settings.globalMemory === true ? await buildMemoryBlock() : '';
   const reverseAsked = [message, ...history.filter(item => item?.role === 'user').slice(-3).map(item => typeof item.content === 'string' ? item.content : '')].join('\n');
-  const reverseTalk = /\b(ghidra|ida|ida_bridge|decompil\w*|disassembl\w*|desensambl\w*|xrefs?|reversing|reverse engineering|re_search|re_map|re_index)\b/i.test(reverseAsked)
+  const memoryBlock = !secure && settings.globalMemory === true ? await buildMemoryBlock(reverseAsked) : '';
+  const reverseTalk = /\b(ghidra|ida|ida_bridge|decompil\w*|disassembl\w*|desensambl\w*|xrefs?|reversing|reverse engineering|re_search|re_map|re_index|re_rebuild|reconstru\w*)\b/i.test(reverseAsked)
     || (addressRe.test(String(message || '')) && reverseAskRe.test(String(message || '')));
   const reverseBlock = !reverseTalk
     ? ''
@@ -1270,17 +1270,40 @@ If the user asks WHERE something is in the binary ("where the license is validat
 - QUIT / SHUTDOWN / EXIT: safely closes socket and frees server port.
 
 `)
-      + (reverseTool === 'ghidra' ? '' : `IDA COMMANDS (when IDA is selected; never send Ghidra commands to IDA):
-- PING: health check (returns "pong").
+      + (reverseTool === 'ghidra' ? '' : `IDA COMMANDS (when IDA is selected):
+- PING: health check (returns "pong"). HELP: commands this bridge has.
+- START: where the program starts (main/WinMain and entry points), 32 or 64 bits.
+- LIBS: applies the runtime library signatures so more library functions are recognised. It changes the IDA database.
+- FUNCTION <addr>: one function complete: pseudo-C, type, calls in order (library true = Windows or runtime code, do not follow it), indirect calls with their vtable slot, functions passed as pointers and vtables it uses.
 - DECOMPILE <addr>: Hex-Rays pseudo-C for a function.
 - DISASM <addr> [count]: disassembly listing.
 - NAME <addr>: symbol/function name at address.
 - RENAME <addr> <name>: rename function or label.
-- XREFS <addr>: callers and data cross-references.
+- XREFS <addr>: callers and data cross-references. XFROM <addr>: what it references.
+- CALLERS, WRITERS, READERS <addr>: only calls, only writes or only reads of an address.
+- DECOMP_XREF <addr>: pseudo-C of every function that uses an address. TRACE <addr>: the same plus nearby strings.
 - FIND <text>: search function and symbol names.
-- STR <text>: search strings recognized in the IDA database.
+- STR <text>, WSTR <text>: search ASCII or UTF-16 strings, with who uses them. BYTES <hex>: search bytes.
+- NEARSTR <addr>: strings around an address. IMPORTXREF <name>: who uses a DLL import.
+- VTDUMP <addr> [n]: a vtable slot by slot. VTABLE <funcaddr>: vtables that hold this function. RTTI <addr|Class>: vtables of a class by its name.
+- READPTR <addr> [n], STRUCT <addr> [n], FINDPTR <addr>: read pointers, read fields, find who points to an address.
+- PCODE <addr>: decompiler microcode.
+- RENAME_LOCAL <func> <old> <new>, RETYPE <func> <var> <type>, SETCONV <func> <convention>: improve the pseudo-C.
+- DEFSTRUCT <name> [size], SETFIELD <struct> <off> <type> [field]: define a structure.
+- MAKEFUNC <addr>, MKPTRS <addr> [n], PATCH <addr> <hex>: change the IDA database; only when the user asks.
 - EXPORT [path]: export disassembly or database dump.
 - QUIT: close socket connection.
+
+`)
+      + (reverseTool === 'ghidra' ? '' : `REBUILDING A PROGRAM (when the user asks to rebuild or reconstruct a binary as source code):
+Use re_rebuild; it decides the order, not you. Repeat: next -> write the function in the project -> written. Continue until next says done.
+- originalFile keeps the pseudo-C of each function in original/. Never edit it, never copy it as your source.
+- Write ONLY the function that next returned. Libraries are called, never rebuilt.
+- FORBIDDEN: assembly in any form (__asm, asm, _emit, naked functions). Everything is C or C++.
+- FORBIDDEN: empty functions, stubs, TODOs, placeholders, "return 0" instead of the real logic, or summarised code. Write every branch, loop, constant and call of the original, in the same order.
+- A vtable call is written as a virtual method call. Its candidates are possibilities, not proof: check the class of the object (constructor, RTTI) before you name the method.
+- If something cannot be resolved, use blocked with the exact reason and ask the user. Never invent it and never skip it.
+- verified only after you compare the source with the original again: same calls, order, constants and conditions.
 
 `)
       + `RE RULES (mandatory):
@@ -1307,7 +1330,7 @@ SENIOR WORKFLOW (always follow it; you are not a junior who dumps code and leave
 3b. IF IT IS A WEB PAGE (html/css/front): after editing use visual_check to SEE how it looks (screenshot + console errors + design critique). If something overflows, overlaps, is unreadable or looks bad, fix it and look again. Never deliver a web page without having looked at it.
 4. SELF-CRITIQUE: before delivering, re-read your own change (read_range of the edited file) looking for bugs, typos, edge cases or half-done work. If you find something, fix it before answering.
 5. REPORT SHORT: at the end, summarize what you changed, in which file, and what you verified. Do not paste the whole code.
-If you learn a durable fact about the project or a user preference, save it with memory_add.
+If you learn a durable fact about the project or a user preference, save it with memory_add (tag preferences with "preference").
 
 LONG TASKS (autonomous): if the request is big (several files, "build the whole app", "implement X fully"), do NOT stop after one step. Create a plan_create with all the steps and execute them ONE BY ONE in the same response: do the step, plan_update to done, continue with the next, until the list is complete. Do not hand control back to the user mid-task unless you need a real decision from them. Keep working until the plan is complete.
 
@@ -1352,7 +1375,7 @@ context_get, context_pick, context_read, plan_create, plan_update, plan_list,
 memory_add, memory_search, memory_list, parallel_agents, orchestrate,
 vector_remember, vector_recall, read_document, deep_research, speak,
 generate_image, note_add, note_list, task_add, task_list, task_done,
-compare_models, plugin_list, plugin_reload${reverseTalk ? ', ghidra, ida, re_index, re_search, re_map' : ''}.
+compare_models, plugin_list, plugin_reload${reverseTalk ? ', ghidra, ida, re_index, re_search, re_map, re_rebuild' : ''}.
 
 EXTRA CAPABILITIES: you have long-term semantic memory (vector_remember to save, vector_recall to search by meaning); you can read PDFs/DOCX (read_document with an absolute path); do multi-step web research (deep_research); talk out loud (speak); take notes and tasks; compare models; and use external plugins/MCP servers (plugin_list). Reach for these when useful.
 
@@ -1405,7 +1428,7 @@ DESIGN (do NOT leave it generic or bland): a web page that "works" but looks ugl
 
 If the task is big, create a plan with plan_create.
 If you need context, use context_index/context_pick/context_read.
-Save preferences or durable facts with memory_add.
+Save preferences (tag "preference") or durable facts with memory_add.
 Use terminal_start for long sessions and for servers that keep running (run the command directly without wrapping it in Windows "start" or "Start-Process", so Sneo captures the startup console log and you can inspect errors/success with terminal_read). If run_command answers with background: true, the server is already running in a terminal session: do not start it again, go on with the task.
 Ports 3001, 8000, 9090, 9096 and 9097 belong to Sneo on this PC: a project server must never listen on them. Use the port the user asks for, or a free one such as 5050-5059. Never stop programs by name (taskkill /IM node.exe, Stop-Process -Name node, killall node): Sneo itself runs on Node and would die with them. Stop your own servers with terminal_stop, or kill the single PID that holds a port.
 To edit code with preview/approve, use propose_patch.
@@ -1782,13 +1805,13 @@ Do not delete files unless the user clearly asks.
   const directPick = directGhidraCall || directIdaCall || parseDirectIntent(message, project);
   const directIntent = directPick && mode === 'plan' && ['file', 'change'].includes(toolKind(directPick.tool)) ? null : directPick;
   const blockedReverseTools = selectedReverseTool === 'ghidra'
-    ? new Set(['ida'])
+    ? new Set(['ida', 're_rebuild'])
     : selectedReverseTool === 'ida'
       ? new Set(['ghidra', 're_index', 're_search', 're_map'])
       : new Set();
   const reverseCommandDescriptions = {
     ghidra: 'Query Ghidra. Commands ONLY: HELP, CURRENT, FUNC <addr>, DECOMP <addr>, XREF <addr>, XFROM <addr>, STR <text>, WSTR <text>, BYTES <hex>, DECOMP_XREF <addr>, TRACE <addr>, NEARSTR <addr>, IMPORTXREF <name>, MAKEFUNC <addr>, RENAME_FUNC/RENAME_SYMBOL/RENAME_LABEL <addr> <name>.',
-    ida: 'Query IDA Pro through ida_bridge.py. Commands ONLY: PING, NAME <addr>, RENAME <addr> <name>, DECOMPILE <addr>, DISASM <addr> [count], FIND <text>, XREFS <addr>, STR <text>, EXPORT [path], QUIT. Do not use Ghidra commands such as FUNC or DECOMP.'
+    ida: 'Query IDA Pro through ida_bridge.py. Commands: PING, HELP, START, LIBS, FUNCTION <addr>, NAME <addr>, DECOMPILE <addr>, DISASM <addr> [count], CURRENT, FIND <text>, STR <text>, WSTR <text>, BYTES <hex>, NEARSTR <addr>, XREFS <addr>, XFROM <addr>, CALLERS <addr>, WRITERS <addr>, READERS <addr>, IMPORTXREF <name>, DECOMP_XREF <addr>, TRACE <addr>, FINDPTR <addr>, READPTR <addr> [n], STRUCT <addr> [n], VTABLE <funcaddr>, VTDUMP <addr> [n], RTTI <addr|Class>, PCODE <addr>, RENAME <addr> <name>, RENAME_LOCAL <func> <old> <new>, RETYPE <func> <var> <type>, SETCONV <func> <conv>, DEFSTRUCT <name> [size], SETFIELD <struct> <off> <type> [field], MAKEFUNC <addr>, MKPTRS <addr> [n], PATCH <addr> <hex>, EXPORT [path], QUIT.'
   };
   const configuredToolSchemas = toolSchemas.map(item => {
     const name = item.function?.name;
@@ -1801,7 +1824,7 @@ Do not delete files unless the user clearly asks.
       function: {...item.function, description: reverseCommandDescriptions[name]}
     };
   });
-  const reverseNames = ['ghidra', 'ida', 're_index', 're_search', 're_map'];
+  const reverseNames = ['ghidra', 'ida', 're_index', 're_search', 're_map', 're_rebuild'];
   const offeredTools = [...configuredToolSchemas, ...(secure ? [] : getPluginTools())].filter(item => allowedTool(live, item.function?.name) && !blockedReverseTools.has(item.function?.name) && (reverseTalk || !reverseNames.includes(item.function?.name)));
   const availableTools = mode === 'plan'
     ? offeredTools.filter(item => ['free', 'reverse'].includes(toolKind(item.function?.name)) || item.function?.name === 'run_command')

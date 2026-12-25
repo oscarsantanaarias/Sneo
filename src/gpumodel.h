@@ -157,6 +157,8 @@ struct HelperCard {
     PackedInput packedIn, packedHidden;
     void* marks[5] = {};
     void* done = nullptr;
+    std::chrono::steady_clock::time_point looked, sleepy;   // cuando se miro el reloj y cuando estaba bajo
+    unsigned int best = 0;
     double partMs[4] = {};
     std::vector<int> where;
     int capacity = 0;
@@ -1183,6 +1185,26 @@ struct GpuModel {
         helperStuck = false;
         helperJob = 0;
         if(helperCode == 0 && ++helperHangs < 4) helper.ready = true;
+    }
+
+    // si el driver ve parada a la segunda tarjeta le baja el reloj. Cuando ya bajo se le da un rato corto de trabajo entre
+    // pedidos: se mira cada segundo y dura diez. Se llama con el contexto de ella puesto
+    void helperAwake() {
+        static const bool off = getenv("SNEO_STIR") && atoi(getenv("SNEO_STIR")) == 0;
+        NvmlLink& nv = nvmlLink();
+        if(!off && since(helper.looked) > 1000 && nv.getClock && helper.card){
+            unsigned int clock = 0;
+            helper.looked = std::chrono::steady_clock::now();
+            if(nv.getClock(helper.card, 0, &clock) == 0){
+                helper.best = std::max(helper.best, clock);
+                if(clock * 10 < helper.best * 9) helper.sleepy = helper.looked;
+            }
+        }
+        if(since(helper.sleepy) > 10000) return;
+        unsigned long long nanos = 750000;
+        void* args[] = {&nanos};
+        void* fn = kernelFunction(helper.module, "spinFor");
+        if(fn && cudaLink().launch(fn, 1, 1, 1, 1, 1, 1, 0, nullptr, args, nullptr) == 0) cudaQueue().query(nullptr);
     }
 
     void closeHelper() {

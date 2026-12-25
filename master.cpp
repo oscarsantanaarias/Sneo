@@ -758,10 +758,11 @@ void loadBrain(std::string path, uint64_t ticket) {
         : std::string("experts: none, the dense model runs whole on the gpu")) << std::endl;
     if(brain.gpu && brain.gpu->seeing) std::cout << "vision: the picture reader runs on " << brain.gpu->visionCard << std::endl;
     if(brain.gpu && !brain.gpu->seeing && !brain.gpu->visionProblem.empty()) std::cout << "vision: " << brain.gpu->visionProblem << std::endl;
-    if(brain.gpu && !brain.gpu->dense) std::cout << "experts: " << brain.gpu->residentExperts << " per layer in vram, " << brain.gpu->warmPerLayer << " per layer pinned in ram (" << (double)brain.gpu->warmPinnedBytes / gib << " GB), placed by "
+    if(brain.gpu && !brain.gpu->dense) std::cout << "experts: " << (brain.gpu->deepRun ? brain.gpu->deepRun->slotCount : (int)brain.gpu->residentExperts) << " per layer in vram, " << (brain.gpu->deepRun ? (int)brain.gpu->deepRun->blocks[0].lives.size() : (int)brain.gpu->warmPerLayer) << " per layer pinned in ram (" << (double)brain.gpu->warmPinnedBytes / gib << " GB), placed by "
         << (brain.gpu->heatSource.empty() ? std::string("no heat map yet, it learns while you use it") : fs::path(brain.gpu->heatSource).filename().string()) << std::endl;
     if(brain.gpu && brain.gpu->ramWhole) std::cout << "whole model in ram: " << (double)brain.gpu->wholeBytes / gib << " GB more of the model file is read and held in ram in the background" << std::endl;
     if(brain.gpu && brain.gpu->helper.ready) std::cout << "second gpu: " << brain.gpu->helper.name << " holds " << brain.gpu->helper.perLayer << " more experts per layer (" << (double)brain.gpu->helper.bytes / gib << " GB) and computes them beside the cpu" << std::endl;
+    if(brain.gpu && brain.gpu->deepRun && engine.secondGpu && engine.moreGpus.size() > 0) std::cout << "second gpu: DeepSeek does not use it yet" << std::endl;
     if(brain.gpu && !brain.gpu->helper.ready && !brain.gpu->helper.problem.empty()) std::cout << "second gpu: " << brain.gpu->helper.problem << std::endl;
     uint64_t expertBytes = 0;
     uint64_t shareBytes = 0;

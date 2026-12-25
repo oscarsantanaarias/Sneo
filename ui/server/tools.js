@@ -11,6 +11,7 @@ import { isReadOnlyCommand } from './gate.js';
 import { contextGetProject, contextIndexProject, contextPickFiles, contextReadSelection } from './context.js';
 import { codebaseIndex, codebaseSearch } from './embeddings.js';
 import { toolVisualCheck } from './vision.js';
+import { runRebuild } from './rebuild.js';
 import { reAddDecomp, reIndex, reMap, reSearch } from './reindex.js';
 import { toolWebFetch, toolWebSearch } from './websearch.js';
 import { vectorRemember, vectorRecall, vectorForget } from './vectormem.js';
@@ -1113,7 +1114,7 @@ export const toolRunCommand = async ({project, command}) => {
   };
 };
 
-const queryTcpBridge = async ({command, port, label}) => {
+const queryTcpBridge = async ({command, port, label, most = 30000, wait = 15000}) => {
   const cleanCommand = cleanText(command);
 
   if(!cleanCommand){
@@ -1135,7 +1136,7 @@ const queryTcpBridge = async ({command, port, label}) => {
       reject(error);
     };
 
-    socket.setTimeout(15000);
+    socket.setTimeout(wait);
     socket.on('connect', () => socket.write(`${cleanCommand}\n`));
     socket.on('data', chunk => {
       data += chunk.toString('utf8');
@@ -1146,7 +1147,7 @@ const queryTcpBridge = async ({command, port, label}) => {
       }
 
       settled = true;
-      resolve({port: targetPort, command: cleanCommand, response: data.trim().slice(0, 30000)});
+      resolve({port: targetPort, command: cleanCommand, response: data.trim().slice(0, most)});
     });
     socket.on('timeout', () => {
       socket.destroy();
@@ -1171,6 +1172,35 @@ export const toolGhidra = async ({command, port}) => {
 export const toolIda = async ({command, port}) => {
   const settings = await readSettings();
   return await queryTcpBridge({command, port: Number(port) || settings.idaPort, label: 'IDA'});
+};
+
+// el mapa necesita la respuesta entera, no cortada
+const askIda = async (command) => {
+  const settings = await readSettings();
+  const {response} = await queryTcpBridge({command, port: settings.idaPort, label: 'IDA', most: Infinity, wait: 120000});
+  let data;
+  try{
+    data = JSON.parse(response);
+  }catch{
+    throw new Error('IDA is running an older bridge. Load tools/ida_bridge.py from Sneo in IDA (File, Script file).');
+  }
+  if(!data.ok) throw new Error(`IDA: ${data.error}`);
+  return data;
+};
+
+const toolRebuild = async (args) => {
+  const projectPath = await getProjectPath(args.project);
+  return await runRebuild(path.join(projectPath, 'rebuild.json'), args, {
+    ask: askIda,
+    readSource: async (file) => await fs.readFile(safeJoin(projectPath, cleanText(file)), 'utf8'),
+    // todas en una carpeta y una sola vez, quien llama a quien ya lo dice rebuild.json
+    saveOriginal: async (name, address, code) => {
+      const file = `original/${name.replace(/\(.*$/, '').replace(/\W+/g, '_').slice(0, 60)}_${address}.c`;
+      await fs.mkdir(path.join(projectPath, 'original'), {recursive: true});
+      await fs.writeFile(path.join(projectPath, file), code);
+      return file;
+    }
+  });
 };
 
 const getDefaultSandboxCommand = async (sandboxPath) => {
@@ -1296,6 +1326,7 @@ export const runTool = async (name, args = {}) => {
   if(name === 'propose_patch') return await toolProposePatch(args);
   if(name === 'run_command') return await toolRunCommand(args);
   if(name === 'ghidra') return await toolGhidra(args);
+  if(name === 're_rebuild') return await toolRebuild(args);
   if(name === 'ida') return await toolIda(args);
   if(name === 're_index') return await reIndex(args);
   if(name === 're_search') return await reSearch(args);

@@ -8,6 +8,30 @@ export const wordScore = (query, text) => {
   return words.length ? words.filter(word => low.includes(word)).length / words.length : 0;
 };
 
+const common = new Set(('para como esto esta este estos estas pero porque cuando donde quiero quieres puede puedes hacer hace tiene tengo sobre todo todos nada algo ahora luego entonces mismo cada desde hasta entre muy bien solo sino algun alguna usar usando '
+  + 'that this these those with from have what when where which your will would could should about there their then than them into some make does want need like just also only very using used user project file files code').split(' '));
+
+const topicWords = (text) => new Set((String(text).toLowerCase().match(/[\p{L}\p{N}_]{4,}/gu) || []).filter(word => !common.has(word)));
+
+// las preferencias van siempre; lo demas solo si habla de lo mismo que se pregunta, para que un tema nuevo empiece limpio
+export const pickMemories = (items, asked) => {
+  const words = topicWords(asked);
+  const picked = [];
+  let size = 0;
+
+  for(const item of items){
+    const tags = (item.tags || []).map(tag => tag.toLowerCase());
+    const shared = [...topicWords(`${item.text} ${tags.join(' ')}`)].filter(word => words.has(word));
+    const wanted = tags.some(tag => /^(prefer|preferencia)/.test(tag)) || shared.length >= 2 || shared.some(word => tags.includes(word));
+    if(!wanted || size + item.text.length > 3000) continue;
+    picked.push(item);
+    size += item.text.length;
+    if(picked.length === 8) break;
+  }
+
+  return picked;
+};
+
 export const memoryAdd = async ({text, tags}) => {
   const item = {
     id: makeId(),

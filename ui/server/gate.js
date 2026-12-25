@@ -544,7 +544,7 @@ export const isReadOnlyCommand = (command, cwd = '') => {
 
 const freeTools = new Set([
   'list_projects', 'add_project', 'list_files', 'read_file', 'read_range', 'glob', 'grep', 'search_files',
-  'visual_check', 're_index', 're_search', 're_map', 'pc_search', 'web_search', 'web_fetch',
+  'visual_check', 're_index', 're_search', 're_map', 're_rebuild', 'pc_search', 'web_search', 'web_fetch',
   'sandbox_read', 'sandbox_stop', 'terminal_read', 'terminal_stop', 'terminal_list', 'git_status', 'git_diff',
   'context_index', 'context_get', 'context_pick', 'context_read', 'codebase_search', 'codebase_index',
   'plan_create', 'plan_update', 'plan_list', 'memory_add', 'memory_search', 'memory_list',
@@ -555,7 +555,7 @@ const freeTools = new Set([
 
 const commandTools = new Set(['run_command', 'sandbox_run', 'terminal_start', 'sandbox_start']);
 const fileTools = new Set(['write_file', 'replace_in_file', 'propose_patch']);
-const reverseChanges = /^(RENAME\w*|PATCH\w*|MAKEFUNC|RETYPE|DEFSTRUCT|SETFIELD|MKPTRS|SETCONV|EXPORT|QUIT|SHUTDOWN|EXIT)\b/i;
+const reverseChanges = /^(RENAME\w*|PATCH\w*|MAKEFUNC|RETYPE|DEFSTRUCT|SETFIELD|MKPTRS|SETCONV|LIBS|EXPORT|QUIT|SHUTDOWN|EXIT)\b/i;
 
 export const toolKind = (name) => {
   if(freeTools.has(name)){
@@ -606,7 +606,10 @@ export const decideTool = (mode, name, args = {}, cwd = '') => {
     return 'ask';
   }
 
-  if(kind === 'free'){
+  // empezar pone firmas en la base de ida y desbloquear lo decide el usuario
+  const asks = name === 're_rebuild' && ['start', 'unblock'].includes(args?.action);
+
+  if(kind === 'free' && !asks){
     return 'run';
   }
 

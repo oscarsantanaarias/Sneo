@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runRebuild } from '../rebuild.js';
-import { checkRebuilt } from '../rebuildCheck.js';
+import { checkMapFiles, runRebuild } from '../rebuild.js';
+import { checkRebuilt, checkTexts } from '../rebuildCheck.js';
 
 const original = {code: 'int __cdecl hit(int a1)\n{\n  return a1 + 2;\n}', calls: [{name: 'show'}], indirect: []};
 const refused = (source, why, name = 'hit') => assert.throws(() => checkRebuilt(source, name, original), why);
@@ -17,6 +17,10 @@ test('refuses assembly, empty functions and unfinished code', () => {
   refused('int hit(int a){ return (-1); }', /is empty/);
   refused('int hit(int a){ return a; // TODO\n}', /TODO/);
   refused('int hit(int a);\nint other(){ return hit(2); }', /not in that file/);
+});
+
+test('refuses decompiler output copied as source', () => {
+  for(const line of ['int __thiscall hit(int a){ return a + b; }', 'int hit(int a){ return *(_DWORD *)(a + 4); }', 'int hit(int a){ goto LABEL_16; }', 'int hit(int a){ return sub_401CF5(a); }']) refused(line, /decompiler output/);
 });
 
 test('accepts real code, also methods and constructors', () => {
@@ -47,6 +51,8 @@ test('walks a program through ida, virtual methods and callbacks included', asyn
   const tools = {
     ask: async (command) => command === 'START' ? {bits: 32, file: 'a.exe', main: [{name: 'main', address: '401000'}]} : command === 'LIBS' ? {library: 1, functions: 4} : program[command.split(' ')[1]],
     readSource: async () => source,
+    readSources: async () => source,
+    compile: async () => source.includes('broken') ? 'a.cpp(1): error C2065' : '',
     saveOriginal: async (name, address) => `original/${name}_${address}.c`
   };
   const run = (args) => runRebuild(file, args, tools);
@@ -55,6 +61,8 @@ test('walks a program through ida, virtual methods and callbacks included', asyn
   assert.equal((await run({action: 'next'})).original.code, program[401000].code);
   source = 'int main(){}';
   await assert.rejects(run({action: 'written', name: 'main', file: 'a.cpp'}), /is empty/);
+  source = 'int main(){ return broken(); }';
+  await assert.rejects(run({action: 'written', name: 'main', file: 'a.cpp'}), /does not compile[^]*C2065/);
   source = 'int main(){ return x(); } int worker(){ return x(); }';
   await run({action: 'written', name: 'main', file: 'a.cpp'});
 
@@ -64,6 +72,21 @@ test('walks a program through ida, virtual methods and callbacks included', asyn
   assert.equal(worker.name, 'worker');
   assert.deepEqual(worker.original.indirect[0].candidates, [{class: 'Boss', name: 'hit'}]);
   await run({action: 'written', name: 'worker', file: 'a.cpp'});
-  assert.deepEqual((await run({action: 'next'})).path, ['main', 'hit']);
+  await run({action: 'moved', name: 'worker', file: 'src/core/a.cpp'});
+  const hit = await run({action: 'next'});
+  assert.deepEqual(hit.path, ['main', 'hit']);
+  assert.deepEqual(hit.classes, [{class: 'Boss', methods: ['hit']}]);
+  await assert.rejects(run({action: 'moved', name: 'hit', file: 'a.cpp', symbol: 'main'}), /only a written/);
   await assert.rejects(run({action: 'dance'}), /must be one of/);
+});
+
+test('the model cannot write the map or the originals itself', () => {
+  for(const args of [{file: 'rebuild.json'}, {file: '.\\original\\a.c'}, {target: 'original'}, {changes: [{file: 'a.cpp'}, {file: './rebuild.json'}]}]) assert.throws(() => checkMapFiles(args), /only by re_rebuild/);
+  for(const args of [{file: 'src/main.cpp'}, {file: 'src/original_name.cpp'}, {}]) checkMapFiles(args);
+});
+
+test('every string of the original has to be there exactly', () => {
+  const strings = ['##  ##', '', 'a\n"b"', 'joined', 'vector too long'];
+  checkTexts('x("##  ##"); y("a\\n\\"b\\""); z("joi"\n  "ned");', 'load', {strings});
+  assert.throws(() => checkTexts('x("## ##"); // "##  ##"', 'load', {strings: ['##  ##']}), /missing or changed/);
 });

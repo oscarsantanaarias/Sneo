@@ -11,7 +11,7 @@ import { isReadOnlyCommand } from './gate.js';
 import { contextGetProject, contextIndexProject, contextPickFiles, contextReadSelection } from './context.js';
 import { codebaseIndex, codebaseSearch } from './embeddings.js';
 import { toolVisualCheck } from './vision.js';
-import { runRebuild } from './rebuild.js';
+import { checkMapFiles, runRebuild } from './rebuild.js';
 import { reAddDecomp, reIndex, reMap, reSearch } from './reindex.js';
 import { toolWebFetch, toolWebSearch } from './websearch.js';
 import { vectorRemember, vectorRecall, vectorForget } from './vectormem.js';
@@ -1175,6 +1175,7 @@ export const toolIda = async ({command, port}) => {
 };
 
 // el mapa necesita la respuesta entera, no cortada
+const oldBridge = 'IDA is running an older bridge without the rebuild commands. Stop here and tell the user to load tools/ida_bridge.py from the Sneo folder in IDA (File, Script file). Do not rebuild without it and do not write rebuild.json yourself.';
 const askIda = async (command) => {
   const settings = await readSettings();
   const {response} = await queryTcpBridge({command, port: settings.idaPort, label: 'IDA', most: Infinity, wait: 120000});
@@ -1182,17 +1183,50 @@ const askIda = async (command) => {
   try{
     data = JSON.parse(response);
   }catch{
-    throw new Error('IDA is running an older bridge. Load tools/ida_bridge.py from Sneo in IDA (File, Script file).');
+    throw new Error(oldBridge);
   }
-  if(!data.ok) throw new Error(`IDA: ${data.error}`);
+  if(!data.ok) throw new Error(/^Unknown command/.test(data.error) ? oldBridge : `IDA: ${data.error}`);
   return data;
+};
+
+// el entorno de visual c para 32 bits se pide una vez; sin visual c no se comprueba
+let compilerEnv = null;
+const findCompiler = async () => {
+  const run = promisify(execFile);
+  const vswhere = path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
+  const {stdout: found} = await run(vswhere, ['-latest', '-products', '*', '-property', 'installationPath'], {windowsHide: true});
+  const vars = path.join(found.trim(), 'VC', 'Auxiliary', 'Build', 'vcvars32.bat');
+  const {stdout} = await run('cmd.exe', ['/d', '/s', '/c', `"call "${vars}" >nul 2>nul && set"`], {windowsHide: true, windowsVerbatimArguments: true, maxBuffer: 1 << 22});
+  const env = Object.fromEntries(stdout.split(/\r?\n/).filter(line => line.indexOf('=') > 0).map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+  const folders = (env.Path || env.PATH || '').split(';');
+  for(const folder of folders){
+    if(folder && await pathExists(path.join(folder, 'cl.exe'))) return {program: path.join(folder, 'cl.exe'), env};
+  }
+  throw new Error('no cl.exe');
+};
+
+// /Zs solo revisa, no deja archivos ni ejecuta nada
+const compileErrors = async (projectPath, file) => {
+  compilerEnv = compilerEnv || findCompiler();
+  const compiler = await compilerEnv.catch(() => null);
+  if(!compiler) return '';
+  const args = ['/nologo', '/Zs', '/EHsc', '/std:c++17', '/I', projectPath, '/I', path.join(projectPath, 'src'), safeJoin(projectPath, cleanText(file))];
+  return await promisify(execFile)(compiler.program, args, {cwd: projectPath, env: compiler.env, windowsHide: true, timeout: 60000})
+    .then(() => '', (e) => `${e.stdout || ''}`.split(/\r?\n/).filter(line => /error/i.test(line)).slice(0, 12).join('\n') || String(e.message).slice(0, 300));
 };
 
 const toolRebuild = async (args) => {
   const projectPath = await getProjectPath(args.project);
   return await runRebuild(path.join(projectPath, 'rebuild.json'), args, {
     ask: askIda,
+    compile: async (file) => await compileErrors(projectPath, file),
     readSource: async (file) => await fs.readFile(safeJoin(projectPath, cleanText(file)), 'utf8'),
+    // un texto puede estar en otro archivo del proyecto, por ejemplo un mapa en su .h
+    readSources: async () => {
+      const names = await fs.readdir(projectPath, {recursive: true});
+      const own = names.filter(file => /\.(c|cc|cpp|h|hpp|inl)$/i.test(file) && !/^(original|node_modules|\.git)[\\/]/.test(file));
+      return (await Promise.all(own.map(file => fs.readFile(path.join(projectPath, file), 'utf8')))).join('\n');
+    },
     // todas en una carpeta y una sola vez, quien llama a quien ya lo dice rebuild.json
     saveOriginal: async (name, address, code) => {
       const file = `original/${name.replace(/\(.*$/, '').replace(/\W+/g, '_').slice(0, 60)}_${address}.c`;
@@ -1301,6 +1335,8 @@ const killsSneo = (command) => {
 
 export const runTool = async (name, args = {}) => {
   await checkTool(name, args);
+
+  if(['write_file', 'replace_in_file', 'propose_patch', 'delete_path', 'rename_path'].includes(name)) checkMapFiles(args);
 
   if(shellTools.includes(name) && killsSneo(args?.command)){
     return {

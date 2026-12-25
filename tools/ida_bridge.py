@@ -932,6 +932,45 @@ def _table_at(ea):
         return None
     return {"address": "%08X" % ea, "class": name, "slots": slots}
 
+def _data_text(ea):
+    if idc.get_str_type(ea) not in (None, -1):
+        s = _read_c_string(ea)
+        return [s] if s else []
+    # una tabla de punteros a textos, por ejemplo las filas de un mapa
+    out = []
+    while len(out) < 512:
+        cur = ea + len(out) * 4
+        if out and ida_xref.get_first_dref_to(cur) != ida_idaapi.BADADDR:
+            break
+        v = ida_bytes.get_dword(cur)
+        seg = ida_segment.getseg(v)
+        if seg is None or seg.perm & ida_segment.SEGPERM_EXEC or not ida_bytes.is_loaded(v):
+            break
+        s = "" if ida_bytes.get_byte(v) == 0 else _read_c_string(v)
+        if s is None or s and len(s) < 4 and idc.get_str_type(v) in (None, -1):
+            break
+        out.append(s)
+    return out if len(out) > 1 and any(out) else []
+
+_prototypes = {}
+
+def _prototype(ea):
+    # hex-rays solo sabe que una funcion recibe this despues de descompilarla; sin eso quien la llama lo pierde
+    if not _HAS_HR or _is_library(ea):
+        return idc.get_type(ea) or ""
+    if ea not in _prototypes:
+        _prototypes[ea] = ""
+        try:
+            cf = ida_hexrays.decompile(ea)
+            tif = ida_typeinf.tinfo_t()
+            if cf and cf.get_func_type(tif):
+                if not idc.get_type(ea):
+                    ida_typeinf.apply_tinfo(ea, tif, ida_typeinf.TINFO_GUESSED)
+                _prototypes[ea] = str(tif)
+        except Exception:
+            pass
+    return idc.get_type(ea) or _prototypes[ea]
+
 def _whole_function(addr_text):
     try:
         f = _get_func(_addr_of(addr_text))
@@ -939,7 +978,7 @@ def _whole_function(addr_text):
         return _err(str(e), requested=addr_text)
     if f is None:
         return _err("No function found", requested=addr_text)
-    calls, indirect, taken, tables, asm = [], [], [], {}, []
+    calls, indirect, taken, tables, asm, texts = [], [], [], {}, [], []
     for ea in idautils.FuncItems(f.start_ea):
         asm.append("%08X  %s" % (ea, idc.generate_disasm_line(ea, 0)))
         insn = ida_ua.insn_t()
@@ -964,17 +1003,24 @@ def _whole_function(addr_text):
                 table = _table_at(t)
                 if table:
                     tables[table["address"]] = table
+                else:
+                    texts += [s for s in _data_text(t) if s not in texts]
+    for item in calls + taken + [slot for table in tables.values() for slot in table["slots"]]:
+        item["type"] = _prototype(int(item["address"], 16))
+    if _HAS_HR:
+        ida_hexrays.mark_cfunc_dirty(f.start_ea)
     return _ok({
         "address": "%08X" % f.start_ea,
         "name": _demangle(ida_funcs.get_func_name(f.start_ea) or ""),
         "library": _is_library(f.start_ea),
-        "type": idc.get_type(f.start_ea) or "",
+        "type": _prototype(f.start_ea),
         "size": f.end_ea - f.start_ea,
         "code": _decompile_func(f),
         "calls": calls,
         "indirect": indirect,
         "taken": taken,
         "vtables": list(tables.values()),
+        "strings": texts,
         "asm": asm
     })
 

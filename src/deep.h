@@ -614,6 +614,11 @@ struct DeepRun : NemoRun {
         int ratio = 0, source = -1;
         const TensorInfo *gateHome = nullptr;
         bool loose = false;    // su ram no es de la que la tarjeta lee sola
+        std::vector<char*> later;   // lugares que se sumaron despues de cargar
+        char* find(int e) const {
+            const int h = homeOf[e], first = (int)(lives.size() - later.size());
+            return h < 0 ? nullptr : h < first ? ram + h * (upBytes + downBytes) : later[h - first];
+        }
         void forget(int e) {
             if(homeOf[e] >= 0) lives[homeOf[e]] = -1;
             homeOf[e] = -1;
@@ -622,6 +627,16 @@ struct DeepRun : NemoRun {
     // un experto esta en la tarjeta o en la ram, no en los dos. Quedan unos lugares libres para los que bajan
     static constexpr int LAPS = 4;
     int gaps = 0;
+    int lacking = 0;   // los de cada capa que no cupieron en la ram
+    // la segunda tarjeta tiene su copia de los que mas piden despues de los de la primera
+    struct Aid {
+        struct Job { uint64_t up, down; int row, at; };
+        std::vector<uint64_t> where = std::vector<uint64_t>(40 * MANY);
+        uint64_t words = 0, jobs = 0, packed = 0, scales = 0, sums = 0, middle = 0, out = 0;
+        float *wordsHost = nullptr, *outHost = nullptr;
+        Job* jobsHost = nullptr;
+        double waited = 0;
+    } aid;
     // los que van bajando: la tarjeta los deja en porch y de ahi pasan a su lugar
     struct Fall { char* to; const char* from; uint64_t bytes; };
     static constexpr int PORCH = 32;
@@ -666,6 +681,8 @@ struct DeepRun : NemoRun {
     // los expertos que faltan en la tarjeta, calculados por la cpu
     struct Call { const uint8_t* at; const Block* block; int word; float* out; };
     std::vector<Call> away;
+    struct Ask { int expert, word; float* out; };
+    std::vector<Ask> aided;
     std::vector<std::unique_ptr<DeepJob>> hosted;
     void work(ThreadPool& pool, const float* words) {
         int count = 0;
@@ -725,6 +742,248 @@ inline void deepFetch(const std::vector<MappedFile>& maps,const DeepRun::Block& 
         if(!ok || !GetOverlappedResult(maps[t->file].file,&at,&got,TRUE) || got!=each) memcpy(to,maps[t->file].base+from,each);
         to+=each;
     }
+}
+
+// los que se quedaron en el disco pasan a la ram cuando otro programa la suelta
+inline void GpuModel::deepRefill(){
+    DeepRun& run=*deepRun;
+    if(run.lacking<=0) return;
+    uint64_t each=0,room=0;
+    for(auto& L : run.blocks) each+=L.upBytes+L.downBytes;
+    MEMORYSTATUSEX memory={};
+    memory.dwLength=sizeof(memory);
+    GlobalMemoryStatusEx(&memory);
+    if(memory.ullAvailPhys>(6ULL<<30)) room=memory.ullAvailPhys-(6ULL<<30);
+    if(hostBudget) room=std::min<uint64_t>(room,hostBudget>warmPinnedBytes+(3ULL<<30)?hostBudget-warmPinnedBytes-(3ULL<<30):0);
+    const int more=(int)std::min<uint64_t>(std::min(run.lacking,16),room/each);   // pocos por mensaje, cada uno espera un par de segundos como mucho
+    if(more<=0) return;
+    auto began=std::chrono::steady_clock::now();
+    std::unique_ptr<char[]> place(new(std::nothrow) char[more*each]);
+    if(!place) return;
+    std::vector<std::pair<DeepRun::Block*,int>> wanted;
+    char* to=place.get();
+    for(auto& L : run.blocks){
+        std::vector<int> cold;
+        for(int e=0;e<DeepRun::MANY;e++) if(L.slotOf[e]<0 && !L.find(e)) cold.push_back(e);
+        std::stable_sort(cold.begin(),cold.end(),[&](int a,int b){return L.score[a]>L.score[b];});
+        for(int k=0;k<more;k++,to+=L.upBytes+L.downBytes){
+            const int e=k<(int)cold.size()?cold[k]:-1;
+            L.later.push_back(to);
+            L.lives.push_back(e);
+            if(e<0) continue;
+            L.homeOf[e]=(int)L.lives.size()-1;
+            wanted.push_back({&L,e});
+        }
+    }
+    run.loose.push_back(std::move(place));
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> readers;
+    for(int n=0;n<8;n++) readers.emplace_back([&]{
+        for(size_t at;(at=next++)<wanted.size();) deepFetch(maps,*wanted[at].first,wanted[at].second,wanted[at].first->find(wanted[at].second));
+    });
+    for(auto& r : readers) r.join();
+    run.lacking-=more;
+    warmPinnedBytes+=more*each;
+    std::cout<<"deep: there is free ram again, "<<more<<" more experts per layer moved from the disk in "<<(int)since(began)<<" ms, "<<run.lacking<<" per layer stay there"<<std::endl;
+}
+
+// la segunda tarjeta: sus kernels, sus mesas y a quien le toca un lugar en ella
+inline void GpuModel::deepAidOpen(const std::vector<uint8_t>& blob){
+    CudaLink& cu=cudaLink();
+    CudaQueue& queue=cudaQueue();
+    DeepRun& run=*deepRun;
+    DeepRun::Aid& aid=run.aid;
+    const uint64_t most=NemoRun::FEW*DeepRun::USED,H=DeepRun::WIDE,FF=DeepRun::FF;
+    if(!useHelper || cu.count<2 || !cu.deviceGet || !cu.retain || !cu.attribute) return;
+    for(auto& L : run.blocks) if(!hostDotType(L.upType) || !hostDotType(L.downType)) return;
+    for(int d=0;d<cu.count && helper.device<0;d++){
+        int dev=-1,major=0,minor=0;
+        if((helperOrdinal>=0 && d!=helperOrdinal) || cu.deviceGet(&dev,d) || dev==cu.device) continue;
+        cu.attribute(&major,75,dev);
+        cu.attribute(&minor,76,dev);
+        if(major*10+minor<61) continue;
+        helper.device=dev;
+        helper.major=major;
+        helper.minor=minor;
+    }
+    if(helper.device<0) return;
+    if(cu.retain(&helper.context,helper.device)){
+        helper.context=nullptr;
+        helper.device=-1;
+        return;
+    }
+    char bus[32]={},name[96]={};
+    NvmlLink& nv=nvmlLink();
+    void* card=nullptr;
+    if(cu.busId && !cu.busId(bus,(int)sizeof(bus),helper.device) && nv.ready && nv.byBus && !nv.byBus(bus,&card) && card){
+        if(!nv.getName(card,name,sizeof(name))) helper.name=name;
+        helper.card=card;
+    }
+    if(helper.name.empty()) helper.name="gpu "+std::to_string(helper.device);
+    bool ok=buildModule(std::string(quantKernelSource)+nemoSource+deepSource,helper.module,helper.context,helper.major,helper.minor,true);
+    if(!ok) helper.problem="the kernels did not build for "+helper.name+": "+helper.module.log;
+    auto take=[&](uint64_t bytes){
+        uint64_t at=0;
+        if(!ok || cu.alloc(&at,bytes)) {ok=false;return uint64_t(0);}
+        helper.allocations.push_back(at);
+        return at;
+    };
+    auto pin=[&](uint64_t bytes){
+        void* at=nullptr;
+        if(!ok || cu.hostAlloc(&at,bytes,0)) {ok=false;return (void*)nullptr;}
+        helper.pinned.push_back(at);
+        return at;
+    };
+    const uint64_t table=take(blob.size());
+    ok=ok && !cu.copyUp(table,blob.data(),blob.size());
+    helper.tables={table,table+2048,table+6144,table+14336,table+15360,table+17408,table+17536,table+17552};
+    aid.jobs=take(most*sizeof(DeepRun::Aid::Job));
+    aid.packed=take(most*H);
+    aid.scales=take(most*H/8);
+    aid.sums=take(most*H/8);
+    aid.middle=take(most*FF*4);
+    aid.wordsHost=(float*)pin(NemoRun::FEW*H*4);
+    aid.outHost=(float*)pin(most*H*4);
+    aid.jobsHost=(DeepRun::Aid::Job*)pin(most*sizeof(DeepRun::Aid::Job));
+    // ella misma lee las palabras y deja lo suyo en la ram, sin copias aparte
+    ok=ok && !queue.hostDevice(&aid.words,aid.wordsHost,0) && !queue.hostDevice(&aid.out,aid.outHost,0) && !queue.eventCreate(&helper.done,2);
+    // los que mas piden de los que no caben en la primera
+    size_t freeNow=0,total=0;
+    cu.info(&freeNow,&total);
+    uint64_t room=freeNow>(600ULL<<20)?freeNow-(600ULL<<20):0;
+    if(helperCap) room=std::min<uint64_t>(room,helperCap);
+    std::vector<std::pair<float,int>> order;
+    for(int i=0;i<40;i++) for(int s=run.slotCount;s<DeepRun::MANY;s++){
+        const int e=run.blocks[i].lives[s];
+        order.push_back({run.blocks[i].score[e],i*DeepRun::MANY+e});
+    }
+    std::stable_sort(order.begin(),order.end(),[](auto& a,auto& b){return a.first>b.first;});
+    // en trozos de 256 MB: una sola reserva grande puede fallar aunque quede sitio
+    uint64_t block=0,left=0;
+    int count=0;
+    for(auto& o : order){
+        const auto& L=run.blocks[o.second/DeepRun::MANY];
+        const uint64_t one=(L.upBytes+L.downBytes+255)/256*256;
+        if(!ok) break;
+        if(left<one){
+            if(room<(256ULL<<20) || cu.alloc(&block,256ULL<<20)) break;
+            helper.allocations.push_back(block);
+            room-=left=256ULL<<20;
+        }
+        aid.where[o.second]=block;
+        block+=one;
+        left-=one;
+        helper.bytes+=one;
+        count++;
+    }
+    cu.setCurrent(cu.context);
+    if(ok && count>=40) {helper.perLayer=count/40;return;}
+    if(helper.problem.empty()) helper.problem=helper.name+" has no room for experts";
+    std::fill(aid.where.begin(),aid.where.end(),0);
+    closeHelper();
+}
+
+inline void GpuModel::deepAidFill(){
+    if(!helper.perLayer) return;
+    CudaLink& cu=cudaLink();
+    DeepRun& run=*deepRun;
+    std::vector<int> all;
+    for(int k=0;k<40*DeepRun::MANY;k++) if(run.aid.where[k]) all.push_back(k);
+    bool ok=!cu.setCurrent(helper.context);
+    std::vector<char> made[32];
+    for(size_t from=0;ok && from<all.size() && !stopLoading;from+=32){
+        const int many=(int)std::min<size_t>(32,all.size()-from);
+        const char* homes[32];
+        std::vector<std::thread> readers;
+        for(int k=0;k<many;k++){
+            DeepRun::Block& L=run.blocks[all[from+k]/DeepRun::MANY];
+            const int e=all[from+k]%DeepRun::MANY;
+            if((homes[k]=L.find(e))) continue;
+            made[k].resize(L.upBytes+L.downBytes);
+            homes[k]=made[k].data();
+            readers.emplace_back([&,k,e]{deepFetch(maps,L,e,made[k].data());});
+        }
+        for(auto& r : readers) r.join();
+        for(int k=0;k<many;k++){
+            const DeepRun::Block& L=run.blocks[all[from+k]/DeepRun::MANY];
+            ok=ok && !cu.copyUp(run.aid.where[all[from+k]],homes[k],L.upBytes+L.downBytes);
+        }
+    }
+    cu.setCurrent(cu.context);
+    helper.ready=ok;
+    if(ok) return;
+    helper.problem="could not copy experts to "+helper.name;
+    std::fill(run.aid.where.begin(),run.aid.where.end(),0);
+    closeHelper();
+}
+
+// lanza en la segunda tarjeta los pedidos que tiene ella
+inline bool GpuModel::deepAidLaunch(int layer,int words){
+    CudaLink& cu=cudaLink();
+    CudaQueue& queue=cudaQueue();
+    DeepRun& run=*deepRun;
+    DeepRun::Aid& a=run.aid;
+    const DeepRun::Block& L=run.blocks[layer];
+    const int count=(int)run.aided.size(),H=DeepRun::WIDE,FF=DeepRun::FF;
+    memcpy(a.wordsHost,run.latentHost,(size_t)words*H*4);
+    for(int k=0;k<count;k++){
+        const uint64_t at=a.where[layer*DeepRun::MANY+run.aided[k].expert];
+        a.jobsHost[k]={at,at+L.upBytes,run.aided[k].word,k};
+    }
+    bool ok=!cu.setCurrent(helper.context);
+    auto go=[&](const std::string& name,int gridX,int gridY,int blockX,int blockY,auto... values){
+        void* args[]={(void*)&values...};
+        void* fn=kernelFunction(helper.module,name.c_str());
+        ok=ok && fn && !cu.launch(fn,gridX,gridY,1,blockX,blockY,1,0,nullptr,args,nullptr);
+    };
+    ok=ok && !queue.copyUp(a.jobs,a.jobsHost,count*sizeof(DeepRun::Aid::Job),nullptr);
+    go("quantizeInput",words*H/256,1,32,8,a.words,words*H,a.packed,a.scales,a.sums);
+    go("deepRise"+std::to_string(L.upType),FF/8,count,32,8,a.jobs,L.upBytes/(2*FF),a.words,a.packed,a.scales,a.sums,a.middle,helper.tables);
+    go("quantizeInput",count*FF/256,1,32,8,a.middle,count*FF,a.packed,a.scales,a.sums);
+    go("nemoExpert"+std::to_string(L.downType),H/8,count,32,8,a.jobs,1,L.downBytes/H,a.middle,a.packed,a.scales,a.sums,a.out,H,FF,helper.tables);
+    ok=ok && !queue.eventRecord(helper.done,nullptr);
+    if(ok) queue.query(nullptr);
+    cu.setCurrent(cu.context);
+    return ok;
+}
+
+// espera a la segunda tarjeta. Si falla no vuelve a usarse y lo suyo lo hace la cpu
+inline void GpuModel::deepAidLand(int layer,bool launched){
+    CudaLink& cu=cudaLink();
+    DeepRun& run=*deepRun;
+    const size_t H=DeepRun::WIDE;
+    auto began=std::chrono::steady_clock::now();
+    int state=-1;
+    if(launched){
+        cu.setCurrent(helper.context);
+        while((state=cudaQueue().eventQuery(helper.done))==600 && since(began)<3000) _mm_pause();
+        cu.setCurrent(cu.context);
+    }
+    run.aid.waited+=since(began);
+    if(!state){
+        for(size_t k=0;k<run.aided.size();k++) memcpy(run.aided[k].out,run.aid.outHost+k*H,H*4);
+        helper.rows+=run.aided.size();
+        run.aided.clear();
+        return;
+    }
+    helper.ready=false;
+    helper.problem=helper.name+" stopped helping, the cpu computes its experts now";
+    std::cout<<"deep: "<<helper.problem<<std::endl;
+    std::fill(run.aid.where.begin(),run.aid.where.end(),0);
+    const DeepRun::Block& L=run.blocks[layer];
+    std::vector<std::vector<char>> made(run.aided.size());
+    for(size_t k=0;k<run.aided.size();k++){
+        const DeepRun::Ask& c=run.aided[k];
+        const char* home=L.find(c.expert);
+        if(!home){
+            made[k].resize(L.upBytes+L.downBytes);
+            deepFetch(maps,L,c.expert,made[k].data());
+            home=made[k].data();
+        }
+        run.away.push_back({(const uint8_t*)home,&L,c.word,c.out});
+    }
+    run.aided.clear();
+    run.work(pool,run.latentHost);
 }
 
 // la tabla de grupos de palabras viene en el propio modelo o en otra version del mismo que este al lado
@@ -1049,7 +1308,7 @@ inline bool GpuModel::loadDeep(int threads){
     if(hostBudget) ramRoom=std::min<uint64_t>(ramRoom,hostBudget>(3ULL<<30)?hostBudget-(3ULL<<30):0);
     if(const char* gb=std::getenv("SNEO_TEST_RAM_GB")) ramRoom=std::min<uint64_t>(ramRoom,(uint64_t)(std::atof(gb)*1073741824));
     run.gaps=std::clamp(run.slotCount/16,1,8)*DeepRun::LAPS;
-    const int keep=(int)std::min<uint64_t>(MANY-std::min(MANY,run.slotCount)+run.gaps,ramRoom/each),disk=MANY-run.slotCount-(keep-run.gaps);
+    const int keep=(int)std::min<uint64_t>(MANY-std::min(MANY,run.slotCount)+run.gaps,ramRoom/each),disk=run.lacking=std::max(0,MANY-run.slotCount-(keep-run.gaps));
     if(keep<std::min(48,MANY-run.slotCount+run.gaps)){
         problem="DeepSeek needs more free memory: "+std::to_string(ramRoom>>30)+" GB can be used and at least "+std::to_string((48*each>>30)+1)+" GB are needed. Close other programs";
         return false;
@@ -1109,6 +1368,7 @@ inline bool GpuModel::loadDeep(int threads){
         for(int e=0;e<MANY;e++) sum+=run.heat[i*512+e];
         for(int e=0;e<MANY;e++) L.score[e]=float(run.heat[i*512+e]/sum*6*NemoRun::LIFE);
     }
+    deepAidOpen(blob);
     auto readAll=[&]{
         std::atomic<size_t> next{0};
         std::vector<std::thread> readers;
@@ -1142,6 +1402,8 @@ inline bool GpuModel::loadDeep(int threads){
     for(int i=0;i<40;i++){
         DeepRun::Block& L=run.blocks[i];
         std::vector<int> order=L.lives;
+        // si alguno se queda en el disco, que sea uno que la segunda tarjeta ya tiene
+        std::stable_partition(order.begin()+run.slotCount,order.end(),[&](int e){return !run.aid.where[i*MANY+e];});
         L.lives.assign(keep,-1);
         for(int h=0;h<keep-run.gaps && run.slotCount+h<MANY;h++){
             int e=order[run.slotCount+h];
@@ -1152,6 +1414,7 @@ inline bool GpuModel::loadDeep(int threads){
     }
     readAll();
     if(stopLoading) return false;
+    deepAidFill();
     run.helps=keep>=128;
     for(auto& L : run.blocks) run.helps=run.helps && hostDotType(L.upType) && hostDotType(L.downType);
     warmPinnedBytes=held;
@@ -1220,6 +1483,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
     DeepRun& run=*deepRun;
     CudaQueue& queue=cudaQueue();
     const int H=DeepRun::WIDE,FF=DeepRun::FF,MANY=DeepRun::MANY,USED=DeepRun::USED;
+    if((int)ids.size()>NemoRun::FEW) deepRefill();
     const TensorInfo* emb=findTensor(file,"token_embd.weight");
     std::string broken;
     std::vector<float> result;
@@ -1702,6 +1966,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
         }
         // cada tramo va desde los expertos de una capa hasta que la siguiente decide los suyos
         settle();
+        bool aidSent=false;
         for(int i=ample?41:0;i<=40 && broken.empty();i++){
             play([&]{
                 if(!i) enter();
@@ -1718,11 +1983,12 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                 }
             });
             // la tarjeta ya sigue con los suyos, mientras la cpu hace los que faltaban
-            if(!run.away.empty()){
+            if(!run.away.empty() || !run.aided.empty()){
                 queue.query(stream);
                 auto began=std::chrono::steady_clock::now();
-                run.helped+=run.away.size();
-                run.work(pool,run.latentHost);
+                run.helped+=run.away.size()+run.aided.size();
+                if(!run.away.empty()) run.work(pool,run.latentHost);
+                if(!run.aided.empty()) deepAidLand(i-1,aidSent);
                 run.ready->store(1,std::memory_order_release);
                 run.handsMs+=since(began);
             }
@@ -1743,7 +2009,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                 std::vector<char> asked(MANY);
                 std::vector<int> missing,quiet;
                 for(int k=0;k<n*USED;k++) asked[wanted[k]]=1;
-                for(int e=0;e<MANY;e++) if(asked[e] && L.slotOf[e]<0 && !L.find(e)) missing.push_back(e);
+                for(int e=0;e<MANY;e++) if(asked[e] && L.slotOf[e]<0 && !L.find(e) && !(replay && run.aid.where[i*MANY+e])) missing.push_back(e);
                 if(!missing.empty()){
                     for(int h=0;h<(int)L.lives.size();h++) if(L.lives[h]>=0 && !asked[L.lives[h]]) quiet.push_back(h);
                     int swaps=(int)std::min(missing.size(),quiet.size());
@@ -1769,6 +2035,11 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                     int weak=slot<0?L.weakest(run.clock):-1;
                     const char* home=slot<0?homeFor(L,e):nullptr;
                     int cold=slot<0?coldest(L):-1;
+                    if(share && slot<0 && run.aid.where[i*MANY+e]){
+                        run.aided.push_back({e,done/USED,run.handsHost+(size_t)done*H});
+                        jobs[done]={0,0,done/USED,done};
+                        continue;
+                    }
                     if(home && share && (weak<0 || cold<0 || L.score[e]<=L.score[L.owner[cold]]+1)){
                         run.away.push_back({(const uint8_t*)home,&L,done/USED,run.handsHost+(size_t)done*H});
                         jobs[done]={0,0,done/USED,done};
@@ -1798,7 +2069,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                 if(run.away.size()>2){
                     // suben los que mas palabras piden
                     std::vector<std::pair<int,int>> asks;
-                    for(int k=first;k<done;k++) if(!jobs[k].up){
+                    for(int k=first;k<done;k++) if(!jobs[k].up && !run.aid.where[i*MANY+wanted[k]]){
                         auto it=std::find_if(asks.begin(),asks.end(),[&](auto& a){return a.second==wanted[k];});
                         if(it==asks.end()) asks.push_back({1,wanted[k]});
                         else it->first++;
@@ -1818,7 +2089,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                     }
                     run.visits+=guests;
                 }
-                run.ready->store(run.away.empty(),std::memory_order_release);
+                run.ready->store(run.away.empty() && run.aided.empty(),std::memory_order_release);
                 if(sent || guests){
                     queue.eventRecord(moved[0],copyStream);
                     queue.query(copyStream);
@@ -1830,6 +2101,7 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
                 }
                 if(!replay) experts(i,first,done-first);
             }
+            if(!run.aided.empty()) aidSent=deepAidLaunch(i,n);
         }
         if(pieceByPiece){
             queue.streamSync(stream);
@@ -1856,7 +2128,8 @@ inline std::vector<float> GpuModel::forwardDeep(const std::vector<int>& ids,cons
         if(measure && replay){
             static int words=0;
             if(++words%32==0){
-                std::cout<<"deep: 32 steps, waiting for the card "<<(int)run.waitMs<<" ms, cpu experts "<<(int)run.handsMs<<" ms ("<<run.helped<<"), on the card "<<run.hits<<", sent "<<run.misses<<", passing by "<<run.visits<<std::endl;
+                std::cout<<"deep: 32 steps, waiting for the card "<<(int)run.waitMs<<" ms, cpu experts "<<(int)run.handsMs<<" ms ("<<run.helped<<"), on the card "<<run.hits<<", sent "<<run.misses<<", passing by "<<run.visits<<", waited for the second card "<<(int)run.aid.waited<<" ms"<<std::endl;
+                run.aid.waited=0;
                 run.waitMs=run.handsMs=0;
                 run.helped=run.hits=run.misses=run.visits=0;
             }

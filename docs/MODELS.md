@@ -46,6 +46,8 @@ A model split in parts (`-00001-of-00002.gguf`, `-00002-of-00002.gguf`, ...) nee
 
 DeepSeek V4.1 Flash runs from the GSQ-RCO IQ1_S files (97 GB). It needs an NVIDIA card with 24 GB and 96 GB of RAM: the most used experts stay on the card, the rest in RAM, and the CPU and the card work on them together. Keep the DSpark file in the same folder as the model, or in a folder next to it, and Sneo uses it as the draft. The n-gram table is part of the larger downloads: keep those files in a folder next to the model.
 
+A second NVIDIA card (GTX 10 series or newer) takes the most used experts that do not fit on the main one and computes them beside the CPU. Experts that had to stay on the disk move to RAM when other programs free it.
+
 On an RTX 3090 with 96 GB of DDR5-6400 it writes code at about **35 tok/s** and web pages at about 34 with its draft, prose at about 25, and reads a 9,000-token prompt at about 520 tok/s, at temperature 0. Loading takes about a minute. Pictures, AMD cards and the pool are not supported for this model yet. We are still working on its speed.
 
 ## Hy4.1-flash (preview)

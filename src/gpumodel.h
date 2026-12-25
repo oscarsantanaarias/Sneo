@@ -380,6 +380,11 @@ struct GpuModel {
     bool deep=false;
     std::shared_ptr<DeepRun> deepRun;
     bool deepBook();
+    void deepRefill();
+    void deepAidOpen(const std::vector<uint8_t>& blob);
+    void deepAidFill();
+    bool deepAidLaunch(int layer, int words);
+    void deepAidLand(int layer, bool launched);
     bool loadDeep(int threads);
     void deepClose();
     bool deepRoom(int slot);

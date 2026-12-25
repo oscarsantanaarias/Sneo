@@ -45,6 +45,55 @@ test('the store offers the fast draft and puts it beside an installed model', as
   assert.equal((await modelCatalog('http://engine')).options.find(item => item.quant === 'UD-IQ3_S').draftNeeded, 0);
 });
 
+test('the store offers Hy4 with the draft layers of each version in its dfly2 folder', async (t) => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'sneo-store-'));
+  const file = (name, size) => ({type: 'file', path: name, size, oid: name});
+  const header = Buffer.alloc(24);
+  header.write('GGUF');
+  const parts = (base) => ['Q4_K_M', 'Q8_0', 'Q4_K_M_MTP_Q8_0'].flatMap(quant => [1, 2].map(n => file(`${base}-${quant}-0000${n}-of-00002.gguf`, 24)));
+  const trees = {
+    'Xylolabs/Hy4.1': [...parts('Hy4.1-flash'), file('mmproj-Hy4.1-flash-BF16.gguf', 3)],
+    'AngelSlim/Hy4-flash': parts('Hy4-flash'),
+    'tencent/Hy4.1': [file('model-00001-of-00132.safetensors', 9), file('model-00132-of-00132.safetensors', 5)],
+    'tencent/Hy4-flash': [file('model-00148-of-00148.safetensors', 6)]
+  };
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const at = String(url);
+    if(at.includes('/tree/')) return Response.json(trees[Object.keys(trees).find(key => at.includes(key))] || []);
+    if(at.includes('/resolve/')) return new Response(at.includes('tencent/Hy4.1') ? 'fffff' : header);
+    if(at.endsWith('/api/models')) return Response.json({folder, architectures: ['hy_v4_flash']});
+    return Response.json({sha: 'three'});
+  };
+  t.mock.timers.enable({apis: ['Date'], now: Date.now() + 1800000});
+  t.after(() => {
+    globalThis.fetch = real;
+    fs.rmSync(folder, {recursive: true, force: true});
+  });
+
+  const list = (await modelCatalog('http://engine')).options;
+  assert.deepEqual(list.map(item => [item.repo, item.quant, item.parts, item.draftSize]), [['Xylolabs/Hy4.1-flash-GGUF', 'Q4_K_M', 2, 5], ['AngelSlim/Hy4-flash-GGUF', 'Q4_K_M', 2, 6]]);
+
+  const own = path.join(folder, 'Hy4.1-flash-Q4_K_M');
+  const wait = async () => {
+    while(['checking', 'downloading'].includes(downloadState().state)) await new Promise(done => setTimeout(done, 10));
+    assert.equal(downloadState().problem, '');
+  };
+  await startDownload(list[0].id, 'http://engine');
+  await wait();
+  assert.deepEqual(fs.readdirSync(own).sort(), ['Hy4.1-flash-Q4_K_M-00001-of-00002.gguf', 'Hy4.1-flash-Q4_K_M-00002-of-00002.gguf', 'dfly2']);
+  assert.deepEqual(fs.readdirSync(path.join(own, 'dfly2')), ['model-00132-of-00132.safetensors']);
+
+  // con el modelo ya puesto en otra carpeta el borrador baja al lado de ese
+  fs.renameSync(own, path.join(folder, 'mine'));
+  fs.rmSync(path.join(folder, 'mine', 'dfly2'), {recursive: true});
+  assert.equal((await modelCatalog('http://engine')).options[0].draftNeeded, 5);
+  await startDownload(list[0].id, 'http://engine', 'draft');
+  await wait();
+  assert.deepEqual(fs.readdirSync(path.join(folder, 'mine', 'dfly2')), ['model-00132-of-00132.safetensors']);
+  assert.equal((await modelCatalog('http://engine')).options[0].draftNeeded, 0);
+});
+
 test('the store lists only the NemoChonk and Muse files the engine reads', async (t) => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'sneo-store-'));
   const file = (name, size) => ({type: 'file', path: name, size, oid: name});

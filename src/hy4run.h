@@ -86,6 +86,12 @@ inline std::vector<uint8_t> hyRequant(const uint8_t* src, uint32_t from, int col
     return out;
 }
 
+// los formatos de experto que tienen su kernel rapido
+inline bool hyQuickType(uint32_t type) {
+    for(uint32_t ready : {7, 8, 12, 13, 14, 16, 18, 20, 21, 22, 23, 42}) if(type == ready) return true;
+    return false;
+}
+
 inline void GpuModel::hyPack(uint64_t input, int count, int slot) {
     go("quantizeInput", (unsigned int)((count / 32 + 7) / 8), 1, 32, 8, input, count, packs[slot].values, packs[slot].scales, packs[slot].sums);
 }
@@ -656,7 +662,7 @@ inline bool GpuModel::loadHy4(const std::string& path, int threads) {
     for(const HyLayer& L : hyLayers){
         relayable = relayable && (L.dense || L.sliding || L.indexed);
         if(L.dense) continue;
-        for(uint32_t type : {L.hostGate.type, L.hostUp.type, L.hostDown.type}) relayable = relayable && (type == 12 || type == 13 || type == 14 || type == 8 || type == 7 || type == 20 || type == 21 || type == 23 || type == 42);
+        for(uint32_t type : {L.hostGate.type, L.hostUp.type, L.hostDown.type}) relayable = relayable && hyQuickType(type);
     }
     if(relayable){
         int rows = 16, pairs = rows * s.used;
@@ -1269,7 +1275,7 @@ inline void GpuModel::hyExperts(int l, int n) {
     auto blocks = [](uint64_t count){ return (unsigned int)((count + 255) / 256); };
     go("hyFill", blocks((uint64_t)n * latent), 1, 256, 1, b.routedOut, n * latent);
     bool typed = !legacy;
-    for(uint32_t type : {L.hostGate.type, L.hostUp.type, L.hostDown.type}) typed = typed && (type == 12 || type == 13 || type == 14 || type == 8 || type == 7 || type == 20 || type == 21 || type == 23 || type == 42);
+    for(uint32_t type : {L.hostGate.type, L.hostUp.type, L.hostDown.type}) typed = typed && hyQuickType(type);
     int tail = hyTailRanks(used, tailSkip);
     int hits = 0;
     int* hitSlot = b.hostHits;

@@ -967,6 +967,16 @@ struct NemoRun {
     NemoHands hands;
     std::vector<NemoHands::Call> calls;
     float *latentHost = nullptr, *handsHost = nullptr;
+    // los que calcula la segunda tarjeta: donde esta cada uno en ella y los pedidos de esta capa
+    struct Help {
+        struct Job { uint64_t up, down; int row, at; };
+        struct Ask { int expert, word; float* out; };
+        std::vector<uint64_t> where = std::vector<uint64_t>(EXPERTS);
+        std::vector<Ask> asks;
+        uint64_t words = 0, jobs = 0, packed = 0, scales = 0, sums = 0, middle = 0, out = 0;
+        float *wordsHost = nullptr, *outHost = nullptr;
+        Job* jobsHost = nullptr;
+    } help;
     std::atomic<int>* ready = nullptr;
     uint64_t latentSeen = 0, handsSeen = 0, readySeen = 0, helped = 0;
     Matrix head;
@@ -1507,6 +1517,7 @@ inline bool GpuModel::loadNemo(int threads){
             L.used[s]=run.slotCount-s;
         }
     }
+    nemoAidOpen(blob);
     std::cout<<"nemo: "<<(learned?"experts placed from the heat map":"no heat map yet, it learns while you use it")<<std::endl;
     // los de la tarjeta tambien tienen copia en la ram, el panel cuenta como del disco solo lo que falta aqui
     warmPinnedBytes=held;
@@ -1520,6 +1531,172 @@ inline bool GpuModel::loadNemo(int threads){
     ready=true;
     nemoClear();
     return true;
+}
+
+// la segunda tarjeta guarda los mas pedidos de los que no caben en la primera y los calcula a la vez que la cpu
+inline void GpuModel::nemoAidOpen(const std::vector<uint8_t>& blob){
+    CudaLink& cu=cudaLink();
+    CudaQueue& queue=cudaQueue();
+    NemoRun& run=*nemoRun;
+    NemoRun::Help& a=run.help;
+    if(!useHelper || cu.count<2 || !cu.deviceGet || !cu.retain || !cu.attribute || run.slotCount>=512) return;
+    for(auto& L : run.layers) if(L.routed && (!NemoHands::knows(L.upType) || !NemoHands::knows(L.downType))) return;
+    if(helperOrdinal<0){
+        helper.problem="not used in automatic, pick it in the settings to use it with this model";
+        return;
+    }
+    int dev=-1,major=0,minor=0;
+    if(cu.deviceGet(&dev,helperOrdinal) || dev==cu.device) return;
+    cu.attribute(&major,75,dev);
+    cu.attribute(&minor,76,dev);
+    if(major*10+minor<61 || cu.retain(&helper.context,dev)){
+        helper.context=nullptr;
+        return;
+    }
+    helper.device=dev;
+    helper.major=major;
+    helper.minor=minor;
+    char bus[32]={},name[96]={};
+    NvmlLink& nv=nvmlLink();
+    void* card=nullptr;
+    if(cu.busId && !cu.busId(bus,(int)sizeof(bus),dev) && nv.ready && nv.byBus && !nv.byBus(bus,&card) && card){
+        if(!nv.getName(card,name,sizeof(name))) helper.name=name;
+        helper.card=card;
+    }
+    if(helper.name.empty()) helper.name="gpu "+std::to_string(dev);
+    bool ok=buildModule(std::string(quantKernelSource)+nemoSource,helper.module,helper.context,major,minor,true);
+    if(!ok) helper.problem="the kernels did not build for "+helper.name+": "+helper.module.log;
+    auto take=[&](uint64_t bytes){
+        uint64_t at=0;
+        if(!ok || cu.alloc(&at,bytes)) {ok=false;return uint64_t(0);}
+        helper.allocations.push_back(at);
+        return at;
+    };
+    auto share=[&](uint64_t bytes,uint64_t* seen){
+        void* at=nullptr;
+        if(!ok || cu.hostAlloc(&at,bytes,0)) {ok=false;return (void*)nullptr;}
+        helper.pinned.push_back(at);
+        ok=!seen || !queue.hostDevice(seen,at,0);
+        return at;
+    };
+    const uint64_t most=NemoRun::FEW*10,table=take(blob.size());
+    ok=ok && !cu.copyUp(table,blob.data(),blob.size());
+    helper.tables={table,table+2048,table+6144,table+14336,table+15360,table+17408,table+17536,table+17552};
+    a.jobs=take(most*sizeof(NemoRun::Help::Job));
+    a.packed=take(most*4096);
+    a.scales=take(most*512);
+    a.sums=take(most*512);
+    a.middle=take(most*4096*4);
+    a.wordsHost=(float*)share(NemoRun::FEW*768*4,&a.words);
+    a.outHost=(float*)share(most*768*4,&a.out);
+    a.jobsHost=(NemoRun::Help::Job*)share(most*sizeof(NemoRun::Help::Job),nullptr);
+    ok=ok && !queue.eventCreate(&helper.done,2);
+    size_t freeNow=0,total=0;
+    cu.info(&freeNow,&total);
+    uint64_t room=freeNow>(600ULL<<20)?freeNow-(600ULL<<20):0,block=0,left=0;
+    if(helperCap) room=std::min<uint64_t>(room,helperCap);
+    std::vector<std::pair<float,int>> order;
+    for(int i=0;i<40;i++) for(int e=0;e<512;e++){
+        const NemoRun::Layer& L=run.layers[i];
+        if(L.routed && L.slotOf[e]<0 && L.find(e)) order.push_back({L.score[e],i*512+e});
+    }
+    std::stable_sort(order.begin(),order.end(),[](auto& p,auto& q){return p.first>q.first;});
+    // en trozos de 256 MB: una sola reserva grande puede fallar aunque quede sitio
+    int count=0;
+    for(auto& o : order){
+        const NemoRun::Layer& L=run.layers[o.second/512];
+        const uint64_t bytes=L.upBytes+L.downBytes,one=(bytes+255)/256*256;
+        if(!ok || stopLoading) break;
+        if(left<one){
+            if(room<(256ULL<<20) || cu.alloc(&block,256ULL<<20)) break;
+            helper.allocations.push_back(block);
+            room-=left=256ULL<<20;
+        }
+        ok=!cu.copyUp(block,L.find(o.second%512),bytes);
+        a.where[o.second]=block;
+        block+=one;
+        left-=one;
+        helper.bytes+=one;
+        count++;
+    }
+    cu.setCurrent(cu.context);
+    helper.ready=ok && count>=40;
+    helper.perLayer=count/40;
+    if(helper.ready) return;
+    if(helper.problem.empty()) helper.problem=helper.name+" has no room for experts";
+    std::fill(a.where.begin(),a.where.end(),0);
+    closeHelper();
+}
+
+// lanza en la segunda tarjeta los pedidos que tiene ella
+inline bool GpuModel::nemoAidLaunch(int layer,int words){
+    CudaLink& cu=cudaLink();
+    CudaQueue& queue=cudaQueue();
+    NemoRun& run=*nemoRun;
+    NemoRun::Help& a=run.help;
+    const NemoRun::Layer& L=run.layers[layer];
+    const int count=(int)a.asks.size();
+    memcpy(a.wordsHost,run.latentHost,(size_t)words*768*4);
+    for(int k=0;k<count;k++){
+        const uint64_t at=a.where[layer*512+a.asks[k].expert];
+        a.jobsHost[k]={at,at+L.upBytes,a.asks[k].word,k};
+    }
+    bool ok=!cu.setCurrent(helper.context);
+    auto go=[&](const std::string& name,int gridX,int gridY,int blockX,int blockY,auto... values){
+        void* args[]={(void*)&values...};
+        void* fn=kernelFunction(helper.module,name.c_str());
+        ok=ok && fn && !cu.launch(fn,gridX,gridY,1,blockX,blockY,1,0,nullptr,args,nullptr);
+    };
+    ok=ok && !queue.copyUp(a.jobs,a.jobsHost,count*sizeof(NemoRun::Help::Job),nullptr);
+    go("quantizeInput",words*3,1,32,8,a.words,words*768,a.packed,a.scales,a.sums);
+    go("nemoExpert"+std::to_string(L.upType),512,count,32,8,a.jobs,0,L.upBytes/4096,a.words,a.packed,a.scales,a.sums,a.middle,4096,768,helper.tables);
+    go("quantizeInput",count*16,1,32,8,a.middle,count*4096,a.packed,a.scales,a.sums);
+    go("nemoExpert"+std::to_string(L.downType),96,count,32,8,a.jobs,1,L.downBytes/768,a.middle,a.packed,a.scales,a.sums,a.out,768,4096,helper.tables);
+    ok=ok && !queue.eventRecord(helper.done,nullptr);
+    if(ok) queue.query(nullptr);
+    cu.setCurrent(cu.context);
+    return ok;
+}
+
+// espera a la segunda tarjeta. Si falla no vuelve a usarse y lo suyo lo hace la cpu
+inline void GpuModel::nemoAidLand(int layer,bool launched,int words){
+    CudaLink& cu=cudaLink();
+    NemoRun& run=*nemoRun;
+    NemoRun::Help& a=run.help;
+    auto began=std::chrono::steady_clock::now();
+    int state=-1;
+    if(launched){
+        cu.setCurrent(helper.context);
+        while((state=cudaQueue().eventQuery(helper.done))==600 && since(began)<3000) _mm_pause();
+        if(!state) helperAwake();
+        cu.setCurrent(cu.context);
+    }
+    helperWaitMs+=since(began);
+    if(!state){
+        for(size_t k=0;k<a.asks.size();k++) memcpy(a.asks[k].out,a.outHost+k*768,768*4);
+        helper.rows+=a.asks.size();
+        a.asks.clear();
+        return;
+    }
+    helper.ready=false;
+    helper.problem=helper.name+" stopped helping, the cpu computes its experts now";
+    std::cout<<"nemo: "<<helper.problem<<std::endl;
+    std::fill(a.where.begin(),a.where.end(),0);
+    const NemoRun::Layer& L=run.layers[layer];
+    const uint8_t *up=maps[L.upHome->file].base+L.upHome->offset,*down=maps[L.downHome->file].base+L.downHome->offset;
+    std::vector<std::vector<char>> made(a.asks.size());
+    run.calls.clear();
+    for(size_t k=0;k<a.asks.size();k++){
+        const NemoRun::Help::Ask& c=a.asks[k];
+        made[k].resize(L.upBytes+L.downBytes);
+        nemoFetch(L.upHome,L.upType,up,c.expert,L.upBytes,4096,768,made[k].data());
+        nemoFetch(L.downHome,L.downType,down,c.expert,L.downBytes,768,4096,made[k].data()+L.upBytes);
+        const uint8_t* home=(const uint8_t*)made[k].data();
+        run.calls.push_back({home,home+L.upBytes,L.upType,L.downType,L.upBytes/4096,L.downBytes/768,c.word,c.out});
+    }
+    a.asks.clear();
+    run.hands.work(pool,run.calls,run.latentHost,words);
+    run.calls.clear();
 }
 
 inline void GpuModel::nemoClose(){
@@ -2029,6 +2206,7 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
         if(ample) run.clock+=n+1;
         // cada tramo va desde los expertos de una capa hasta que la siguiente decide los suyos
         int waiting=-1;
+        bool aidSent=false;
         for(int i=ample?41:0;i<=40 && broken.empty();){
             int stop=i;
             while(stop<40 && !run.layers[stop].routed) stop++;
@@ -2046,11 +2224,14 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
                 if(stop==40) learn();
             });
             // la tarjeta ya sigue con los suyos y con la capa que viene, mientras la cpu hace los que faltaban
-            if(!run.calls.empty()){
+            if(!run.calls.empty() || !run.help.asks.empty()){
                 queue.query(stream);
-                run.hands.work(pool,run.calls,run.latentHost,n);
+                auto began=std::chrono::steady_clock::now();
+                if(!run.calls.empty()) run.hands.work(pool,run.calls,run.latentHost,n);
+                run.handsMs+=since(began);
                 run.helped+=run.calls.size();
                 run.calls.clear();
+                if(!run.help.asks.empty()) nemoAidLand(waiting,aidSent,n);
                 run.ready->store(1,std::memory_order_release);
             }
             if(stop==40) break;
@@ -2095,7 +2276,8 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
                     int weak=slot<0?L.weakest(run.clock):-1;
                     if(slot<0 && share && L.find(e) && (weak<0 || (L.owner[weak]>=0 && L.score[e]<=L.score[L.owner[weak]]+1))){
                         const uint8_t* up=(const uint8_t*)L.find(e);
-                        run.calls.push_back({up,up+L.upBytes,L.upType,L.downType,L.upBytes/4096,L.downBytes/768,done/10,run.handsHost+done*768});
+                        if(run.help.where[stop*512+e]) run.help.asks.push_back({e,done/10,run.handsHost+done*768});
+                        else run.calls.push_back({up,up+L.upBytes,L.upType,L.downType,L.upBytes/4096,L.downBytes/768,done/10,run.handsHost+done*768});
                         jobs[done]={0,0,done/10,done};
                         continue;
                     }
@@ -2119,7 +2301,7 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
                     uint64_t home=L.slots+slot*(L.upBytes+L.downBytes);
                     jobs[done]={home,home+L.upBytes,done/10,done};
                 }
-                run.ready->store(run.calls.empty(),std::memory_order_release);
+                run.ready->store(run.calls.empty() && run.help.asks.empty(),std::memory_order_release);
                 if(sent){
                     queue.eventRecord(moved[0],copyStream);
                     // windows guarda los envios un rato, asi sale ya y corre mientras la atencion
@@ -2128,6 +2310,7 @@ inline std::vector<float> GpuModel::forwardNemo(const std::vector<int>& ids,cons
                 }
                 if(!replay) experts(stop,first,done-first);
             }
+            if(!run.help.asks.empty()) aidSent=nemoAidLaunch(stop,n);
         }
         if(measure){
             queue.streamSync(stream);

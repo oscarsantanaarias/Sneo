@@ -378,6 +378,9 @@ struct GpuModel {
     // posiciones viejas que se guardan para poder volver atras, con poco lugar en la tarjeta se guardan menos
     int museBack = 16640, museDraftSpan = 2560 + museBack;
     void nemoClose();
+    void nemoAidOpen(const std::vector<uint8_t>& blob);
+    bool nemoAidLaunch(int layer, int words);
+    void nemoAidLand(int layer, bool launched, int words);
     bool deep=false;
     std::shared_ptr<DeepRun> deepRun;
     bool deepBook();

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { checkMapFiles, runRebuild } from '../rebuild.js';
-import { checkRebuilt, checkTexts } from '../rebuildCheck.js';
+import { checkRebuilt, checkSame, checkTexts, checkVirtual, readableNumbers } from '../rebuildCheck.js';
 
 const original = {code: 'int __cdecl hit(int a1)\n{\n  return a1 + 2;\n}', calls: [{name: 'show'}], indirect: []};
 const refused = (source, why, name = 'hit') => assert.throws(() => checkRebuilt(source, name, original), why);
@@ -89,4 +89,23 @@ test('every string of the original has to be there exactly', () => {
   const strings = ['##  ##', '', 'a\n"b"', 'joined', 'vector too long'];
   checkTexts('x("##  ##"); y("a\\n\\"b\\""); z("joi"\n  "ned");', 'load', {strings});
   assert.throws(() => checkTexts('x("## ##"); // "##  ##"', 'load', {strings: ['##  ##']}), /missing or changed/);
+});
+
+test('numbers are readable and have to be in the source', () => {
+  assert.equal(readableNumbers('a = -1053294592; b = 1082130432; f((LPVOID)0x3DE); c = 1073741823;'), 'a = -1053294592 /* -11.5 as float */; b = 1082130432 /* 4 as float */; f((LPVOID)0x3DE /* 990 */); c = 1073741823;');
+  const jump = {calls: [], code: '{ vy = -1053294592; sub_402204((LPVOID)0x208); if(y > 448.0) x = 1.0; }'};
+  checkSame('vy = -11.5f; sound(520); if(y > HEIGHT); const int HEIGHT = 448;', 'jump', jump);
+  assert.throws(() => checkSame('vy = -4.0f; sound(520); 448', 'jump', jump), /11\.5/);
+  assert.throws(() => checkSame('vy = -11.5f; sound(1007); 448', 'jump', jump), /520/);
+});
+
+test('windows calls and virtual methods cannot disappear', () => {
+  const draw = {code: '', calls: [{name: 'Polygon', import: true}, {name: 'CreateWindowExA', import: true}, {name: 'sub_1'}]};
+  checkSame('', 'make', {code: 'p = sub_1(0x614u);', calls: [{name: 'sub_1', type: 'int __cdecl(size_t Size)'}]});
+  checkSame('Polygon(dc, p, 3); CreateWindow(a);', 'draw', draw);
+  assert.throws(() => checkSame('CreateWindow(a); // Polygon', 'draw', draw), /Polygon/);
+  assert.throws(() => checkRebuilt('void draw(int dc){ f(1); (void)dc; }', 'draw', original), /hides/);
+  checkVirtual('struct A { virtual void draw(int dc) = 0; };', 'A::draw');
+  checkVirtual('struct B : A { void draw(int dc) override; };', 'B::draw');
+  assert.throws(() => checkVirtual('struct B { void draw(int dc); };', 'B::draw'), /virtual method/);
 });

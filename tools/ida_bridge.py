@@ -842,6 +842,10 @@ def _is_library(ea):
         _runtime = _find_runtime()
     return _marked_library(ea) or ea in _runtime
 
+def _is_import(ea):
+    seg = ida_segment.getseg(ea)
+    return seg is not None and seg.type == ida_segment.SEG_XTRN
+
 def _marked_library(ea):
     seg = ida_segment.getseg(ea)
     if seg is not None and seg.type == ida_segment.SEG_XTRN:
@@ -864,7 +868,7 @@ def _follow_thunk(ea):
 
 def _target(ea):
     ea = _follow_thunk(ea)
-    return {"address": "%08X" % ea, "name": _demangle(ida_name.get_name(ea) or "") or "sub_%X" % ea, "library": _is_library(ea)}
+    return {"address": "%08X" % ea, "name": _demangle(ida_name.get_name(ea) or "") or "sub_%X" % ea, "library": _is_library(ea), "import": _is_import(ea)}
 
 def _starts_function(ea):
     f = ida_funcs.get_func(ea)

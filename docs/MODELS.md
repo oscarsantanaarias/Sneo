@@ -51,7 +51,7 @@ On an RTX 3090 with 96 GB of DDR5-6400 it writes code at about **35 tok/s** and 
 
 The update of Hy4-flash runs in Sneo. It is 133 GB at Q4_K_M and wants a 24 GB card, 96 GB of RAM and a fast SSD.
 
-- Download both parts of the Q4_K_M from [Xylolabs/Hy4.1-flash-GGUF](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) into one folder.
+- The model store in the app downloads it with its draft layers, ready to use. By hand: download both parts of the Q4_K_M from [Xylolabs/Hy4.1-flash-GGUF](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) into one folder.
 - For faster writing, make a `dfly2` folder next to them and put `model-00132-of-00132.safetensors` from [tencent/Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) in it (1.7 GB). That file holds the model's own draft layers; the one from Hy4-flash is for the older model. Without it Hy4.1 still runs, only slower.
 
 On an RTX 3090 with 96 GB of DDR5 it writes code at 56 tok/s and prose at 54 with its draft, and reads a 9,000-token prompt at about 425 tok/s, at temperature 0.
@@ -60,7 +60,7 @@ On an RTX 3090 with 96 GB of DDR5 it writes code at 56 tok/s and prose at 54 wit
 
 Tencent's Hy4-flash runs in Sneo. It is big: 157 GB at Q4_K_M and 12B active parameters per token, so it wants a 24 GB card and 96 GB of RAM.
 
-- Download both parts of the Q4_K_M from [AngelSlim/Hy4-flash-GGUF](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) into one folder.
+- The model store in the app downloads it with its draft layers, ready to use. By hand: download both parts of the Q4_K_M from [AngelSlim/Hy4-flash-GGUF](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) into one folder.
 - For faster writing, make a `dfly2` folder next to them and put `model-00148-of-00148.safetensors` from [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash) in it (1.7 GB). That file holds DFly2, the model's own draft layers. Without it Hy4 still runs, only slower.
 - The first load after an update builds the GPU kernels, about a minute more; after that a load takes about a minute. The experts used most stay on the card and the list is kept in `profiles\Hy4-flash-Q4_K_M.hy4heat`, so it starts warm and gets faster as you use it.
 

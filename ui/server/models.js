@@ -14,8 +14,13 @@ const repos = [
   {repo: 'Xylolabs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF', family: 'Mistral 5 Nano NemoChonk 95B-A7B', kind: 'General', arch: 'nemochonk', base: 'NemoChonk-Nano-95B-A7B-Preview-', sub: 'NemoChonk', only: ['GSQ-RCO-IQ3_S', 'GSQ-RCO-Q3_K_XL', 'MXFP4_MOE'], ownDraft: 'model.safetensors', draftRepo: 'TensorFold/NemoChonk-Nano-95B-A7B-DFlash2'},
   // int4 y las de quick van por el camino rapido y bajan el borrador, en las demas no ayuda
   {repo: 'meta-models/Muse-Glimmer-1.5-30B-GGUF', family: 'Muse Glimmer 1.5 30B', kind: 'General', arch: 'muse-glimmer', base: 'Muse-Glimmer-1.5-30B-', sub: 'Muse-Glimmer-1.5-30B', only: ['INT4-Q4_K'], tested: 'INT4-Q4_K', ownDraft: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf'},
-  {repo: 'unsloth/Muse-Glimmer-1.5-30B-GGUF', family: 'Muse Glimmer 1.5 30B', kind: 'General', arch: 'muse-glimmer', base: 'Muse-Glimmer-1.5-30B-', sub: 'Muse-Glimmer-1.5-30B', only: ['UD-IQ2_XXS', 'UD-IQ3_M', 'UD-Q5_K_M', 'UD-Q6_K_XL', 'Q8_0'], quick: ['UD-Q5_K_M'], ownDraft: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', draftRepo: 'meta-models/Muse-Glimmer-1.5-30B-GGUF'}
+  {repo: 'unsloth/Muse-Glimmer-1.5-30B-GGUF', family: 'Muse Glimmer 1.5 30B', kind: 'General', arch: 'muse-glimmer', base: 'Muse-Glimmer-1.5-30B-', sub: 'Muse-Glimmer-1.5-30B', only: ['UD-IQ2_XXS', 'UD-IQ3_M', 'UD-Q5_K_M', 'UD-Q6_K_XL', 'Q8_0'], quick: ['UD-Q5_K_M'], ownDraft: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', draftRepo: 'meta-models/Muse-Glimmer-1.5-30B-GGUF'},
+  // de hy4 solo la version probada, sus capas de borrador son un archivo suelto del modelo original
+  {repo: 'Xylolabs/Hy4.1-flash-GGUF', family: 'Hy4.1-flash (preview)', kind: 'General', arch: 'hy_v4_flash', base: 'Hy4.1-flash-', sub: 'Hy4.1-flash-Q4_K_M', only: ['Q4_K_M'], tested: 'Q4_K_M', ownDraft: 'model-00132-of-00132.safetensors', draftRepo: 'tencent/Hy4.1-flash'},
+  {repo: 'AngelSlim/Hy4-flash-GGUF', family: 'Hy4-flash (preview)', kind: 'General', arch: 'hy_v4_flash', base: 'Hy4-flash-', sub: 'Hy4-flash-Q4_K_M', only: ['Q4_K_M'], tested: 'Q4_K_M', ownDraft: 'model-00148-of-00148.safetensors', draftRepo: 'tencent/Hy4-flash'}
 ];
+// los que buscan su borrador en la carpeta del modelo
+const draftBeside = ['muse-glimmer', 'nemochonk', 'hy_v4_flash'];
 // muse va entero en la tarjeta: ademas del modelo caben su borrador, el contexto y la memoria de trabajo
 const museRoom = 4 * 1024 ** 3;
 // el borrador de nemochonk ocupa 1.8 GB de la tarjeta, en las de menos de 12 rinden mas los expertos
@@ -108,7 +113,7 @@ const readCatalog = async () => {
       const own = ownDraft && (!quick || group.quick) && from?.tree.find(entry => entry.type === 'file' && entry.path === ownDraft);
       if(own){
         // muse busca su borrador al lado: el de su mismo nombre o el de int4
-        const name = arch === 'nemochonk' ? `DFlash2/${ownDraft}` : draftRepo ? ownDraft : `dflash-${group.files[0].name}`;
+        const name = arch === 'nemochonk' ? `DFlash2/${ownDraft}` : arch === 'hy_v4_flash' ? `dfly2/${ownDraft}` : draftRepo ? ownDraft : `dflash-${group.files[0].name}`;
         group.drafts = [{repo: draftRepo || repo, revision: from.revision, path: path.posix.join(path.posix.dirname(group.files[0].path), name), from: own.path, name, size: own.size || own.lfs?.size || 0, oid: own.lfs?.oid || own.oid || ''}];
       }
       options.push(group);
@@ -134,14 +139,16 @@ const localFiles = async (folder) => {
 
       const chonkDraft = entry.name === 'model.safetensors' && path.basename(dir) === 'DFlash2';
 
-      if(!entry.isFile() || !(entry.name.endsWith('.gguf') || chonkDraft)){
+      const hyDraft = entry.name.endsWith('.safetensors') && path.basename(dir) === 'dfly2';
+
+      if(!entry.isFile() || !(entry.name.endsWith('.gguf') || chonkDraft || hyDraft)){
         continue;
       }
 
       const stat = await fsp.stat(full).catch(() => null);
 
       if(stat){
-        found.set(chonkDraft ? 'dflash2/model.safetensors' : entry.name.toLowerCase(), {full, size: stat.size});
+        found.set(chonkDraft ? 'dflash2/model.safetensors' : hyDraft ? `dfly2/${entry.name.toLowerCase()}` : entry.name.toLowerCase(), {full, size: stat.size});
       }
     }
   };
@@ -192,7 +199,7 @@ const draftHome = (option, local) => {
 
   const dir = path.dirname(have.full);
 
-  if(['muse-glimmer', 'nemochonk'].includes(option.arch)){
+  if(draftBeside.includes(option.arch)){
     return dir;
   }
 
@@ -263,6 +270,7 @@ export const modelCatalog = async (baseUrl) => {
       ratio,
       tested: option.tested,
       runs:
+        option.arch === 'hy_v4_flash' ? 'Wants a 24 GB card, 96 GB of RAM and a fast SSD' :
         whole ? ratio > 1 ? 'Needs a card with more video memory' : option.tested ? 'Runs whole on the card, the fastest one' : option.quick ? 'Runs whole on the card, finer weights but slower than INT4' : 'Runs whole on the card, much slower than INT4' :
         ratio <= 1 ? 'Runs from memory' :
         ratio <= 2.3 ? 'Hot experts stay in memory, the rest come from the SSD' :
@@ -478,7 +486,7 @@ const runDownload = async (option, folder, baseUrl, part, vram = 0) => {
   job.note = '';
 
   for(const file of files){
-    const target = home && option.drafts.includes(file) ? path.join(home, ['muse-glimmer', 'nemochonk'].includes(option.arch) ? '' : 'MTP', file.name) : path.join(folder, ...file.path.split('/'));
+    const target = home && option.drafts.includes(file) ? path.join(home, draftBeside.includes(option.arch) ? '' : 'MTP', file.name) : path.join(folder, ...file.path.split('/'));
     await fsp.mkdir(path.dirname(target), {recursive: true});
     job.file = file.name;
 

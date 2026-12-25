@@ -86,6 +86,26 @@ inline std::vector<uint8_t> hyRequant(const uint8_t* src, uint32_t from, int col
     return out;
 }
 
+// junta las capas por lo que pesa su experto, de menos a mas; un tamano con menos de 3 capas usa los lugares del que sigue
+inline void GpuModel::hySplitSizes() {
+    HyCache& cache = hyCache;
+    std::map<uint64_t, std::vector<int>> byBytes;
+    for(size_t l = 0; l < hyLayers.size(); l++){
+        if(!hyLayers[l].dense) byBytes[(hyLayers[l].expertSpan() + cache.grain - 1) / cache.grain * cache.grain].push_back((int)l);
+    }
+    cache.sizeOf.assign(hyLayers.size(), 0);
+    std::vector<int> waiting;
+    for(const auto& item : byBytes){
+        waiting.insert(waiting.end(), item.second.begin(), item.second.end());
+        if(waiting.size() < 3 && item.first != byBytes.rbegin()->first) continue;
+        for(int l : waiting) cache.sizeOf[l] = (int)cache.sizes.size();
+        cache.sizes.emplace_back();
+        cache.sizes.back().bytes = item.first;
+        cache.sizes.back().layers = (int)waiting.size();
+        waiting.clear();
+    }
+}
+
 // los formatos de experto que tienen su kernel rapido
 inline bool hyQuickType(uint32_t type) {
     for(uint32_t ready : {7, 8, 12, 13, 14, 16, 18, 20, 21, 22, 23, 42}) if(type == ready) return true;
@@ -746,32 +766,44 @@ inline bool GpuModel::loadHy4(const std::string& path, int threads) {
     HyCache& cache = hyCache;
     for(const HyLayer& L : hyLayers){
         if(L.dense) continue;
-        uint64_t one = (L.gateBytes + 255) / 256 * 256 + (L.upBytes + 255) / 256 * 256 + (L.downBytes + 255) / 256 * 256;
-        cache.slotBytes = std::max(cache.slotBytes, one);
+        cache.slotBytes = std::max(cache.slotBytes, L.expertSpan());
     }
+    hySplitSizes();
     size_t leftFree = 0, leftTotal = 0;
     cudaLink().info(&leftFree, &leftTotal);
     uint64_t spare = 1200ULL << 20;
     if(cache.slotBytes && leftFree > spare){
-        int want = (int)((leftFree - spare) / cache.slotBytes);
-        int most = s.layers * s.experts;
-        want = std::min(want, most);
-        while(want > 0){
+        // cada capa recibe los mismos lugares
+        uint64_t round = 0;
+        for(const auto& size : cache.sizes) round += size.bytes * size.layers;
+        double each = std::min((double)(leftFree - spare) / round, (double)s.experts);
+        while(each >= 1){
             uint64_t ptr = 0;
-            if(cudaLink().alloc(&ptr, (size_t)want * cache.slotBytes) == 0){
+            cache.held = 0;
+            for(auto& size : cache.sizes){
+                size.count = (int)(each * size.layers);
+                cache.held += size.bytes * size.count;
+            }
+            if(cudaLink().alloc(&ptr, (size_t)cache.held) == 0){
                 cache.base = ptr;
                 allocations.push_back(ptr);
                 break;
             }
-            want = want * 9 / 10;
+            each *= 0.9;
         }
-        cache.slots = cache.base ? want : 0;
+        uint64_t place = 0;
+        for(auto& size : cache.sizes){
+            if(!cache.base) size.count = 0;
+            size.from = cache.slots;
+            cache.slots += size.count;
+            for(int i = 0; i < size.count; i++, place += size.bytes / cache.grain) cache.placeOf.push_back((int)place);
+            for(int i = size.count - 1; i >= 0; i--) size.free.push_back(size.from + i);
+        }
+        if(!cache.base) cache.held = 0;
     }
     cache.slotOf.assign((size_t)s.layers * s.experts, -1);
     cache.owner.assign(cache.slots, -1);
     cache.heat.assign((size_t)s.layers * s.experts, 0);
-    cache.free.clear();
-    for(int i = cache.slots - 1; i >= 0; i--) cache.free.push_back(i);
     cache.warmOf.assign((size_t)s.layers * s.experts, -1);
     if(cache.slotBytes){
         MEMORYSTATUSEX mem = {sizeof(mem)};
@@ -806,7 +838,11 @@ inline bool GpuModel::loadHy4(const std::string& path, int threads) {
         for(const auto& item : hySubBuffers(b.wideSub)) need += (item.second + 255) / 256 * 256;
         b.wideStage = 128;
         int borrow = b.wideStage + (int)((need + cache.slotBytes - 1) / cache.slotBytes);
-        b.wideBorrow = cache.slots > borrow * 4 ? borrow : 0;
+        // se cuentan los lugares del final que juntan ese espacio
+        uint64_t space = (uint64_t)borrow * cache.slotBytes;
+        b.wideBorrow = 0;
+        if(cache.held > space * 4) while(cache.base + cache.held - cache.at(cache.slots - b.wideBorrow - 1) < space) b.wideBorrow++;
+        if(cache.held > space * 4) b.wideBorrow++;
         const char* least = getenv("SNEO_HY_WIDE_MIN");
         b.wideMin = least ? atoi(least) : 512;
         void* host = nullptr;
@@ -822,10 +858,10 @@ inline bool GpuModel::loadHy4(const std::string& path, int threads) {
     cache.warmOwner.assign(cache.warmSlots, -1);
     cache.warmFree.clear();
     for(int i = cache.warmSlots - 1; i >= 0; i--) cache.warmFree.push_back(i);
-    std::cout << "hy_v4_flash: " << cache.slots << " expert slots in video memory (" << (((uint64_t)cache.slots * cache.slotBytes) >> 20) << " MB), " << cache.warmSlots << " in pinned ram the gpu reads directly (" << (((uint64_t)cache.warmSlots * cache.slotBytes) >> 20) << " MB), the rest run on the cpu" << std::endl;
+    std::cout << "hy_v4_flash: " << cache.slots << " expert slots in video memory (" << (cache.held >> 20) << " MB), " << cache.warmSlots << " in pinned ram the gpu reads directly (" << (((uint64_t)cache.warmSlots * cache.slotBytes) >> 20) << " MB), the rest run on the cpu" << std::endl;
     cudaLink().info(&nowFree, &nowTotal);
     vramHeld = startFree > nowFree ? startFree - nowFree : 0;
-    residentBytes = (uint64_t)cache.slots * cache.slotBytes;
+    residentBytes = cache.held;
     {
         std::error_code e;
         std::filesystem::path folder = std::filesystem::path(runtimeFolder()).parent_path() / "profiles";
@@ -856,12 +892,13 @@ inline bool GpuModel::loadHy4(const std::string& path, int threads) {
             if(cache.heat[i] && !hyLayers[i / s.experts].dense) order.push_back((int)i);
         }
         std::sort(order.begin(), order.end(), [&](int a, int b){ return cache.heat[a] > cache.heat[b]; });
-        int place = std::min((int)order.size(), (int)cache.free.size());
-        if(place > 0) loadSay("Placing the " + std::to_string(place) + " most used experts on the gpu");
-        for(int i = 0; i < place && !failed; i++){
-            int slot = cache.free.back();
-            cache.free.pop_back();
+        int place = 0;
+        if(!order.empty()) loadSay("Placing the most used experts on the gpu");
+        for(size_t i = 0; i < order.size() && !failed; i++){
+            int slot = cache.take(order[i] / s.experts);
+            if(slot < 0) continue;
             hyUpload(order[i] / s.experts, order[i] % s.experts, slot);
+            place++;
         }
         cache.uploads = 0;
         std::cout << "hy_v4_flash: " << place << " experts placed in video memory from " << (order.empty() ? std::string("no heat map yet, it learns while you use it") : std::filesystem::path(cache.heatPath).filename().string()) << std::endl;
@@ -1224,15 +1261,16 @@ inline void GpuModel::hyBatch(HyLayer& L, uint64_t base, const int* slots, const
     auto blocks = [](uint64_t n){ return (unsigned int)((n + 255) / 256); };
     uint64_t upAt = base + (L.gateBytes + 255) / 256 * 256;
     uint64_t downAt = upAt + (L.upBytes + 255) / 256 * 256;
+    uint64_t step = base == cache.base ? cache.grain : cache.slotBytes;
     PackedInput& p = packs[0];
     go("hyGatherPack", (unsigned int)(((uint64_t)count * latent / 32 + 7) / 8), 1, 32, 8, b.routedIn, pairsOn, b.hitIn, latent, used, count, p.values, p.scales, p.sums);
     std::string gateName = "gemmaExperts" + std::to_string(L.hostGate.type);
     std::string upName = "gemmaExperts" + std::to_string(L.hostUp.type);
     std::string downName = "gemmaExperts" + std::to_string(L.hostDown.type);
-    go(gateName.c_str(), (unsigned int)((L.hostGate.rows + 7) / 8), (unsigned int)count, 256, 1, base, L.hostGate.stride, cache.slotBytes, slotsOn, 1, p.values, p.scales, p.sums, b.hitGate, L.hostGate.rows, L.hostGate.cols, tables);
-    go(upName.c_str(), (unsigned int)((L.hostUp.rows + 7) / 8), (unsigned int)count, 256, 1, upAt, L.hostUp.stride, cache.slotBytes, slotsOn, 1, p.values, p.scales, p.sums, b.hitUp, L.hostUp.rows, L.hostUp.cols, tables);
+    go(gateName.c_str(), (unsigned int)((L.hostGate.rows + 7) / 8), (unsigned int)count, 256, 1, base, L.hostGate.stride, step, slotsOn, 1, p.values, p.scales, p.sums, b.hitGate, L.hostGate.rows, L.hostGate.cols, tables);
+    go(upName.c_str(), (unsigned int)((L.hostUp.rows + 7) / 8), (unsigned int)count, 256, 1, upAt, L.hostUp.stride, step, slotsOn, 1, p.values, p.scales, p.sums, b.hitUp, L.hostUp.rows, L.hostUp.cols, tables);
     go("hySwigluPack", (unsigned int)(((uint64_t)count * width / 32 + 7) / 8), 1, 32, 8, b.hitGate, b.hitUp, b.hitHid, count * width, L.clamp, p.values, p.scales, p.sums);
-    go(downName.c_str(), (unsigned int)((L.hostDown.rows + 7) / 8), (unsigned int)count, 256, 1, downAt, L.hostDown.stride, cache.slotBytes, slotsOn, 1, p.values, p.scales, p.sums, b.hitDown, L.hostDown.rows, L.hostDown.cols, tables);
+    go(downName.c_str(), (unsigned int)((L.hostDown.rows + 7) / 8), (unsigned int)count, 256, 1, downAt, L.hostDown.stride, step, slotsOn, 1, p.values, p.scales, p.sums, b.hitDown, L.hostDown.rows, L.hostDown.cols, tables);
     go("hyScatter", (unsigned int)count, 1, 256, 1, b.hitDown, pairsOn, b.mappedWeights, b.routedOut, latent, used);
 }
 
@@ -1240,7 +1278,7 @@ inline bool GpuModel::hyCopyExpert(int l, int e, uint64_t at) {
     HyLayer& L = hyLayers[l];
     HyCache& cache = hyCache;
     int warm = cache.warmOf.empty() ? -1 : cache.warmOf[(size_t)l * hyShape.experts + e];
-    if(warm >= 0) return cudaLink().copyUp(at, cache.warmHost + (uint64_t)warm * cache.slotBytes, (size_t)cache.slotBytes) == 0;
+    if(warm >= 0) return cudaLink().copyUp(at, cache.warmHost + (uint64_t)warm * cache.slotBytes, (size_t)L.expertSpan()) == 0;
     uint64_t upAt = at + (L.gateBytes + 255) / 256 * 256;
     uint64_t downAt = upAt + (L.upBytes + 255) / 256 * 256;
     return cudaLink().copyUp(at, L.hostGate.data + (uint64_t)e * L.gateBytes, (size_t)L.gateBytes) == 0 &&
@@ -1250,7 +1288,7 @@ inline bool GpuModel::hyCopyExpert(int l, int e, uint64_t at) {
 
 inline void GpuModel::hyUpload(int l, int e, int slot) {
     HyCache& cache = hyCache;
-    if(!hyCopyExpert(l, e, cache.base + (uint64_t)slot * cache.slotBytes)){
+    if(!hyCopyExpert(l, e, cache.at(slot))){
         failed = true;
         return;
     }
@@ -1307,13 +1345,13 @@ inline void GpuModel::hyExperts(int l, int n) {
         onCpu[i] = 0;
         cache.hits++;
         if(typed){
-            hitSlot[hits] = slot;
+            hitSlot[hits] = cache.placeOf[slot];
             hitPair[hits] = i;
             hits++;
             continue;
         }
         int t = i / used;
-        uint64_t at = cache.base + (uint64_t)slot * cache.slotBytes;
+        uint64_t at = cache.at(slot);
         uint64_t upAt = at + (L.gateBytes + 255) / 256 * 256;
         uint64_t downAt = upAt + (L.upBytes + 255) / 256 * 256;
         GpuMatrix g = {at, L.hostGate.type, L.hostGate.rows, L.hostGate.cols, L.hostGate.stride};
@@ -1444,15 +1482,14 @@ inline void GpuModel::hySwapIn(int l, int n, const int* ids) {
         if(e < 0 || e >= s.experts) continue;
         size_t key = (size_t)l * s.experts + e;
         if(cache.slotOf[key] >= 0 || (up && cache.keyPending[key])) continue;
-        int slot = -1;
-        if(!cache.free.empty()){
-            slot = cache.free.back();
-            cache.free.pop_back();
-        } else {
+        int slot = cache.take(l);
+        if(slot < 0){
+            const HyCache::Size& size = cache.sizes[cache.sizeOf[l]];
+            if(!size.count) continue;
             uint32_t mine = cache.heat[key], lowest = mine;
             turn++;
             for(int k = 0; k < 24; k++){
-                int pick = (int)((turn * 2654435761ULL + (uint64_t)k * 40503ULL + key) % (uint64_t)cache.slots);
+                int pick = size.from + (int)((turn * 2654435761ULL + (uint64_t)k * 40503ULL + key) % (uint64_t)size.count);
                 if(up && cache.slotBusy[pick]) continue;
                 int owner = cache.owner[pick];
                 if(owner < 0){
@@ -1558,8 +1595,8 @@ inline void GpuModel::hyStartUploads() {
                 memcpy(at + upAt, L.hostUp.data + (uint64_t)e * L.upBytes, (size_t)L.upBytes);
                 memcpy(at + downAt, L.hostDown.data + (uint64_t)e * L.downBytes, (size_t)L.downBytes);
             }
-            uint64_t dst = cache.base + (uint64_t)job.slot * cache.slotBytes;
-            bool ok = queue.copyUp(dst, at, (size_t)cache.slotBytes, own->stream) == 0 && queue.streamSync(own->stream) == 0;
+            uint64_t dst = cache.at(job.slot);
+            bool ok = queue.copyUp(dst, at, (size_t)L.expertSpan(), own->stream) == 0 && queue.streamSync(own->stream) == 0;
             // el que subio ya no lo lee la cpu: sus paginas dejan el conjunto de trabajo y la ram queda para los que bajaron
             // windows las guarda en espera, si vuelve a bajar pronto salen de ahi sin ir al disco
             if(ok && warm < 0){
@@ -1594,7 +1631,7 @@ inline void GpuModel::hyCollectUploads(bool wait) {
         cache.slotBusy[slot] = 0;
         if(key < 0){
             cache.keyPending[-1 - key] = 0;
-            cache.free.push_back(slot);
+            cache.giveBack(slot);
             continue;
         }
         cache.keyPending[key] = 0;
@@ -1637,10 +1674,10 @@ inline void GpuModel::hyRelayExperts(int l, int n) {
     std::string upName = "hyRelayExperts" + std::to_string(L.hostUp.type);
     std::string downName = "hyRelayExperts" + std::to_string(L.hostDown.type);
     go("hyRelayGather", (unsigned int)(((uint64_t)pairs * latent / 32 + 7) / 8), 1, 32, 8, b.routedIn, b.relayHits, most, b.hitIn, latent, s.used, p.values, p.scales, p.sums);
-    go(gateName.c_str(), (unsigned int)((L.hostGate.rows + 7) / 8), (unsigned int)pairs, 256, 1, cache.base, L.hostGate.stride, cache.slotBytes, b.relayHits, p.values, p.scales, p.sums, b.hitGate, L.hostGate.rows, L.hostGate.cols, tables);
-    go(upName.c_str(), (unsigned int)((L.hostUp.rows + 7) / 8), (unsigned int)pairs, 256, 1, upAt, L.hostUp.stride, cache.slotBytes, b.relayHits, p.values, p.scales, p.sums, b.hitUp, L.hostUp.rows, L.hostUp.cols, tables);
+    go(gateName.c_str(), (unsigned int)((L.hostGate.rows + 7) / 8), (unsigned int)pairs, 256, 1, cache.base, L.hostGate.stride, cache.grain, b.relayHits, p.values, p.scales, p.sums, b.hitGate, L.hostGate.rows, L.hostGate.cols, tables);
+    go(upName.c_str(), (unsigned int)((L.hostUp.rows + 7) / 8), (unsigned int)pairs, 256, 1, upAt, L.hostUp.stride, cache.grain, b.relayHits, p.values, p.scales, p.sums, b.hitUp, L.hostUp.rows, L.hostUp.cols, tables);
     go("hySwigluPack", (unsigned int)(((uint64_t)pairs * width / 32 + 7) / 8), 1, 32, 8, b.hitGate, b.hitUp, b.hitHid, pairs * width, L.clamp, p.values, p.scales, p.sums);
-    go(downName.c_str(), (unsigned int)((L.hostDown.rows + 7) / 8), (unsigned int)pairs, 256, 1, downAt, L.hostDown.stride, cache.slotBytes, b.relayHits, p.values, p.scales, p.sums, b.hitDown, L.hostDown.rows, L.hostDown.cols, tables);
+    go(downName.c_str(), (unsigned int)((L.hostDown.rows + 7) / 8), (unsigned int)pairs, 256, 1, downAt, L.hostDown.stride, cache.grain, b.relayHits, p.values, p.scales, p.sums, b.hitDown, L.hostDown.rows, L.hostDown.cols, tables);
     go("hyRelayScatter", (unsigned int)pairs, 1, 256, 1, b.hitDown, b.relayHits, most, b.relayDevWeights, b.routedOut, latent, s.used);
 }
 
@@ -1745,7 +1782,7 @@ inline void GpuModel::hyExpertsGrouped(int l, int n, uint64_t stage, const std::
         for(int g = 0; g < groups; g++){
             const Piece& piece = job.experts[g];
             int e = piece.expert;
-            groupSlot[g] = job.staged ? g : cache.slotOf[(size_t)l * s.experts + e];
+            groupSlot[g] = job.staged ? g : cache.placeOf[cache.slotOf[(size_t)l * s.experts + e]];
             groupStart[g] = c;
             groupCount[g] = piece.count;
             widest = std::max(widest, groupCount[g]);
@@ -1759,6 +1796,7 @@ inline void GpuModel::hyExpertsGrouped(int l, int n, uint64_t stage, const std::
         }
         if(job.staged && queue.streamWait(stream, b.wideCopied[h], 0) != 0) failed = true;
         uint64_t slotOn = b.widePairs + 4ULL * h * region;
+        uint64_t step = job.staged ? cache.slotBytes : cache.grain;
         uint64_t startOn = slotOn + 4ULL * 64, countOn = slotOn + 4ULL * 128, inputOn = slotOn + 4ULL * 192;
         uint64_t tokenOn = inputOn + 4ULL * most, weightOn = tokenOn + 4ULL * most;
         bool wide = c >= wideLeast * groups;
@@ -1766,10 +1804,10 @@ inline void GpuModel::hyExpertsGrouped(int l, int n, uint64_t stage, const std::
         int tiles = (widest + width - 1) / width;
         unsigned int threads = width == 128 ? 256 : 128;
         int gateTile = rowTile(L.hostGate.type, wide, 0), upTile = rowTile(L.hostUp.type, wide, 0), downTile = rowTile(L.hostDown.type, wide, 0);
-        go(tiled(L.hostGate.type, wide, 0).c_str(), (unsigned int)((ew + gateTile - 1) / gateTile), (unsigned int)(groups * tiles), threads, 1, (int)L.hostGate.type, base + gateAt, L.hostGate.stride, cache.slotBytes, slotOn, startOn, countOn, inputOn, b.wideInValues, b.wideInScales, b.wideInSums, none, none, none, b.wideGate, ew, latent, 0, tiles, none, none, none, tables);
-        go(tiled(L.hostUp.type, wide, 0).c_str(), (unsigned int)((ew + upTile - 1) / upTile), (unsigned int)(groups * tiles), threads, 1, (int)L.hostUp.type, base + upAt, L.hostUp.stride, cache.slotBytes, slotOn, startOn, countOn, inputOn, b.wideInValues, b.wideInScales, b.wideInSums, none, none, none, b.wideUp, ew, latent, 0, tiles, none, none, none, tables);
+        go(tiled(L.hostGate.type, wide, 0).c_str(), (unsigned int)((ew + gateTile - 1) / gateTile), (unsigned int)(groups * tiles), threads, 1, (int)L.hostGate.type, base + gateAt, L.hostGate.stride, step, slotOn, startOn, countOn, inputOn, b.wideInValues, b.wideInScales, b.wideInSums, none, none, none, b.wideGate, ew, latent, 0, tiles, none, none, none, tables);
+        go(tiled(L.hostUp.type, wide, 0).c_str(), (unsigned int)((ew + upTile - 1) / upTile), (unsigned int)(groups * tiles), threads, 1, (int)L.hostUp.type, base + upAt, L.hostUp.stride, step, slotOn, startOn, countOn, inputOn, b.wideInValues, b.wideInScales, b.wideInSums, none, none, none, b.wideUp, ew, latent, 0, tiles, none, none, none, tables);
         go("hySwigluPack", (unsigned int)(((uint64_t)c * ew / 32 + 7) / 8), 1, 32, 8, b.wideGate, b.wideUp, b.wideHid, c * ew, L.clamp, b.wideHidValues, b.wideHidScales, b.wideHidSums);
-        go(tiled(L.hostDown.type, wide, 0).c_str(), (unsigned int)((latent + downTile - 1) / downTile), (unsigned int)(groups * tiles), threads, 1, (int)L.hostDown.type, base + downAt, L.hostDown.stride, cache.slotBytes, slotOn, startOn, countOn, none, b.wideHidValues, b.wideHidScales, b.wideHidSums, none, none, none, none, latent, ew, 0, tiles, tokenOn, weightOn, b.routedOut, tables);
+        go(tiled(L.hostDown.type, wide, 0).c_str(), (unsigned int)((latent + downTile - 1) / downTile), (unsigned int)(groups * tiles), threads, 1, (int)L.hostDown.type, base + downAt, L.hostDown.stride, step, slotOn, startOn, countOn, none, b.wideHidValues, b.wideHidScales, b.wideHidSums, none, none, none, none, latent, ew, 0, tiles, tokenOn, weightOn, b.routedOut, tables);
         if(queue.eventRecord(b.wideDone[h], stream) != 0) failed = true;
     }
     if(cudaLink().sync() != 0) failed = true;
@@ -1816,7 +1854,7 @@ inline void GpuModel::hyExpertsWide(int l, int n, uint64_t stage) {
         if(slot < 0) continue;
         for(int pair : byExpert[e]){
             if(count == most) flush(cache.base);
-            hitSlot[count] = slot;
+            hitSlot[count] = cache.placeOf[slot];
             hitPair[count] = pair;
             count++;
         }
@@ -1941,8 +1979,8 @@ inline bool GpuModel::hyWide(const int* ids, const int* positions, int n, bool l
         cache.owner[j] = -1;
     }
     cache.mapDirty = true;
-    cache.free.erase(std::remove_if(cache.free.begin(), cache.free.end(), [&](int j){ return j >= from; }), cache.free.end());
-    uint64_t at = cache.base + (uint64_t)from * cache.slotBytes;
+    for(auto& size : cache.sizes) size.free.erase(std::remove_if(size.free.begin(), size.free.end(), [&](int j){ return j >= from; }), size.free.end());
+    uint64_t at = cache.at(from);
     auto carve = [&](uint64_t bytes){ uint64_t p = at; at += (bytes + 255) / 256 * 256; return p; };
     uint64_t stage = carve((uint64_t)b.wideStage * cache.slotBytes);
     uint64_t streams = carve((uint64_t)n * d * s.hc * 4);
@@ -2052,7 +2090,7 @@ inline bool GpuModel::hyWide(const int* ids, const int* positions, int n, bool l
     b.wideEngramMs = engramMs;
     b.wideLayersMs = layersMs;
     packs[0] = keptPack;
-    for(int j = cache.slots - 1; j >= from; j--) cache.free.push_back(j);
+    for(int j = cache.slots - 1; j >= from; j--) cache.giveBack(j);
     // lo prestado se llena ya con los mas usados que no estan: si no, los primeros tokens escritos los subian de a uno y tardaban el doble
     if(!failed && !stopGenerating){
         HyShape& s = hyShape;
@@ -2060,11 +2098,10 @@ inline bool GpuModel::hyWide(const int* ids, const int* positions, int n, bool l
         for(size_t i = 0; i < cache.heat.size(); i++){
             if(cache.heat[i] && !hyLayers[i / s.experts].dense && cache.slotOf[i] < 0) order.push_back((int)i);
         }
-        int want = std::min((int)cache.free.size(), (int)order.size());
-        std::partial_sort(order.begin(), order.begin() + want, order.end(), [&](int a, int c){ return cache.heat[a] > cache.heat[c]; });
-        for(int i = 0; i < want && !failed && !cache.free.empty(); i++){
-            int slot = cache.free.back();
-            cache.free.pop_back();
+        std::sort(order.begin(), order.end(), [&](int a, int c){ return cache.heat[a] > cache.heat[c]; });
+        for(size_t i = 0; i < order.size() && !failed; i++){
+            int slot = cache.take(order[i] / s.experts);
+            if(slot < 0) continue;
             hyUpload(order[i] / s.experts, order[i] % s.experts, slot);
         }
     }
@@ -2651,7 +2688,9 @@ inline bool GpuModel::hyRelay(int n) {
     if(graphless.count(key)) return false;
     hyCollectUploads(false);
     if(cache.mapDirty){
-        if(cudaLink().copyUp(b.slotMap, cache.slotOf.data(), cache.slotOf.size() * 4) != 0) return false;
+        cache.places.resize(cache.slotOf.size());
+        for(size_t i = 0; i < cache.places.size(); i++) cache.places[i] = cache.slotOf[i] < 0 ? -1 : cache.placeOf[cache.slotOf[i]];
+        if(cudaLink().copyUp(b.slotMap, cache.places.data(), cache.places.size() * 4) != 0) return false;
         cache.mapDirty = false;
     }
     uint32_t ticket = ++b.ticket;
@@ -2895,7 +2934,7 @@ inline std::vector<float> GpuModel::forwardHy4(const std::vector<int>& ids, cons
     headMs = since(clock);
     static int calls = 0;
     if(hyCache.total - hyCache.heatSaved > 200000) hySaveHeat();
-    if(ids.size() > 1 || ++calls % 64 == 0) std::cout << "hy_v4_flash: experts found in video memory " << (hyCache.total ? 100 * hyCache.hits / hyCache.total : 0) << "% of " << hyCache.total << ", graph runs " << b.graphRuns << ", one launch steps " << b.relaySteps << " (retried " << b.relayRetries << ", in halves " << b.splitSteps << ")" << ", ram free " << hyRamFreeGb() << " GB, engram " << (int)b.engramMs << " ms, head " << (int)b.headMs << " ms, after " << (int)b.afterMs << " ms" << ", drafter proposed " << hyDraft.proposed << " (cut " << hyDraft.cut << " unsure, sparse " << hyDraft.sparseSteps << ") in " << (int)hyDraft.ms << " ms, steps " << hyDraft.steps << " first right " << hyDraft.firstKept << " kept " << hyDraft.kept << ", on the second card " << hyCache.helpUsed << " (" << (int)hyCache.helpMs << " ms waiting)" << ", from pinned ram " << hyCache.warmUsed << ", skipped " << hyCache.skipped << ", uploads " << hyCache.uploads << ", free slots " << hyCache.free.size() << ", ms in this call: total " << since(clock) << " cpu experts " << hyCache.cpuMs << " (" << (int)(hyCache.cpuBytes / 1048576.0 / std::max(0.001, hyCache.cpuMs)) << " GB/s; prep " << (int)hyCache.stageMs[0] << " gate+up " << (int)hyCache.stageMs[1] << " ms at " << (int)(hyCache.stageBytes[0] / 1048576.0 / std::max(0.001, hyCache.stageMs[1])) << " GB/s, act " << (int)hyCache.stageMs[2] << " pack " << (int)hyCache.stageMs[3] << " down " << (int)hyCache.stageMs[4] << " ms at " << (int)(hyCache.stageBytes[1] / 1048576.0 / std::max(0.001, hyCache.stageMs[4])) << " GB/s, sum " << (int)hyCache.stageMs[5] << ")" << " waiting for the gpu " << hyCache.waitMs << " uploads " << hyCache.uploadMs << std::endl;
+    if(ids.size() > 1 || ++calls % 64 == 0) std::cout << "hy_v4_flash: experts found in video memory " << (hyCache.total ? 100 * hyCache.hits / hyCache.total : 0) << "% of " << hyCache.total << ", graph runs " << b.graphRuns << ", one launch steps " << b.relaySteps << " (retried " << b.relayRetries << ", in halves " << b.splitSteps << ")" << ", ram free " << hyRamFreeGb() << " GB, engram " << (int)b.engramMs << " ms, head " << (int)b.headMs << " ms, after " << (int)b.afterMs << " ms" << ", drafter proposed " << hyDraft.proposed << " (cut " << hyDraft.cut << " unsure, sparse " << hyDraft.sparseSteps << ") in " << (int)hyDraft.ms << " ms, steps " << hyDraft.steps << " first right " << hyDraft.firstKept << " kept " << hyDraft.kept << ", on the second card " << hyCache.helpUsed << " (" << (int)hyCache.helpMs << " ms waiting)" << ", from pinned ram " << hyCache.warmUsed << ", skipped " << hyCache.skipped << ", uploads " << hyCache.uploads << ", free slots " << hyCache.left() << ", ms in this call: total " << since(clock) << " cpu experts " << hyCache.cpuMs << " (" << (int)(hyCache.cpuBytes / 1048576.0 / std::max(0.001, hyCache.cpuMs)) << " GB/s; prep " << (int)hyCache.stageMs[0] << " gate+up " << (int)hyCache.stageMs[1] << " ms at " << (int)(hyCache.stageBytes[0] / 1048576.0 / std::max(0.001, hyCache.stageMs[1])) << " GB/s, act " << (int)hyCache.stageMs[2] << " pack " << (int)hyCache.stageMs[3] << " down " << (int)hyCache.stageMs[4] << " ms at " << (int)(hyCache.stageBytes[1] / 1048576.0 / std::max(0.001, hyCache.stageMs[4])) << " GB/s, sum " << (int)hyCache.stageMs[5] << ")" << " waiting for the gpu " << hyCache.waitMs << " uploads " << hyCache.uploadMs << std::endl;
     bool wideCall = b.wideUploaded > 0;
     if(wideCall) std::cout << "hy_v4_flash: prompt on the gpu, experts uploaded " << (b.wideUploaded >> 20) << " MB, cpu copying " << (int)b.wideUploadMs << " ms (" << (int)(b.wideUploaded / 1048576.0 / std::max(1.0, b.wideUploadMs)) << " GB/s), experts " << (int)b.wideBatchMs << " ms, attention and the rest of the layers " << (int)b.wideLayersMs << " ms, engram rows " << (int)b.wideEngramMs << " ms, whole call " << (int)since(clock) << " ms" << std::endl;
     b.wideUploaded = 0;

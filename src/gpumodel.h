@@ -1353,6 +1353,7 @@ struct GpuModel {
     void hyEngramHost(const int* positions, int n);
     void hyExpertsHost(HyLayer& L, int n, const std::vector<char>& onCpu);
     void hyExperts(int l, int n);
+    void hySplitSizes();
     void hyUpload(int l, int e, int slot);
     void hyBatch(HyLayer& L, uint64_t base, const int* slots, const int* pairs, uint64_t slotsOn, uint64_t pairsOn, int count);
     void hyLayer(int l, int n, int part = 0);

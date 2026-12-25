@@ -848,7 +848,9 @@ inline bool GpuModel::loadDeep(int threads){
     std::string wrong;
     auto tensor=[&](const std::string& name,uint64_t cols,uint64_t rows,uint64_t many=1){
         const TensorInfo* t=findTensor(file,name);
-        bool fits=t && t->dims[0]==cols && t->dims[1]==rows && t->dims[2]==many && t->dims[3]==1 && kernelFunction(module,("nemoMul"+std::to_string(t->type)).c_str());
+        // los grupos pueden venir aparte o seguidos en las filas, los datos son los mismos
+        const bool shape=t && t->dims[0]==cols && t->dims[3]==1 && ((t->dims[1]==rows && t->dims[2]==many) || (t->dims[1]==rows*many && t->dims[2]==1));
+        bool fits=shape && kernelFunction(module,("nemoMul"+std::to_string(t->type)).c_str());
         if(!fits && wrong.empty()) wrong=name;
         return fits?t:nullptr;
     };

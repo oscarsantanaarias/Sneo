@@ -936,11 +936,13 @@ inline void GpuModel::hyOpenHelper(const std::string& source, const std::vector<
     HyShape& s = hyShape;
     HyCache& cache = hyCache;
     if(!useHelper || cu.count < 2 || !cu.deviceGet || !cu.retain || !cu.attribute || getenv("SNEO_HY_NO_HELPER")) return;
-    // medido con una 3090 y una 1070: el paso entero en la primera escribe a 52 palabras por segundo y repartido con la segunda a 31
-    if(hyBuffers.relayMax > 0 && useGraphs && !getenv("SNEO_HY_HELPER")){
-        helper.problem = "this model writes faster on the first card alone";
-        std::cout << "hy_v4_flash: second card not used: " << helper.problem << std::endl;
-        return;
+    // medido con una 3090 y una 1070: la primera sola escribe a 52 palabras por segundo y con la segunda ayudando a 50
+    // en automatico se queda libre, si se eligio a mano en los ajustes ayuda
+    if(hyBuffers.relayMax > 0 && useGraphs){
+        if(helperOrdinal < 0){
+            helper.problem = "not used in automatic, pick it in the settings to use it with this model";
+            return;
+        }
     }
     for(int d = 0; d < cu.count && helper.device < 0; d++){
         int dev = -1, major = 0, minor = 0;
@@ -2680,7 +2682,7 @@ inline bool GpuModel::hyRelay(int n) {
     HyShape& s = hyShape;
     HyBuffers& b = hyBuffers;
     HyCache& cache = hyCache;
-    if(b.relayMax <= 0 || n > b.relayMax || !useGraphs || profile || b.graphs || cache.warmSlots || (helper.ready && cache.helpSlots > 0)) return false;
+    if(b.relayMax <= 0 || n > b.relayMax || !useGraphs || profile || b.graphs || cache.warmSlots) return false;
     CudaQueue& queue = cudaQueue();
     volatile uint32_t* flags = b.relayFlags;
     int used = s.used;
@@ -2762,6 +2764,8 @@ inline bool GpuModel::hyRelay(int n) {
     if(failed) return true;
     queue.query(stream);
     std::vector<char> onCpu;
+    std::vector<int> helpSlot, helpPair;
+    const bool helping = helper.ready && cache.helpSlots > 0;
     int* idsWere = b.hostIds;
     float* weightsWere = b.hostWeights;
     float* latentWas = b.hostLatent;
@@ -2799,9 +2803,38 @@ inline bool GpuModel::hyRelay(int n) {
             b.hostWeights = b.hostRelayWeights + (size_t)turn * b.relayPairs;
             b.hostLatent = latentWas + (size_t)fromOf[h] * s.latent;
             b.hostMoe = moeWas + (size_t)fromOf[h] * s.latent;
+            // los que tiene la segunda tarjeta los hace ella mientras la cpu hace el resto
+            helpSlot.clear();
+            helpPair.clear();
+            for(int k = 0; helping && k < pairs; k++){
+                int e = b.hostIds[k];
+                int at = onCpu[k] && e >= 0 && e < s.experts ? cache.helpOf[(size_t)l * s.experts + e] : -1;
+                if(at < 0) continue;
+                helpSlot.push_back(at);
+                helpPair.push_back(k);
+                onCpu[k] = 0;
+            }
+            cache.helpUsed += helpSlot.size();
+            bool helped = !helpSlot.empty() && hyHelperLaunch(L, rows, helpSlot, helpPair);
+            if(helped && cudaLink().setCurrent(helper.context) == 0){
+                queue.query(nullptr);
+                cudaLink().setCurrent(cudaLink().context);
+            }
             auto cpuFrom = std::chrono::steady_clock::now();
             hyExpertsHost(L, rows, onCpu);
             cache.cpuMs += since(cpuFrom);
+            if(helped){
+                auto helpFrom = std::chrono::steady_clock::now();
+                int code = cudaLink().setCurrent(helper.context);
+                if(code == 0) while((code = queue.eventQuery(helper.done)) == 600 && since(helpFrom) < 3000) _mm_pause();
+                if(code != 0){
+                    launchProblem = helper.name + " stopped helping";
+                    failed = true;
+                }else helperAwake();
+                cudaLink().setCurrent(cudaLink().context);
+                for(int k = 0; !failed && k < rows * s.latent; k++) b.hostMoe[k] += cache.helpHostOut[k];
+                cache.helpMs += since(helpFrom);
+            }
             b.hostIds = idsWere;
             b.hostWeights = weightsWere;
             b.hostLatent = latentWas;

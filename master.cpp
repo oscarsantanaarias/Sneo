@@ -762,7 +762,6 @@ void loadBrain(std::string path, uint64_t ticket) {
         << (brain.gpu->heatSource.empty() ? std::string("no heat map yet, it learns while you use it") : fs::path(brain.gpu->heatSource).filename().string()) << std::endl;
     if(brain.gpu && brain.gpu->ramWhole) std::cout << "whole model in ram: " << (double)brain.gpu->wholeBytes / gib << " GB more of the model file is read and held in ram in the background" << std::endl;
     if(brain.gpu && brain.gpu->helper.ready) std::cout << "second gpu: " << brain.gpu->helper.name << " holds " << brain.gpu->helper.perLayer << " more experts per layer (" << (double)brain.gpu->helper.bytes / gib << " GB) and computes them beside the cpu" << std::endl;
-    if(brain.gpu && brain.gpu->deepRun && engine.secondGpu && engine.moreGpus.size() > 0) std::cout << "second gpu: DeepSeek does not use it yet" << std::endl;
     if(brain.gpu && !brain.gpu->helper.ready && !brain.gpu->helper.problem.empty()) std::cout << "second gpu: " << brain.gpu->helper.problem << std::endl;
     uint64_t expertBytes = 0;
     uint64_t shareBytes = 0;

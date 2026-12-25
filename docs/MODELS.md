@@ -55,6 +55,7 @@ On an RTX 3090 with 96 GB of DDR5-6400 it writes code at about **39 tok/s** and 
 The update of Hy4-flash runs in Sneo. It is 108 GB at IQ3_S and 133 GB at Q4_K_M, and wants a 24 GB card, 96 GB of RAM and a fast SSD.
 
 - The model store in the app downloads it with its draft layers, ready to use. By hand: download both parts of the IQ3_S or the Q4_K_M from [Xylolabs/Hy4.1-flash-GGUF](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) into one folder.
+- On an RTX 3090 with 96 GB of RAM the IQ3_S writes at about 51 tok/s with its draft at temperature 0 (code and prose, 200 tokens each). A second card stays free: the model writes faster on the first one alone.
 - For faster writing, make a `dfly2` folder next to them and put `model-00132-of-00132.safetensors` from [tencent/Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) in it (1.7 GB). That file holds the model's own draft layers; the one from Hy4-flash is for the older model. Without it Hy4.1 still runs, only slower.
 
 On an RTX 3090 with 96 GB of DDR5 and with its draft, at temperature 0, the IQ3_S writes code at 69 tok/s and prose at 62, and reads a 9,000-token prompt at about 499 tok/s. The Q4_K_M writes code at 59 and prose at 56, and reads at about 436. That is with no monitor on the card: when the card also drives the screen, Sneo leaves more of its memory free and writes a little slower.

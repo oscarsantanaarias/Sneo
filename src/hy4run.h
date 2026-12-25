@@ -936,6 +936,12 @@ inline void GpuModel::hyOpenHelper(const std::string& source, const std::vector<
     HyShape& s = hyShape;
     HyCache& cache = hyCache;
     if(!useHelper || cu.count < 2 || !cu.deviceGet || !cu.retain || !cu.attribute || getenv("SNEO_HY_NO_HELPER")) return;
+    // medido con una 3090 y una 1070: el paso entero en la primera escribe a 52 palabras por segundo y repartido con la segunda a 31
+    if(hyBuffers.relayMax > 0 && useGraphs && !getenv("SNEO_HY_HELPER")){
+        helper.problem = "this model writes faster on the first card alone";
+        std::cout << "hy_v4_flash: second card not used: " << helper.problem << std::endl;
+        return;
+    }
     for(int d = 0; d < cu.count && helper.device < 0; d++){
         int dev = -1, major = 0, minor = 0;
         if(helperOrdinal >= 0 && d != helperOrdinal) continue;
@@ -963,7 +969,7 @@ inline void GpuModel::hyOpenHelper(const std::string& source, const std::vector<
     }
     if(helper.name.empty()) helper.name = "gpu " + std::to_string(helper.device);
     loadSay("Building the kernels for " + helper.name);
-    bool ok = buildModule(source, helper.module, helper.context, helper.major, helper.minor, false);
+    bool ok = buildModule(source, helper.module, helper.context, helper.major, helper.minor, helper.major == 6);
     if(!ok) helper.problem = "the kernels did not build for " + helper.name + ": " + helper.module.log;
     auto take = [&](uint64_t bytes) -> uint64_t {
         uint64_t ptr = 0;

@@ -646,7 +646,7 @@ struct DeepRun : NemoRun {
     // puestos de paso: parte de los que faltan sube y los hace la tarjeta mientras la cpu hace el resto
     static constexpr int GUESTS = 4;
     uint64_t guests = 0, visits = 0;
-    float portion = std::getenv("SNEO_DEEP_GUESTS") ? (float)std::atof(std::getenv("SNEO_DEEP_GUESTS")) : 0.35f;
+    float portion = std::getenv("SNEO_DEEP_GUESTS") ? (float)std::atof(std::getenv("SNEO_DEEP_GUESTS")) : 0.f;   // subir uno para usarlo una vez tarda mas que hacerlo en la cpu
     char* guestHost = nullptr;
     bool helps = false;   // la cpu puede con todos los expertos que falten
     uint64_t gaze = 0, gazed = 0;
@@ -744,6 +744,9 @@ inline void deepFetch(const std::vector<MappedFile>& maps,const DeepRun::Block& 
     }
 }
 
+// la ram que se deja a windows y a los demas programas. Con otra tarjeta sobra mas: ella ya tiene copia de los que mas piden
+inline uint64_t GpuModel::deepSpare() const {return (useHelper && cudaLink().count>1?10ULL:6ULL)<<30;}
+
 // los que se quedaron en el disco pasan a la ram cuando otro programa la suelta
 inline void GpuModel::deepRefill(){
     DeepRun& run=*deepRun;
@@ -753,7 +756,7 @@ inline void GpuModel::deepRefill(){
     MEMORYSTATUSEX memory={};
     memory.dwLength=sizeof(memory);
     GlobalMemoryStatusEx(&memory);
-    if(memory.ullAvailPhys>(6ULL<<30)) room=memory.ullAvailPhys-(6ULL<<30);
+    if(memory.ullAvailPhys>deepSpare()) room=memory.ullAvailPhys-deepSpare();
     if(hostBudget) room=std::min<uint64_t>(room,hostBudget>warmPinnedBytes+(3ULL<<30)?hostBudget-warmPinnedBytes-(3ULL<<30):0);
     const int more=(int)std::min<uint64_t>(std::min(run.lacking,16),room/each);   // pocos por mensaje, cada uno espera un par de segundos como mucho
     if(more<=0) return;
@@ -1304,7 +1307,7 @@ inline bool GpuModel::loadDeep(int threads){
     MEMORYSTATUSEX memory={};
     memory.dwLength=sizeof(memory);
     GlobalMemoryStatusEx(&memory);
-    uint64_t ramRoom=memory.ullAvailPhys>(6ULL<<30)?memory.ullAvailPhys-(6ULL<<30):0;
+    uint64_t ramRoom=memory.ullAvailPhys>deepSpare()?memory.ullAvailPhys-deepSpare():0;
     if(hostBudget) ramRoom=std::min<uint64_t>(ramRoom,hostBudget>(3ULL<<30)?hostBudget-(3ULL<<30):0);
     if(const char* gb=std::getenv("SNEO_TEST_RAM_GB")) ramRoom=std::min<uint64_t>(ramRoom,(uint64_t)(std::atof(gb)*1073741824));
     run.gaps=std::clamp(run.slotCount/16,1,8)*DeepRun::LAPS;

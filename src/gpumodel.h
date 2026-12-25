@@ -379,6 +379,7 @@ struct GpuModel {
     bool deep=false;
     std::shared_ptr<DeepRun> deepRun;
     bool deepBook();
+    uint64_t deepSpare() const;
     void deepRefill();
     void deepAidOpen(const std::vector<uint8_t>& blob);
     void deepAidFill();

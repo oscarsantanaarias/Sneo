@@ -17,6 +17,7 @@
 | Gemma 4 26B | Mixture of experts | 16 GB | `gemma4:26b` in Ollama, its draft assistant comes along and makes writing faster |
 | Gemma 4 31B | Dense | 17 GB | `gemma4:31b` in Ollama, its draft assistant comes along and makes writing faster |
 | DeepSeek V4.1 Flash 1214 GSQ-RCO IQ1_S (preview) | DeepSeek, 384 experts per layer, 6 at a time | 97 GB | see [DeepSeek V4.1 Flash](#deepseek-v41-flash-preview) |
+| Hy4.1-flash IQ3_S (preview) | Tencent, 512 experts, 12B active | 108 GB | [Xylolabs/Hy4.1-flash-GGUF](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF), see [Hy4.1-flash](#hy41-flash-preview) |
 | Hy4.1-flash Q4_K_M (preview) | Tencent, 512 experts, 12B active | 133 GB | [Xylolabs/Hy4.1-flash-GGUF](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF), see [Hy4.1-flash](#hy41-flash-preview) |
 | Hy4-flash Q4_K_M (preview) | Tencent, 512 experts, 12B active | 157 GB | [AngelSlim/Hy4-flash-GGUF](https://huggingface.co/AngelSlim/Hy4-flash-GGUF), see [Hy4-flash](#hy4-flash-preview) |
 | GLM-5.3-Flash Coder IQ2_XXS (preview) | Z.ai, 152 of 288 experts, made for code | 47 GB | [lapadatbogdan/GLM-5.3-Flash-Coder-RCO-152E-GGUF](https://huggingface.co/lapadatbogdan/GLM-5.3-Flash-Coder-RCO-152E-GGUF), see [GLM-5.3-Flash](#glm-53-flash-preview) |
@@ -49,12 +50,12 @@ On an RTX 3090 with 96 GB of DDR5-6400 it writes code at about **35 tok/s** and 
 
 ## Hy4.1-flash (preview)
 
-The update of Hy4-flash runs in Sneo. It is 133 GB at Q4_K_M and wants a 24 GB card, 96 GB of RAM and a fast SSD.
+The update of Hy4-flash runs in Sneo. It is 108 GB at IQ3_S and 133 GB at Q4_K_M, and wants a 24 GB card, 96 GB of RAM and a fast SSD.
 
-- The model store in the app downloads it with its draft layers, ready to use. By hand: download both parts of the Q4_K_M from [Xylolabs/Hy4.1-flash-GGUF](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) into one folder.
+- The model store in the app downloads it with its draft layers, ready to use. By hand: download both parts of the IQ3_S or the Q4_K_M from [Xylolabs/Hy4.1-flash-GGUF](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) into one folder.
 - For faster writing, make a `dfly2` folder next to them and put `model-00132-of-00132.safetensors` from [tencent/Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) in it (1.7 GB). That file holds the model's own draft layers; the one from Hy4-flash is for the older model. Without it Hy4.1 still runs, only slower.
 
-On an RTX 3090 with 96 GB of DDR5 it writes code at 56 tok/s and prose at 54 with its draft, and reads a 9,000-token prompt at about 425 tok/s, at temperature 0.
+On an RTX 3090 with 96 GB of DDR5 and with its draft, at temperature 0, the IQ3_S writes code at 65 tok/s and prose at 56, and reads a 9,000-token prompt at about 495 tok/s. The Q4_K_M writes code at 55 and prose at 57, and reads at about 434.
 
 ## Hy4-flash (preview)
 

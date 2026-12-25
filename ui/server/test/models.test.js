@@ -50,7 +50,7 @@ test('the store offers Hy4 with the draft layers of each version in its dfly2 fo
   const file = (name, size) => ({type: 'file', path: name, size, oid: name});
   const header = Buffer.alloc(24);
   header.write('GGUF');
-  const parts = (base) => ['Q4_K_M', 'Q8_0', 'Q4_K_M_MTP_Q8_0'].flatMap(quant => [1, 2].map(n => file(`${base}-${quant}-0000${n}-of-00002.gguf`, 24)));
+  const parts = (base) => ['IQ3_S', 'Q4_K_M', 'Q8_0', 'Q4_K_M_MTP_Q8_0'].flatMap(quant => [1, 2].map(n => file(`${base}-${quant}-0000${n}-of-00002.gguf`, 24)));
   const trees = {
     'Xylolabs/Hy4.1': [...parts('Hy4.1-flash'), file('mmproj-Hy4.1-flash-BF16.gguf', 3)],
     'AngelSlim/Hy4-flash': parts('Hy4-flash'),
@@ -72,7 +72,7 @@ test('the store offers Hy4 with the draft layers of each version in its dfly2 fo
   });
 
   const list = (await modelCatalog('http://engine')).options;
-  assert.deepEqual(list.map(item => [item.repo, item.quant, item.parts, item.draftSize]), [['Xylolabs/Hy4.1-flash-GGUF', 'Q4_K_M', 2, 5], ['AngelSlim/Hy4-flash-GGUF', 'Q4_K_M', 2, 6]]);
+  assert.deepEqual(list.map(item => [item.repo, item.quant, item.parts, item.draftSize]), [['Xylolabs/Hy4.1-flash-GGUF', 'Q4_K_M', 2, 5], ['Xylolabs/Hy4.1-flash-GGUF', 'IQ3_S', 2, 5], ['AngelSlim/Hy4-flash-GGUF', 'Q4_K_M', 2, 6]]);
 
   const own = path.join(folder, 'Hy4.1-flash-Q4_K_M');
   const wait = async () => {

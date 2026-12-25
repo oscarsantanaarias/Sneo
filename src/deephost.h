@@ -196,8 +196,11 @@ struct DeepJob {
             return true;
         }
         if(now != 2 && now != 4) return false;
-        const int side = now == 4, first = next[side].fetch_add(1, std::memory_order_relaxed) * ROWS;
+        const int side = now == 4;
         const Matrix& m = side ? down : up;
+        // se mira antes de tomar: el que espera pregunta millones de veces y el contador daba la vuelta
+        if(next[side].load(std::memory_order_relaxed) * ROWS >= m.rows) return false;
+        const int first = next[side].fetch_add(1, std::memory_order_relaxed) * ROWS;
         if(first >= m.rows) return false;
         rows(side, m, first, side ? made.data() : both.data());
         if(left[side].fetch_sub(1, std::memory_order_acq_rel) > 1) return true;

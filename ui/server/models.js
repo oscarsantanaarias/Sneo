@@ -15,8 +15,9 @@ const repos = [
   // int4 y las de quick van por el camino rapido y bajan el borrador, en las demas no ayuda
   {repo: 'meta-models/Muse-Glimmer-1.5-30B-GGUF', family: 'Muse Glimmer 1.5 30B', kind: 'General', arch: 'muse-glimmer', base: 'Muse-Glimmer-1.5-30B-', sub: 'Muse-Glimmer-1.5-30B', only: ['INT4-Q4_K'], tested: 'INT4-Q4_K', ownDraft: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf'},
   {repo: 'unsloth/Muse-Glimmer-1.5-30B-GGUF', family: 'Muse Glimmer 1.5 30B', kind: 'General', arch: 'muse-glimmer', base: 'Muse-Glimmer-1.5-30B-', sub: 'Muse-Glimmer-1.5-30B', only: ['UD-IQ2_XXS', 'UD-IQ3_M', 'UD-Q5_K_M', 'UD-Q6_K_XL', 'Q8_0'], quick: ['UD-Q5_K_M'], ownDraft: 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf', draftRepo: 'meta-models/Muse-Glimmer-1.5-30B-GGUF'},
-  // de hy4 solo la version probada, sus capas de borrador son un archivo suelto del modelo original
+  // de hy4 solo las versiones probadas, sus capas de borrador son un archivo suelto del modelo original
   {repo: 'Xylolabs/Hy4.1-flash-GGUF', family: 'Hy4.1-flash (preview)', kind: 'General', arch: 'hy_v4_flash', base: 'Hy4.1-flash-', sub: 'Hy4.1-flash-Q4_K_M', only: ['Q4_K_M'], tested: 'Q4_K_M', ownDraft: 'model-00132-of-00132.safetensors', draftRepo: 'tencent/Hy4.1-flash'},
+  {repo: 'Xylolabs/Hy4.1-flash-GGUF', family: 'Hy4.1-flash (preview)', kind: 'General', arch: 'hy_v4_flash', base: 'Hy4.1-flash-', sub: 'Hy4.1-flash-IQ3_S', only: ['IQ3_S'], tested: 'IQ3_S', ownDraft: 'model-00132-of-00132.safetensors', draftRepo: 'tencent/Hy4.1-flash'},
   {repo: 'AngelSlim/Hy4-flash-GGUF', family: 'Hy4-flash (preview)', kind: 'General', arch: 'hy_v4_flash', base: 'Hy4-flash-', sub: 'Hy4-flash-Q4_K_M', only: ['Q4_K_M'], tested: 'Q4_K_M', ownDraft: 'model-00148-of-00148.safetensors', draftRepo: 'tencent/Hy4-flash'}
 ];
 // los que buscan su borrador en la carpeta del modelo

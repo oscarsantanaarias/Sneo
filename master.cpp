@@ -1564,7 +1564,7 @@ std::string diskJson() {
             for(auto& entry : fs::recursive_directory_iterator(folder, walk)){
                 std::string name = entry.path().filename().string();
                 std::transform(name.begin(), name.end(), name.begin(), ::tolower);
-                if(!entry.is_regular_file(walk) || name.size() < 5 || name.substr(name.size() - 5) != ".gguf" || name.rfind("mmproj", 0) == 0 || name.rfind("mtp", 0) == 0 || name.rfind("dflash-", 0) == 0) continue;
+                if(!entry.is_regular_file(walk) || name.size() < 5 || name.substr(name.size() - 5) != ".gguf" || name.rfind("mmproj", 0) == 0 || name.rfind("mtp", 0) == 0 || name.rfind("dflash-", 0) == 0 || name.find("dspark") != std::string::npos) continue;
 #ifndef _WIN32
                 struct stat info;
                 if(stat(entry.path().string().c_str(), &info) != 0) continue;
@@ -1618,7 +1618,7 @@ std::vector<FoundModel> scanModels(const std::string& folder) {
         std::string lower = name;
         std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
         if(lower.size() < 5 || lower.substr(lower.size() - 5) != ".gguf") continue;
-        if(lower.find(".draft") != std::string::npos || lower.rfind("mmproj", 0) == 0 || lower.rfind("mtp", 0) == 0 || lower.rfind("dflash-", 0) == 0) continue;
+        if(lower.find(".draft") != std::string::npos || lower.rfind("mmproj", 0) == 0 || lower.rfind("mtp", 0) == 0 || lower.rfind("dflash-", 0) == 0 || lower.find("dspark") != std::string::npos) continue;
 
         size_t part = lower.find("-of-");
         if(part != std::string::npos && part >= 6 && lower.substr(part - 6, 6) != "-00001") continue;

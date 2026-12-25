@@ -1482,6 +1482,12 @@ HY_RELAY_EXPERTS(23)
 HY_RELAY_EXPERTS(42)
 HY_RELAY_EXPERTS(7)
 HY_RELAY_EXPERTS(8)
+HY_RELAY_EXPERTS(16)
+HY_RELAY_EXPERTS(18)
+HY_RELAY_EXPERTS(22)
+GEMMA_EXPERTS(16)
+GEMMA_EXPERTS(18)
+GEMMA_EXPERTS(22)
 
 extern "C" __global__ void hyRelayScatter(const float* rows, const int* hits, int most, const float* weights, float* out, int latent, int used) {
     int j = blockIdx.x;

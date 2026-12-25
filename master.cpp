@@ -763,6 +763,8 @@ void loadBrain(std::string path, uint64_t ticket) {
         std::error_code e;
         bool draftHere = fs::exists(fs::path(modelsHome()) / "Qwen3.8-Flash-Next.draft-q2.gguf", e) || fs::exists(fs::path(path).parent_path() / "Qwen3.8-Flash-Next.draft-q2.gguf", e);
         if(!brain.gpu->packed && !fits && !brain.gpu->hy4 && !brain.gpu->glm) queuePrepare("pack:" + path);
+        // con otro borrador ya cargado no se baja el de sneo, menos si lo eligieron en los ajustes
+        if((brain.gpu->drafting || brain.gpu->flash.ready) && engine.draftSource != "sneo") draftHere = true;
         if(!draftHere && expertCount == 512 && engine.speculate && engine.draftSource != "model" && !brain.gpu->hy4 && !brain.gpu->glm) queuePrepare("draft");
     }
     if(brain.gpu && brain.gpu->remote) std::cout << "layers 0.." << brain.firstLayer - 1 << " run on " << frontNode << ", layers " << brain.firstLayer << ".." << brain.gpu->layers.size() - 1 << " on this pc" << std::endl;

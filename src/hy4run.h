@@ -771,7 +771,8 @@ inline bool GpuModel::loadHy4(const std::string& path, int threads) {
     hySplitSizes();
     size_t leftFree = 0, leftTotal = 0;
     cudaLink().info(&leftFree, &leftTotal);
-    uint64_t spare = 1200ULL << 20;
+    // sin pantalla nadie mas pide memoria de la tarjeta y se puede dejar menos libre
+    uint64_t spare = (gpuShowsScreen() == 0 ? 600ULL : 1200ULL) << 20;
     if(cache.slotBytes && leftFree > spare){
         // cada capa recibe los mismos lugares
         uint64_t round = 0;

@@ -1618,6 +1618,7 @@ inline void GpuModel::nemoAidOpen(const std::vector<uint8_t>& blob){
         left-=one;
         helper.bytes+=one;
         count++;
+        if(count%64==0) helperPeak();
     }
     cu.setCurrent(cu.context);
     helper.ready=ok && count>=40;

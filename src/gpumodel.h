@@ -496,6 +496,9 @@ struct GpuModel {
     double priorExpertMs = 0;
     double totalExpertMs() const { return priorExpertMs + expertMs; }
     double helperLaunchMs = 0, helperCpuMs = 0, helperWaitMs = 0;
+    double helperTook = 0, helperTrip = 0, cpuRowMs = 0;   // lo que tarda un pedido a la segunda tarjeta y una fila en la cpu
+    bool helperTwice = false;   // los expertos del ayudante estan tambien en la ram fijada
+    uint64_t helperTurns = 0;
     bool timeHelper = false;
     uint64_t helperCalls = 0;
     double helperLimit = 400.0;
@@ -1159,6 +1162,7 @@ struct GpuModel {
                 helperBell.wait(hold, [&]{ return helperJob == 1 || helperQuit; });
             }
             if(helperQuit) return;
+            auto asked = std::chrono::steady_clock::now();
             int code = helperLaunch(*helperLayer, helperRows) ? 0 : -1;
             if(code == 0){
                 cu.setCurrent(helper.context);
@@ -1166,9 +1170,17 @@ struct GpuModel {
                     while((code = cudaQueue().eventQuery(helper.done)) == 600 && !helperQuit) _mm_pause();
                 } else code = cu.sync();
             }
+            helperTook = since(asked);
             helperCode = code;
             helperJob.store(2, std::memory_order_release);
         }
+    }
+
+    // la ida y vuelta a la segunda tarjeta tarda aunque sean pocas filas: si la cpu acaba antes todo lo hace ella
+    // se vuelve a medir cada 64 pedidos. Si sus expertos no estan tambien en la ram fijada siempre ayuda
+    bool helperWorth(int rows) {
+        if(!helperTwice || helperTurns++ % 64 < 4 || helperTrip <= 0 || cpuRowMs <= 0) return true;
+        return rows * cpuRowMs > helperTrip;
     }
 
     void helperAsk(GpuLayer& L, int rows) {
@@ -1189,6 +1201,12 @@ struct GpuModel {
         helperStuck = false;
         helperJob = 0;
         if(helperCode == 0 && ++helperHangs < 4) helper.ready = true;
+    }
+
+    // se mira al cargar, cuando va a tope: si se mira ya escribiendo puede haber bajado y ese parece el normal
+    void helperPeak() {
+        unsigned int clock = 0;
+        if(nvmlLink().getClock && helper.card && nvmlLink().getClock(helper.card, 0, &clock) == 0) helper.best = std::max(helper.best, clock);
     }
 
     // si el driver ve parada a la segunda tarjeta le baja el reloj. Cuando ya bajo se le da un rato corto de trabajo entre
@@ -2705,15 +2723,17 @@ struct GpuModel {
         int helpPerLayer = expertScales
             ? 0
             : openHelper(sizes + quantKernelSource + modelKernelSource, blob, perExpert, expertCount - held);
-        warmPerLayer = std::min(warmPerLayer, expertCount - held - helpPerLayer);
+        // si todos caben en la ram fijada los del ayudante se quedan tambien en ella: asi la cpu los hace cuando le sale mejor
+        helperTwice = helpPerLayer > 0 && warmPerLayer + recentSpare >= expertCount - held;
+        warmPerLayer = std::min(warmPerLayer, expertCount - held - (helperTwice ? 0 : helpPerLayer));
 
         // el ayudante toma los expertos que siguen a los de la tarjeta principal o los que quedan despues de la ram fijada
         // una tarjeta lenta como una 1070 rinde igual que la ram y va despues, una rapida como otra 3090 rinde mas antes
-        bool helperAhead = helperFirst || recentPerLayer == 0;
+        bool helperAhead = helperFirst || recentPerLayer == 0 || helperTwice;
         int helpFrom = helperAhead
             ? held
             : held + warmPerLayer;
-        int warmFrom = helperAhead
+        int warmFrom = helperAhead && !helperTwice
             ? held + helpPerLayer
             : held;
         std::vector<std::array<uint64_t, 4>> hostReads;
@@ -6174,7 +6194,7 @@ struct GpuModel {
                 if(place < 0) break;
                 size_t at = (size_t)l * recentPerLayer + place;
                 int e = recentHolds[at];
-                bool homed = L.warm[e] >= 0 || (helper.ready && !L.help.empty() && L.help[e] >= 0);
+                bool homed = L.warm[e] >= 0 || (helper.ready && !helperTwice && !L.help.empty() && L.help[e] >= 0);
                 bool stuck = empty == 0 && leaving == 0 && ramComing[l] == 0;
                 if(!homed && ramFree[l].empty() && !stuck) break;
                 if(homed || ramFree[l].empty()){
@@ -6589,7 +6609,7 @@ struct GpuModel {
         int rows = 0;
         std::vector<char> aside;
         helperReturn();
-        if(helper.ready && !L.help.empty() && (n == 1 || batch)){
+        if(helper.ready && !L.help.empty() && (n == 1 || batch) && helperWorth(cpuRows)){
             aside.assign(cpuRows, 0);
             for(int c = 0; c < cpuRows && rows < helper.capacity; c++){
                 int s = L.help[cpuExperts[c]];
@@ -6607,6 +6627,7 @@ struct GpuModel {
         if(rows > 0) helperAsk(L, rows);
         auto cpuClock = std::chrono::steady_clock::now();
         spillCpu(L, n, aside);
+        if(cpuRows > rows) cpuRowMs += (since(cpuClock) / (cpuRows - rows) - cpuRowMs) * (cpuRowMs > 0 ? 0.02 : 1.0);
         if(rows > 0) helperCpuMs += since(cpuClock);
         if(rows == 0) return;
 
@@ -6624,6 +6645,7 @@ struct GpuModel {
             return;
         }
         helperJob = 0;
+        helperTrip += (helperTook - helperTrip) * (helperTrip > 0 ? 0.05 : 1.0);
         int code = helperCode;
         if(code == 0 && (profile || timeHelper) && helper.marks[4]){
             cu.setCurrent(helper.context);

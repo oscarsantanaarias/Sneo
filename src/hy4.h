@@ -178,6 +178,7 @@ struct HyCache {
     uint64_t heatSaved = 0;
     // tercer nivel: la segunda tarjeta guarda los que siguen en calor y los calcula mientras la cpu hace el resto
     int helpSlots = 0;
+    int helpRows = 0;
     uint64_t helpBase = 0;
     std::vector<int> helpOf;
     uint64_t helpIn = 0, helpWeights = 0, helpSlotsOn = 0, helpPairs = 0, helpOut = 0;

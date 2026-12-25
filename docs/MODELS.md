@@ -75,6 +75,7 @@ Each step of writing goes to the card in one launch: the card stops at every lay
 Z.ai's GLM-5.3-Flash runs in Sneo: linear attention in 34 of its 45 layers, compressed attention that looks at the 2048 tokens its selector picks in the other 11, four residual streams and 288 experts with 18B active parameters per token. The Coder file keeps 152 experts per layer in 47 GB, so it sits whole in RAM next to a 24 GB card.
 
 - On an RTX 3090 with 96 GB of RAM the Coder file loads in about 10 s, reads long prompts at about 300 tok/s and writes at about 20 tok/s on its first run. The experts you use most move to the card and the list is kept in `profiles\<model>.glmheat`, so later runs start warm.
+- Pick a second card as the helper in the settings and it computes part of the experts: with a GTX 1070 beside the RTX 3090 the Coder file went from 23.6 to 25.1 tok/s at temperature 0.
 - Tool calls work with the coding agent. Pictures are not read yet.
 
 ## Inkling-2-Mini (preview)

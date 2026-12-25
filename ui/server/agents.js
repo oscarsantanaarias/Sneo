@@ -1301,6 +1301,12 @@ Use re_rebuild; it decides the order, not you. Repeat: next -> write the functio
 - Write ONLY the function that next returned. Libraries are called, never rebuilt.
 - FORBIDDEN: assembly in any form (__asm, asm, _emit, naked functions). Everything is C or C++.
 - FORBIDDEN: empty functions, stubs, TODOs, placeholders, "return 0" instead of the real logic, or summarised code. Write every branch, loop, constant and call of the original, in the same order.
+- ARCHITECTURE: rebuild it as a real project, not as a list of sub_XXXX. Give each function, class, field and global a name for what it does. One class per .h/.cpp pair, in folders by responsibility that you deduce from the code (for example src/core, src/entities, src/render, src/platform). The classes field gives the real class names of the binary: use them. Do not create a folder until a function needs it.
+- When later functions show that an earlier name, class or folder was wrong, fix the source and report it with moved.
+- NEVER leave decompiler output in the source: no __thiscall, _DWORD, LABEL_n, dword_XXXX, sub_XXXX, or fields read as this[385]. Name the field: lives, score, state.
+- Put every shared struct, class, global and function declaration in ONE place: the .h of its class, or rebuild.h for what belongs to no class yet. Include it where it is used. Never declare the same function twice in different ways. Update the header as you learn more.
+- A function whose type is __thiscall is a method: declare it in its class and write it as Class::method, called on its object. Pass its name in symbol. Never lose the object of a call and never use __thiscall on a free function.
+- A small function of the compiler or its runtime (64-bit conversion, operator new, std::vector internals) is written with the normal C++ it stands for.
 - A vtable call is written as a virtual method call. Its candidates are possibilities, not proof: check the class of the object (constructor, RTTI) before you name the method.
 - If something cannot be resolved, use blocked with the exact reason and ask the user. Never invent it and never skip it.
 - verified only after you compare the source with the original again: same calls, order, constants and conditions.

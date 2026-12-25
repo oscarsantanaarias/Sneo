@@ -1,4 +1,4 @@
-import { checkRebuilt } from './rebuildCheck.js';
+import { checkRebuilt, checkTexts } from './rebuildCheck.js';
 import { readJson, updateJson } from './storage.js';
 
 // el mapa de una reconstruccion: cada funcion sale una sola vez y sus llamadas van por nombre, en el orden del original
@@ -94,7 +94,7 @@ export const rebuildNext = (file) => change(file, (map) => {
 });
 
 // calls sale de ida o ghidra, no de lo que diga el modelo
-export const rebuildWritten = (file, name, {calls = [], file: source = '', indirect = [], vtables = []} = {}) => change(file, (map) => {
+export const rebuildWritten = (file, name, {calls = [], file: source = '', symbol = '', indirect = [], vtables = []} = {}) => change(file, (map) => {
   const item = needActive(map, name);
   if(!source) throw new Error(`${name} has no source file.`);
   // lo que esta en una tabla virtual se alcanza desde quien pone la tabla
@@ -103,8 +103,17 @@ export const rebuildWritten = (file, name, {calls = [], file: source = '', indir
   if(indirect.length) item.indirect = indirect.map(({at, slot}) => ({at, slot}));
   for(const table of vtables) map.vtables[table.address] = {class: table.class, slots: table.slots.map(slot => addFunction(map, slot))};
   item.file = source;
+  item.symbol = symbol;
   item.state = 'written';
   map.active = '';
+});
+
+// cuando se entiende mejor el programa una funcion puede cambiar de nombre, de clase o de carpeta
+export const rebuildMoved = (file, name, {file: source, symbol = ''}) => change(file, (map) => {
+  const item = getFunction(map, name);
+  if(!['written', 'verified'].includes(item.state)) throw new Error(`${name} is ${item.state}, only a written function can be moved.`);
+  item.file = source;
+  item.symbol = symbol || item.symbol;
 });
 
 // se verifica subiendo: antes tienen que estarlo las que llama, menos las que se llaman entre si
@@ -146,10 +155,17 @@ const withCandidates = (map, indirect) => indirect.map(call => ({
     .map(table => ({class: table.class, name: table.slots[call.slot]})).slice(0, 20)
 }));
 
-const actions = ['start', 'next', 'written', 'verified', 'blocked', 'unblock', 'progress'];
+// el mapa y los originales solo los escribe re_rebuild, si no el modelo podria inventarse el avance
+export const checkMapFiles = (args) => {
+  const files = [args.file, args.target, args.from, args.to, ...(Array.isArray(args.changes) ? args.changes : []).map(change => change?.file)];
+  const own = files.some(file => /^(\.?\/)*(rebuild\.json$|original(\/|$))/i.test(String(file || '').trim().replace(/\\/g, '/')));
+  if(own) throw new Error('rebuild.json and original/ are written only by re_rebuild. If re_rebuild fails, stop and tell the user what it said.');
+};
 
-// ask pregunta a ida y devuelve el json; readSource lee un archivo del proyecto y saveOriginal guarda el pseudo c para comparar
-export const runRebuild = async (file, args, {ask, readSource, saveOriginal}) => {
+const actions = ['start', 'next', 'written', 'moved', 'verified', 'blocked', 'unblock', 'progress'];
+
+// ask pregunta a ida y devuelve el json; readSource lee un archivo del proyecto , saveOriginal guarda el pseudo c para comparar y compile da los errores del compilador
+export const runRebuild = async (file, args, {ask, readSource, readSources, saveOriginal, compile}) => {
   const {action, name} = args;
   if(!actions.includes(action)) throw new Error(`action must be one of: ${actions.join(', ')}.`);
 
@@ -169,16 +185,26 @@ export const runRebuild = async (file, args, {ask, readSource, saveOriginal}) =>
     if(next.state === 'blocked') return {...next, note: 'Blocked. Ask the user what to do with it, do not skip it.'};
     const {asm, ok, ...original} = await ask(`FUNCTION ${next.address}`);
     const originalFile = await saveOriginal(next.name, next.address, original.code || asm.join('\n'));
+    const map = await rebuildRead(file);
+    // lo ya escrito que tiene que ver con esta: a quien llama y quien la llama
+    const near = new Set([...next.path, ...[...original.calls, ...original.taken].map(call => call.name)]);
+    const rebuilt = Object.entries(map.functions).filter(([known, item]) => item.file && near.has(known))
+      .map(([known, item]) => ({name: known, symbol: item.symbol || known, file: item.file}));
+    const classes = Object.values(map.vtables).filter(table => table.class).map(table => ({class: table.class, methods: table.slots}));
     // sin hex-rays solo queda el listado para entenderla
-    return {...next, originalFile, original: {...original, ...(original.code ? {} : {asm}), indirect: withCandidates(await rebuildRead(file), original.indirect)}};
+    return {...next, originalFile, rebuilt, classes, original: {...original, ...(original.code ? {} : {asm}), indirect: withCandidates(map, original.indirect)}};
   }
 
-  if(action === 'written'){
+  if(action === 'written' || action === 'moved'){
     const map = await rebuildRead(file);
-    const {address} = needActive(map, name);
+    const {address} = action === 'written' ? needActive(map, name) : getFunction(map, name);
     const original = await ask(`FUNCTION ${address}`);
-    checkRebuilt(await readSource(args.file), args.symbol || name, original);
-    await rebuildWritten(file, name, {...original, calls: [...original.calls, ...original.taken], file: args.file});
+    checkRebuilt(await readSource(args.file), args.symbol || getFunction(map, name).symbol || name, original);
+    checkTexts(await readSources(), name, original);
+    const errors = await compile(args.file);
+    if(errors) throw new Error(`${args.file} does not compile, fix it and call written again:\n${errors}`);
+    if(action === 'moved') await rebuildMoved(file, name, args);
+    else await rebuildWritten(file, name, {...original, calls: [...original.calls, ...original.taken], file: args.file, symbol: args.symbol || ''});
   }
 
   if(action === 'verified') await rebuildVerified(file, name);

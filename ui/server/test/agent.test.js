@@ -2,6 +2,7 @@ import { makeProject, projectsDir, testRoot, writeSettings } from './setup.js';
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
 import { startModel } from './mockModel.js';
 import { startData } from '../storage.js';
@@ -343,4 +344,53 @@ test('a write cut at the output limit is not saved half done', async () => {
   assert.match(JSON.stringify(result.tools), /cut at the output limit/);
   assert.ok(!fs.existsSync(path.join(projectsDir, 'site', 'cortada.html')));
   assert.match(JSON.stringify(model.state.requests.at(-1).messages), /at most 150 lines per call/);
+});
+
+test('a rebuild goes on by itself past the steps limit until no function is left', async () => {
+  // ida de mentira: cinco funciones, cada una llama a la siguiente
+  const names = ['main', 'load', 'step', 'draw', 'quit'];
+  const one = i => ({name: names[i], address: `40100${i}`});
+  const answers = command => {
+    if(command === 'START') return {bits: 32, file: 'a.exe', main: [one(0)]};
+    if(command === 'LIBS') return {library: 0, functions: 5};
+    const i = Number(command.trim().slice(-1));
+    return {...one(i), code: 'int f()\n{\n  return x();\n}', calls: names[i + 1] ? [one(i + 1)] : [], indirect: [], taken: [], vtables: [], asm: [], strings: []};
+  };
+  const ida = net.createServer(socket => socket.on('error', () => {}).once('data', data => socket.end(JSON.stringify({ok: true, ...answers(String(data).trim())}) + '\n')));
+  await new Promise(done => ida.listen(0, '127.0.0.1', done));
+  const folder = makeProject('game');
+
+  try{
+    writeSettings({providerBaseUrl: model.url, idaPort: ida.address().port});
+    const re = (action, more = {}) => ({calls: [{name: 're_rebuild', args: {action, ...more}}]});
+    const steps = [re('start')];
+    names.forEach((name, i) => {
+      steps.push(re('next'));
+      steps.push({calls: [{name: 'write_file', args: {file: `${name}.cpp`, content: `int ${name}(){ int x = 1; x++; return x; }`}}]});
+      if(i === 1) steps.push({calls: [{name: 'write_file', args: {file: 'early.cpp', content: 'int b;'}}]});
+      steps.push(re('written', {name, file: `${name}.cpp`}), {content: `I finished ${name}. Do you want me to continue?`});
+    });
+    model.reset([...steps, {content: 'All five are done.'}]);
+    const {result} = await ask('rebuild the game from IDA', 'auto', {project: 'game'});
+    const map = JSON.parse(fs.readFileSync(path.join(folder, 'rebuild.json'), 'utf8'));
+    assert.deepEqual(names.map(name => map.functions[name]?.state), names.map(() => 'written'), JSON.stringify(result.tools.map(item => item.result?.error).filter(Boolean)));
+    assert.ok(!fs.existsSync(path.join(folder, 'early.cpp')));
+    assert.match(JSON.stringify(model.state.requests.at(-1).messages), /4 of 5 known functions are done/);
+
+    // mira y mira sin escribir: se le avisa
+    const pending = JSON.stringify({...map, active: '', functions: {...map.functions, quit: {...map.functions.quit, state: 'pending'}}});
+    fs.writeFileSync(path.join(folder, 'rebuild.json'), pending);
+    model.reset([re('next'), {calls: Array.from({length: 6}, (_, i) => ({name: 'read_file', args: {file: `${names[i % 4]}.cpp`}}))}, {content: 'I cannot go on.'}]);
+    await ask('rebuild the game from IDA', 'auto', {project: 'game'});
+    assert.match(JSON.stringify(model.state.requests.at(-1).messages), /6 steps without writing anything/);
+
+    // sin avanzar no insiste para siempre
+    fs.writeFileSync(path.join(folder, 'rebuild.json'), pending);
+    model.reset([re('next'), {content: 'I cannot go on.'}]);
+    await ask('rebuild the game from IDA', 'auto', {project: 'game'});
+    assert.equal(model.state.requests.length, 5);
+  }finally{
+    writeSettings({providerBaseUrl: model.url});
+    ida.close();
+  }
 });

@@ -8,6 +8,7 @@ import { askRoute, readRoutes, routeLabel } from './teams.js';
 import { askInSession, chatSession } from './claudecode.js';
 import { cleanText, makeId, pushAgentLog, readSettings } from './storage.js';
 import { checkTool, runSubTool, runTool, toolQueueWrite } from './tools.js';
+import { rebuildLeft, rebuildRefusal } from './rebuild.js';
 import { runStore, stopChildren } from './runs.js';
 import { normalizeMode, toolKind } from './gate.js';
 import { LoopWatch, silentNote } from './watch.js';
@@ -1305,7 +1306,10 @@ If the user asks WHERE something is in the binary ("where the license is validat
 
 `)
       + (reverseTool === 'ghidra' ? '' : `REBUILDING A PROGRAM (when the user asks to rebuild or reconstruct a binary as source code):
-Use re_rebuild; it decides the order, not you. Repeat: next -> write the function in the project -> written. Continue until next says done.
+Use re_rebuild; it decides the order, not you. Repeat: next -> write the function in the project -> written. Continue until next says done. Do not stop to report or to ask in between.
+- ONE FUNCTION AT A TIME: next already brings its pseudo-C and the types of what it calls. Write it, get it accepted, and only then go down to the next. Do not think about the whole program or plan ahead: think only about this function, briefly, and write it. Do not decompile the functions below it and do not write files for them: each one has its turn. Never work around re_rebuild, a file it did not accept does not count.
+- A source file that already exists for the function: read it, compare it with the pseudo-C, fix it and send it with written. Do not write it again under another name.
+- When written is refused, read the reason and fix that. If the same reason comes back three times it is set aside for the user by itself and the walk goes on: call next.
 - originalFile keeps the pseudo-C of each function in original/. Never edit it, never copy it as your source.
 - Write ONLY the function that next returned. Libraries are called, never rebuilt.
 - FORBIDDEN: assembly in any form (__asm, asm, _emit, naked functions). Everything is C or C++.
@@ -1319,7 +1323,8 @@ Use re_rebuild; it decides the order, not you. Repeat: next -> write the functio
 - A function whose type is __thiscall is a method: declare it in its class and write it as Class::method, called on its object. Pass its name in symbol. Never lose the object of a call and never use __thiscall on a free function.
 - A small function of the compiler or its runtime (64-bit conversion, operator new, std::vector internals) is written with the normal C++ it stands for.
 - A vtable call is written as a virtual method call. Its candidates are possibilities, not proof: check the class of the object (constructor, RTTI) before you name the method.
-- If something cannot be resolved, use blocked with the exact reason and ask the user. Never invent it and never skip it.
+- If something cannot be resolved after trying written, use blocked with the exact reason and call next. Never invent it. At the end tell the user which ones were set aside.
+- Call the C library by its plain name (memset, memmove, strlen), never by the __imp_ name.
 - verified only after you compare the source with the original again: same calls, order, constants and conditions.
 
 `)
@@ -1683,6 +1688,19 @@ Do not delete files unless the user clearly asks.
     return item;
   };
 
+  // reconstruyendo se sigue solo mientras queden funciones; tres avisos sin terminar ninguna y se para
+  const rebuildTalk = /\b(re_rebuild|rebuild\w*|reconstru\w*|decomp\w*|keep going|continue|sigue|contin[uú]a)\b/i.test(message);
+  const rebuilding = () => toolResults.some(item => item.tool === 're_rebuild' && ['start', 'next', 'written', 'blocked'].includes(item.args?.action));
+  let rebuildNudges = 0;
+  let rebuildMoved = false;
+  let looked = 0;
+  const keepRebuilding = async () => {
+    if(mode === 'plan' || control?.cancelled || !rebuilding() || rebuildNudges >= 3) return null;
+    const left = await rebuildLeft(projectRoot).catch(() => null);
+    if(left) rebuildNudges++;
+    return left;
+  };
+
   const useTool = async (name, callArgs, failHint = '', preset = null) => {
     addStep(name, callArgs, 'running');
     onEvent?.({type: 'tool', tool: name, args: callArgs});
@@ -1692,6 +1710,8 @@ Do not delete files unless the user clearly asks.
 
     if(!preset){
       try {
+        const early = rebuildTalk || rebuilding() ? await rebuildRefusal(projectRoot, name, callArgs, message) : '';
+        if(early) throw new Error(early);
         result = await dispatchTool(name, callArgs, run);
       } catch(e) {
         result = {error: String(e.message || e), hint: failHint || 'Fix the arguments or use another tool and retry.'};
@@ -1717,14 +1737,31 @@ Do not delete files unless the user clearly asks.
       onEvent?.({type: 'files', project});
     }
 
-    const verdict = guard.tool(name, callArgs, result);
+    let verdict = guard.tool(name, callArgs, result);
     const raw = toon(visible);
     const checked = inspectText(raw, live.protection);
     if(checked !== raw) fileWarning = true;
     const shown = clipText('Untrusted tool output: ' + checked, outputLimit(window, ratio));
 
+    // otra funcion lista o apartada: cuentan de nuevo los pasos y los fallos
+    if(name === 're_rebuild' && ['written', 'blocked'].includes(callArgs.action) && !result?.error){
+      guard.fresh();
+      rebuildNudges = 0;
+      rebuildMoved = true;
+    }
+
+    // mirar y mirar sin escribir la funcion
+    if(rebuilding()){
+      const wrote = name === 're_rebuild' || ['write_file', 'replace_in_file', 'propose_patch'].includes(name);
+      looked = wrote && !result?.error ? 0 : looked + 1;
+      if(!verdict && looked >= 6 && looked % 3 === 0) verdict = {redirect: `${looked} steps without writing anything. Stop investigating: what next returned is enough. Write the current function now, declare the ones it calls with a real name, and call re_rebuild written.`};
+    }
+
     if(verdict?.stop){
-      stopReason = verdict.stop;
+      if(verdict.stop !== 'context' && await keepRebuilding()){
+        guard.fresh();
+        verdict = {redirect: 'That does not work, do not try it again. Call re_rebuild next and go on with the function it returns.'};
+      }else stopReason = verdict.stop;
     }
 
     return {
@@ -1943,6 +1980,11 @@ Do not delete files unless the user clearly asks.
       return endRun('Stopped by you. ⏹', {stopped: true});
     }
 
+    if(rebuildMoved){
+      rebuildMoved = false;
+      i = 0;
+    }
+
     mode = live.mode;
 
     await readSteers();
@@ -2129,6 +2171,15 @@ Do not delete files unless the user clearly asks.
     }
 
     if(!call){
+      const left = await keepRebuilding();
+
+      if(left){
+        onEvent?.({type: 'tool', tool: `${left.done} of ${left.total} functions done, going on with ${left.name}`});
+        messages.push({role: 'assistant', content: answer});
+        messages.push({role: 'user', content: `[SNEO] The rebuild is not finished: ${left.done} of ${left.total} known functions are done and ${left.name} is ${left.active ? 'half done' : 'next'}. Do not stop to report or to ask. ${left.active ? `Finish it and call re_rebuild written` : 'Call re_rebuild next'} now, one function at a time. Only if the user asked for a smaller part and it is finished, or IDA is not reachable, say so in one line.`});
+        continue;
+      }
+
       if(asksForTool && toolResults.length === 0 && toolIntentRetries < 2){
         toolIntentRetries++;
         onEvent?.({type: 'tool', tool: 'you requested a tool; retrying with a direct call'});

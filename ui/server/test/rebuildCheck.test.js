@@ -78,11 +78,32 @@ test('walks a program through ida, virtual methods and callbacks included', asyn
   assert.deepEqual(hit.classes, [{class: 'Boss', methods: ['hit']}]);
   await assert.rejects(run({action: 'moved', name: 'hit', file: 'a.cpp', symbol: 'main'}), /only a written/);
   await assert.rejects(run({action: 'dance'}), /must be one of/);
+
+  // rechazada tres veces por lo mismo: se aparta y se sigue
+  await assert.rejects(run({action: 'blocked', name: 'hit', why: 'hard'}), /never sent/);
+  source = 'int hit(){}';
+  for(let i = 0; i < 2; i++) await assert.rejects(run({action: 'written', name: 'hit', file: 'b.cpp'}), /is empty/);
+  const aside = await run({action: 'written', name: 'hit', file: 'b.cpp'});
+  assert.equal(aside.accepted, false);
+  assert.deepEqual([aside.setAside[0].name, aside.setAside[0].file], ['hit', 'b.cpp']);
+  assert.match((await run({action: 'next'})).note, /set aside/);
+});
+
+test('the calls the compiler adds are not asked for and lowercase names count', () => {
+  const lock = {code: '', calls: ['__imp_memset', '__imp_memmove', '_CxxThrowException', '__imp_timeGetTime'].map(name => ({name, import: true}))};
+  checkSame('Info info = {}; timeGetTime();', 'lock', lock);
+  assert.throws(() => checkSame('memset(a, 0, 4);', 'lock', lock), /timeGetTime/);
 });
 
 test('the model cannot write the map or the originals itself', () => {
   for(const args of [{file: 'rebuild.json'}, {file: '.\\original\\a.c'}, {target: 'original'}, {changes: [{file: 'a.cpp'}, {file: './rebuild.json'}]}]) assert.throws(() => checkMapFiles(args), /only by re_rebuild/);
   for(const args of [{file: 'src/main.cpp'}, {file: 'src/original_name.cpp'}, {}]) checkMapFiles(args);
+});
+
+test('the empty rows of a table count', () => {
+  const rows = {strings: ['', '', '##']};
+  checkTexts('x = {"", "", "##"};', 'load', rows);
+  assert.throws(() => checkTexts('x = {"##", "##"};', 'load', rows), /2 empty strings/);
 });
 
 test('every string of the original has to be there exactly', () => {

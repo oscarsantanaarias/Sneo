@@ -48,6 +48,15 @@ export class LoopWatch {
     this.reason = null;
   }
 
+  // se avanzo de verdad: las cuentas empiezan otra vez
+  fresh(){
+    this.searches = 0;
+    this.emptyRow = 0;
+    this.plans = 0;
+    this.failures.clear();
+    this.reason = null;
+  }
+
   stop(reason){
     this.reason = this.reason || reason;
     return {stop: this.reason, note: watchNotes[this.reason]};

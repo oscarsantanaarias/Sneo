@@ -1,4 +1,7 @@
 import { checkRebuilt, checkSame, checkTexts, checkVirtual, readableNumbers } from './rebuildCheck.js';
+import { existsSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
+import path from 'node:path';
 import { readJson, updateJson } from './storage.js';
 
 // el mapa de una reconstruccion: cada funcion sale una sola vez y sus llamadas van por nombre, en el orden del original
@@ -29,7 +32,9 @@ const getFunction = (map, name) => {
 };
 
 // la primera sin escribir bajando desde las raices; el camino dice por donde se llego
+// las apartadas no paran el recorrido, salen cuando ya no queda otra
 const findNext = (map) => {
+  let aside = null;
   const seen = new Set();
   const stack = [...map.roots].reverse().map(name => ({name, path: [name]}));
 
@@ -40,14 +45,15 @@ const findNext = (map) => {
 
     const item = getFunction(map, name);
     if(item.state === 'library') continue;
-    if(['pending', 'active', 'blocked'].includes(item.state)) return {name, path, ...item};
+    if(['pending', 'active'].includes(item.state)) return {name, path, ...item};
+    if(item.state === 'blocked') aside = aside || {name, path, ...item};
 
     for(const call of [...item.calls].reverse()){
       if(!seen.has(call)) stack.push({name: call, path: [...path, call]});
     }
   }
 
-  return null;
+  return aside;
 };
 
 const reaches = (map, from, target) => {
@@ -85,23 +91,35 @@ export const rebuildStart = (file, roots, skip = []) => change(file, (map) => {
 });
 
 // siempre devuelve la misma hasta que se escriba, aunque se cierre el programa en medio
-export const rebuildNext = (file) => change(file, (map) => {
+export const rebuildNext = (file, sources = []) => change(file, (map) => {
   const next = findNext(map);
   if(!next || next.state === 'blocked') return next;
+  // los archivos que ya estaban sueltos antes de esta funcion
+  if(map.active !== next.name || !map.loose){
+    const known = new Set(Object.values(map.functions).map(item => item.file));
+    map.loose = sources.filter(source => !known.has(source));
+    map.reads = [];
+  }
   map.functions[next.name].state = 'active';
   map.active = next.name;
   return {...next, state: 'active'};
 });
 
-// calls sale de ida o ghidra, no de lo que diga el modelo
-export const rebuildWritten = (file, name, {calls = [], file: source = '', symbol = '', indirect = [], vtables = []} = {}) => change(file, (map) => {
-  const item = needActive(map, name);
-  if(!source) throw new Error(`${name} has no source file.`);
+const saveCalls = (map, item, {calls = [], indirect = [], vtables = []}) => {
   // lo que esta en una tabla virtual se alcanza desde quien pone la tabla
   const reached = [...calls, ...vtables.flatMap(table => table.slots)];
   item.calls = [...new Set(reached.map(call => addFunction(map, call)))];
   if(indirect.length) item.indirect = indirect.map(({at, slot}) => ({at, slot}));
   for(const table of vtables) map.vtables[table.address] = {class: table.class, slots: table.slots.map(slot => addFunction(map, slot))};
+};
+
+// calls sale de ida o ghidra, no de lo que diga el modelo
+export const rebuildWritten = (file, name, {file: source = '', symbol = '', ...original} = {}) => change(file, (map) => {
+  const item = needActive(map, name);
+  if(!source) throw new Error(`${name} has no source file.`);
+  saveCalls(map, item, original);
+  delete item.tries;
+  item.why = '';
   item.file = source;
   item.symbol = symbol;
   item.state = 'written';
@@ -131,13 +149,25 @@ export const rebuildVerified = (file, name) => change(file, (map) => {
   item.state = 'verified';
 });
 
-// atascada: el recorrido se para en ella hasta que el usuario decida
-export const rebuildBlocked = (file, name, why) => change(file, (map) => {
+// atascada: se aparta con su motivo para que la vea el usuario y el recorrido sigue por las que llama
+export const rebuildBlocked = (file, name, why, original = {}) => change(file, (map) => {
   const item = needActive(map, name);
   if(!why) throw new Error('Say why it is blocked.');
+  saveCalls(map, item, original);
   item.state = 'blocked';
   item.why = why;
   map.active = '';
+});
+
+// tres veces el mismo rechazo o diez en total es que asi no va a pasar
+const sameTries = 3, allTries = 10;
+const rebuildRefused = (file, name, why, {file: source = '', symbol = ''}) => change(file, (map) => {
+  const item = needActive(map, name);
+  const before = item.tries || {same: 0, all: 0, why: ''};
+  item.tries = {same: before.why === why ? before.same + 1 : 1, all: before.all + 1, why};
+  item.file = source;
+  item.symbol = symbol;
+  return item.tries.same >= sameTries || item.tries.all >= allTries;
 });
 
 export const rebuildUnblock = (file, name, {library = false} = {}) => change(file, (map) => {
@@ -145,12 +175,14 @@ export const rebuildUnblock = (file, name, {library = false} = {}) => change(fil
   if(item.state !== 'blocked') throw new Error(`${name} is not blocked.`);
   item.state = library ? 'library' : 'pending';
   item.why = '';
+  delete item.tries;
 });
 
 export const rebuildProgress = (map) => {
   const count = {pending: 0, active: 0, written: 0, verified: 0, blocked: 0, library: 0};
   for(const item of Object.values(map.functions)) count[item.state]++;
-  return {...count, total: Object.keys(map.functions).length - count.library, next: findNext(map)};
+  const aside = Object.entries(map.functions).filter(([, item]) => item.state === 'blocked').map(([name, item]) => ({name, file: item.file, why: item.why.slice(0, 200)}));
+  return {...count, total: Object.keys(map.functions).length - count.library, next: findNext(map), ...(aside.length ? {setAside: aside.slice(0, 20)} : {})};
 };
 
 // una casilla dice que posiciones pueden ser, no cual es: hay que probarlo con la clase del objeto
@@ -165,6 +197,58 @@ export const checkMapFiles = (args) => {
   const files = [args.file, args.target, args.from, args.to, ...(Array.isArray(args.changes) ? args.changes : []).map(change => change?.file)];
   const own = files.some(file => /^(\.?\/)*(rebuild\.json$|original(\/|$))/i.test(String(file || '').trim().replace(/\\/g, '/')));
   if(own) throw new Error('rebuild.json and original/ are written only by re_rebuild. If re_rebuild fails, stop and tell the user what it said.');
+};
+
+export const sourceFiles = async (folder) => (await readdir(folder, {recursive: true}).catch(() => []))
+  .map(file => file.replace(/\\/g, '/')).filter(file => /\.(c|cc|cpp|cxx)$/i.test(file) && !/^(original|node_modules|\.git)\//.test(file));
+
+const inside = (folder, file) => path.relative(folder, path.resolve(folder, String(file || '').trim())).replace(/\\/g, '/');
+const addressOf = (text) => /^(?:sub_|0x)?0*([0-9a-f]+)h?$/i.exec(String(text || '').trim())?.[1].toLowerCase() || '';
+const otherReads = 2;
+
+// una funcion cada vez: con una a medias no se abren mas archivos ni se decompila media aplicacion
+// devuelve por que no se puede, o nada
+export const rebuildRefusal = async (folder, tool, args = {}, message = '') => {
+  if(!['write_file', 'propose_patch', 'ida', 're_map'].includes(tool)) return '';
+  const file = path.join(folder, 'rebuild.json');
+  if(!existsSync(file)) return '';
+  const map = await rebuildRead(file);
+  const next = findNext(map);
+  if(!next || next.state === 'blocked') return '';
+  const turn = map.active ? `${map.active} is not finished` : `the next function is ${next.name}`;
+  const step = map.active ? `Write it and call re_rebuild written with name ${map.active}.` : 'Call re_rebuild next.';
+
+  if(['write_file', 'propose_patch'].includes(tool)){
+    const names = [args.file, ...(Array.isArray(args.changes) ? args.changes : []).map(item => item?.file)].filter(Boolean).map(name => inside(folder, name));
+    const fresh = names.filter(name => !name.startsWith('..') && /\.(c|cc|cpp|cxx)$/i.test(name) && !existsSync(path.join(folder, name)) && !String(message).includes(path.basename(name)));
+    if(!fresh.length) return '';
+    if(!map.active) return `${fresh[0]} was not created: ${turn}. ${step}`;
+    const known = new Set([...(map.loose || []), ...Object.values(map.functions).map(item => item.file && inside(folder, item.file))]);
+    const open = map.loose ? (await sourceFiles(folder)).filter(name => !known.has(name)) : [];
+    return open.length || fresh.length > 1 ? `${fresh[0]} was not created: ${turn}${open.length ? ` and ${open[0]} is not accepted yet` : ''}. One function at a time. ${step}` : '';
+  }
+
+  if(tool === 're_map') return `re_map decompiles many functions at once and ${turn}. One function at a time. ${step}`;
+  if(tool !== 'ida') return '';
+  const [, target] = /^\s*(?:DECOMPILE|DECOMP|DECOMP_XREF|DISASM|FUNCTION|FUNC|TRACE|PCODE)\s+(\S+)/i.exec(String(args.command || '')) || [];
+  const address = addressOf(target);
+  if(!address || String(message).toLowerCase().includes(address)) return '';
+  if(!map.active) return `Not decompiled: ${turn}. ${step} It already brings the pseudo-C, the calls and their types.`;
+  if(address === addressOf(map.functions[map.active].address)) return '';
+  const reads = map.reads || [];
+  if(reads.includes(address)) return '';
+  if(reads.length >= otherReads) return `Not decompiled: ${turn} and you already read ${otherReads} other functions for it. ${step} The functions it calls come later, each in its turn: declare them now with a real name.`;
+  await change(file, (saved) => { saved.reads = [...(saved.reads || []), address]; });
+  return '';
+};
+
+// lo que falta, para que el agente siga solo hasta acabar
+export const rebuildLeft = async (folder) => {
+  const file = path.join(folder, 'rebuild.json');
+  if(!existsSync(file)) return null;
+  const {written, verified, blocked, next, total} = rebuildProgress(await rebuildRead(file));
+  if(!next || next.state === 'blocked') return null;
+  return {name: next.name, active: next.state === 'active', done: written + verified + blocked, total};
 };
 
 const actions = ['start', 'next', 'written', 'moved', 'verified', 'blocked', 'unblock', 'progress'];
@@ -185,9 +269,9 @@ export const runRebuild = async (file, args, {ask, readSource, readSources, save
   }
 
   if(action === 'next'){
-    const next = await rebuildNext(file);
+    const next = await rebuildNext(file, await sourceFiles(path.dirname(file)));
     if(!next) return {done: true, ...rebuildProgress(await rebuildRead(file))};
-    if(next.state === 'blocked') return {...next, note: 'Blocked. Ask the user what to do with it, do not skip it.'};
+    if(next.state === 'blocked') return {...next, note: 'Only the ones set aside are left. Tell the user which they are and why, and stop.'};
     const {asm, ok, ...original} = await ask(`FUNCTION ${next.address}`);
     const originalFile = await saveOriginal(next.name, next.address, readableNumbers(original.code) || asm.join('\n'));
     const map = await rebuildRead(file);
@@ -205,21 +289,34 @@ export const runRebuild = async (file, args, {ask, readSource, readSources, save
     const {address} = action === 'written' ? needActive(map, name) : getFunction(map, name);
     if(action === 'moved') needWritten(map, name);
     const original = await ask(`FUNCTION ${address}`);
-    checkRebuilt(await readSource(args.file), args.symbol || getFunction(map, name).symbol || name, original);
-    const sources = await readSources();
-    checkTexts(sources, name, original);
-    // aqui solo su archivo y los .h: el mismo numero en otro archivo no demuestra nada
-    checkSame(`${await readSources(true)}\n${await readSource(args.file)}`, name, original);
-    const inTable = Object.values(map.vtables).some(table => table.class && table.slots.includes(name));
-    if(inTable) checkVirtual(sources, args.symbol || getFunction(map, name).symbol || name);
-    const errors = await compile(args.file);
-    if(errors) throw new Error(`${args.file} does not compile, fix it and call written again:\n${errors}`);
+    const found = {...original, calls: [...original.calls, ...original.taken]};
+    try{
+      checkRebuilt(await readSource(args.file), args.symbol || getFunction(map, name).symbol || name, original);
+      const sources = await readSources();
+      checkTexts(sources, name, original);
+      // aqui solo su archivo y los .h: el mismo numero en otro archivo no demuestra nada
+      checkSame(`${await readSources(true)}\n${await readSource(args.file)}`, name, original);
+      const inTable = Object.values(map.vtables).some(table => table.class && table.slots.includes(name));
+      if(inTable) checkVirtual(sources, args.symbol || getFunction(map, name).symbol || name);
+      const errors = await compile(args.file);
+      if(errors) throw new Error(`${args.file} does not compile, fix it and call written again:\n${errors}`);
+    }catch(error){
+      const why = String(error.message || error);
+      if(action === 'moved' || !await rebuildRefused(file, name, why, args)) throw error;
+      await rebuildBlocked(file, name, why, found);
+      return {accepted: false, note: `${name} was refused too many times, so it is set aside for the user with its reason. Leave its file as it is and call next now.`, ...rebuildProgress(await rebuildRead(file))};
+    }
     if(action === 'moved') await rebuildMoved(file, name, args);
-    else await rebuildWritten(file, name, {...original, calls: [...original.calls, ...original.taken], file: args.file, symbol: args.symbol || ''});
+    else await rebuildWritten(file, name, {...found, file: args.file, symbol: args.symbol || ''});
   }
 
   if(action === 'verified') await rebuildVerified(file, name);
-  if(action === 'blocked') await rebuildBlocked(file, name, args.why);
+  if(action === 'blocked'){
+    const item = needActive(await rebuildRead(file), name);
+    if(!item.tries) throw new Error(`${name} was never sent. Write it first and call written: if it cannot pass it is set aside by itself.`);
+    const original = await ask(`FUNCTION ${item.address}`);
+    await rebuildBlocked(file, name, args.why, {...original, calls: [...original.calls, ...original.taken]});
+  }
   if(action === 'unblock') await rebuildUnblock(file, name, {library: Boolean(args.library)});
   return rebuildProgress(await rebuildRead(file));
 };

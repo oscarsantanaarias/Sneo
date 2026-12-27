@@ -34,6 +34,10 @@ export const checkTexts = (sources, name, original) => {
   const have = textsOf(sources);
   const missing = (original.strings || []).filter(text => text && !runtimeText.test(text) && !have.has(text));
   if(missing.length) throw new Error(`${name}: these strings of the original are missing or changed in your source. Copy each one exactly, counting the spaces:\n${missing.slice(0, 20).map(text => JSON.stringify(text)).join('\n')}`);
+  // las filas vacias de una tabla tambien cuentan
+  const blank = (original.strings || []).filter(text => !text).length;
+  const written = [...sources.matchAll(/(?<!["\\])""(?!")/g)].length;
+  if(blank > 1 && written < blank) throw new Error(`${name}: the original has ${blank} empty strings "" and your source has ${written}. They are empty rows of a table: write them as "", in their place.`);
 };
 
 const asFloat = (value) => {
@@ -65,10 +69,13 @@ const neededNumbers = ({code, calls}) => {
 // CreateWindowA y CreateWindowExA son la misma llamada
 const apiName = (name) => name.replace(/^_+(imp_+)?/, '').replace(/@\d+$/, '').replace(/(Ex)?[AW]?$/, '');
 
+// las pone el compilador al copiar o vaciar una estructura, al lanzar o al crear: en c++ no siempre se escriben
+const compilerCall = /^_*(imp_+)?(mem(set|cpy|move)|strlen|purecall|CxxThrowException|CxxFrameHandler\d?|ftol\w*|except_handler\w*|\?\?.*|operator (new|delete).*)$/;
+
 export const checkSame = (sources, name, original) => {
   const code = noStrings(sources);
-  const words = new Set([...code.matchAll(/\b[A-Z]\w+/g)].map(match => apiName(match[0])));
-  const calls = [...new Set(original.calls.filter(call => call.import).map(call => call.name))].filter(call => !words.has(apiName(call)));
+  const words = new Set([...code.matchAll(/\b[A-Za-z_]\w+/g)].map(match => apiName(match[0])));
+  const calls = [...new Set(original.calls.filter(call => call.import && !compilerCall.test(call.name)).map(call => call.name))].filter(call => !words.has(apiName(call)));
   if(calls.length) throw new Error(`${name}: the original calls ${calls.join(', ')} and your source never does.`);
 
   const have = [...code.matchAll(/(?<![\w.])(0x[0-9A-Fa-f]+|\d+(?:\.\d*)?(?:e-?\d+)?|\.\d+)/g)].map(match => Number(match[1]));

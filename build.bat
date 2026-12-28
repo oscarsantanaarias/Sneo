@@ -21,7 +21,7 @@ for %%t in (fetchdraft draftbuild repack) do (
 )
 
 echo Building the engine...
-cl /nologo /EHsc /std:c++17 /O2 /arch:AVX2 /W3 /D_CRT_SECURE_NO_WARNINGS /wd4244 /MT master.cpp /Fo:build\ /Fe:build\master.exe || goto failed
+cl /nologo /bigobj /EHsc /std:c++17 /O2 /arch:AVX2 /W3 /D_CRT_SECURE_NO_WARNINGS /wd4244 /MT master.cpp /Fo:build\ /Fe:build\master.exe || goto failed
 cl /nologo /EHsc /std:c++17 /O2 /arch:AVX2 /W3 /D_CRT_SECURE_NO_WARNINGS /wd4244 /MT worker.cpp /Fo:build\ /Fe:build\worker.exe || goto failed
 copy /y build\master.exe master.exe >nul || goto busy
 copy /y build\worker.exe worker.exe >nul || goto busy

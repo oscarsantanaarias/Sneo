@@ -68,7 +68,7 @@ router.get('/pool', async (req, res) => {
 });
 
 router.post('/pool', async (req, res) => {
-  const {slots, context, mainGpu, secondGpu, helperGpu, helperGb, helperFirst, frontLayers, draftLength, draftSure, draftSource, speculate, copyReach, cpuPlan, cpuUse, contextVram, contextRam, contextTopGb, contextIndex, warmShare, holdRam, ramWhole, pinShare, pinGb, vision, visionGpu, temperature, topP, topK, minP, contextBits, keepChats} = req.body ?? {};
+  const {slots, context, mainGpu, secondGpu, helperGpu, helperGb, helperFirst, frontLayers, draftLength, draftSure, draftSource, speculate, copyReach, cpuPlan, cpuUse, contextVram, contextRam, contextTopGb, contextIndex, warmShare, holdRam, ramWhole, pinShare, pinGb, vision, visionGpu, temperature, topP, topK, minP, contextBits, keepChats, saveChats} = req.body ?? {};
 
   if(slots !== undefined && !Array.isArray(slots)){
     return res.status(400).json({message: 'slots must be a list'});
@@ -156,6 +156,10 @@ router.post('/pool', async (req, res) => {
 
   if(Number.isInteger(keepChats) && keepChats >= 0 && keepChats <= 64){
     body.keepChats = keepChats;
+  }
+
+  if(typeof saveChats === 'boolean'){
+    body.saveChats = saveChats;
   }
 
   if(['vram', 'ram'].includes(contextIndex)){

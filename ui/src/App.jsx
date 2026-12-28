@@ -745,7 +745,7 @@ function App(){
   const [pickedFile, setPickedFile] = useState('');
   const [fileBusy, setFileBusy] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
-  const [memoryPlan, setMemoryPlan] = useState({self: '', screen: -1, slots: [], vramTotal: 0, ramTotal: 0, vram: 0, ram: 0, savedVram: 0, savedRam: 0, gpus: [], mainGpu: -1, savedMainGpu: -1, secondGpu: true, savedSecondGpu: true, helperGpu: -1, savedHelperGpu: -1, helperGb: 0, savedHelperGb: 0, helperFirst: false, savedHelperFirst: false, drafts: 3, savedDrafts: 3, draftSure: 0.6, savedDraftSure: 0.6, sampling: {}, savedSampling: {}, contextBits: 16, savedContextBits: 16, keepChats: 4, savedKeepChats: 4, draftSource: 'auto', savedDraftSource: 'auto', copyReach: 8, savedCopyReach: 8, cpuUse: 'full', savedCpuUse: 'full', contextVram: -1, savedContextVram: -1, contextRam: -1, savedContextRam: -1, contextTopGb: 0, savedContextTopGb: 0, contextIndex: 'vram', savedContextIndex: 'vram', holdRam: true, savedHoldRam: true, pinShare: 50, savedPinShare: 50, pinGb: 0, savedPinGb: 0, vision: false, savedVision: false, visionGpu: -1, savedVisionGpu: -1, visionReady: false, visionProblem: ''});
+  const [memoryPlan, setMemoryPlan] = useState({self: '', screen: -1, slots: [], vramTotal: 0, ramTotal: 0, vram: 0, ram: 0, savedVram: 0, savedRam: 0, gpus: [], mainGpu: -1, savedMainGpu: -1, secondGpu: true, savedSecondGpu: true, helperGpu: -1, savedHelperGpu: -1, helperGb: 0, savedHelperGb: 0, helperFirst: false, savedHelperFirst: false, drafts: 3, savedDrafts: 3, draftSure: 0.6, savedDraftSure: 0.6, sampling: {}, savedSampling: {}, contextBits: 16, savedContextBits: 16, keepChats: 4, savedKeepChats: 4, saveChats: true, savedSaveChats: true, draftSource: 'auto', savedDraftSource: 'auto', copyReach: 8, savedCopyReach: 8, cpuUse: 'full', savedCpuUse: 'full', contextVram: -1, savedContextVram: -1, contextRam: -1, savedContextRam: -1, contextTopGb: 0, savedContextTopGb: 0, contextIndex: 'vram', savedContextIndex: 'vram', holdRam: true, savedHoldRam: true, pinShare: 50, savedPinShare: 50, pinGb: 0, savedPinGb: 0, vision: false, savedVision: false, visionGpu: -1, savedVisionGpu: -1, visionReady: false, visionProblem: ''});
   const [recipeBusy, setRecipeBusy] = useState('');
   const [recipePlan, setRecipePlan] = useState(null);
   const [modelDrive, setModelDrive] = useState('');
@@ -1205,6 +1205,7 @@ function App(){
       const sampling = Object.fromEntries(['temperature', 'topP', 'topK', 'minP'].map(name => [name, Number(res[name] ?? -1)]));
       const contextBits = Number(res.contextBits || 16);
       const keepChats = Number(res.keepChats ?? 4);
+      const saveChats = res.saveChats !== false;
       const drafts = res.speculate === false ? 0 : Number(res.draftLength || 3);
       const draftSource = res.draftSource === 'sneo' || res.draftSource === 'model' ? res.draftSource : 'auto';
       const copyReach = Number(res.copyReach ?? 8);
@@ -1221,7 +1222,7 @@ function App(){
       const visionGpu = Number(res.visionGpu ?? -1);
       const maxContext = Number(res.model?.contextLength || 0);
       setModelDrive(String(stats.drive || ''));
-      setMemoryPlan({self: res.self || '', screen: Number(res.selfScreen ?? -1), slots, vramTotal, ramTotal, vram, ram, savedVram: vram, savedRam: ram, gpus, mainGpu, savedMainGpu: mainGpu, secondGpu, savedSecondGpu: secondGpu, helperGpu, savedHelperGpu: helperGpu, helperGb, savedHelperGb: helperGb, helperFirst, savedHelperFirst: helperFirst, drafts, savedDrafts: drafts, draftSure, savedDraftSure: draftSure, sampling, savedSampling: sampling, contextBits, savedContextBits: contextBits, keepChats, savedKeepChats: keepChats, draftSource, savedDraftSource: draftSource, copyReach, savedCopyReach: copyReach, cpuUse, savedCpuUse: cpuUse, contextVram, savedContextVram: contextVram, contextRam, savedContextRam: contextRam, contextTopGb, savedContextTopGb: contextTopGb, contextIndex, savedContextIndex: contextIndex, holdRam, savedHoldRam: holdRam, ramWhole, savedRamWhole: ramWhole, pinShare, savedPinShare: pinShare, pinGb, savedPinGb: pinGb, vision, savedVision: vision, visionGpu, savedVisionGpu: visionGpu, visionReady: res.visionReady === true, visionProblem: String(res.visionProblem || ''), maxContext});
+      setMemoryPlan({self: res.self || '', screen: Number(res.selfScreen ?? -1), slots, vramTotal, ramTotal, vram, ram, savedVram: vram, savedRam: ram, gpus, mainGpu, savedMainGpu: mainGpu, secondGpu, savedSecondGpu: secondGpu, helperGpu, savedHelperGpu: helperGpu, helperGb, savedHelperGb: helperGb, helperFirst, savedHelperFirst: helperFirst, drafts, savedDrafts: drafts, draftSure, savedDraftSure: draftSure, sampling, savedSampling: sampling, contextBits, savedContextBits: contextBits, keepChats, savedKeepChats: keepChats, saveChats, savedSaveChats: saveChats, draftSource, savedDraftSource: draftSource, copyReach, savedCopyReach: copyReach, cpuUse, savedCpuUse: cpuUse, contextVram, savedContextVram: contextVram, contextRam, savedContextRam: contextRam, contextTopGb, savedContextTopGb: contextTopGb, contextIndex, savedContextIndex: contextIndex, holdRam, savedHoldRam: holdRam, ramWhole, savedRamWhole: ramWhole, pinShare, savedPinShare: pinShare, pinGb, savedPinGb: pinGb, vision, savedVision: vision, visionGpu, savedVisionGpu: visionGpu, visionReady: res.visionReady === true, visionProblem: String(res.visionProblem || ''), maxContext});
     } catch(e) {
       setSavedContext(0);
     }
@@ -1258,6 +1259,7 @@ function App(){
     }
     if(memoryPlan.contextBits !== memoryPlan.savedContextBits) body.contextBits = memoryPlan.contextBits;
     if(memoryPlan.keepChats !== memoryPlan.savedKeepChats) body.keepChats = memoryPlan.keepChats;
+    if(memoryPlan.saveChats !== memoryPlan.savedSaveChats) body.saveChats = memoryPlan.saveChats;
     const draftSourceMoved = memoryPlan.draftSource !== memoryPlan.savedDraftSource;
     if(draftSourceMoved){
       body.draftSource = memoryPlan.draftSource;
@@ -1312,7 +1314,7 @@ function App(){
       if(gpusMoved) setMemoryPlan(prev => ({...prev, savedMainGpu: prev.mainGpu, savedSecondGpu: prev.secondGpu, savedHelperGpu: prev.helperGpu, savedHelperGb: prev.helperGb, savedHelperFirst: prev.helperFirst}));
       if(draftsMoved) setMemoryPlan(prev => ({...prev, savedDrafts: prev.drafts}));
       if(sureMoved) setMemoryPlan(prev => ({...prev, savedDraftSure: prev.draftSure}));
-      setMemoryPlan(prev => ({...prev, savedSampling: prev.sampling, savedContextBits: prev.contextBits, savedKeepChats: prev.keepChats}));
+      setMemoryPlan(prev => ({...prev, savedSampling: prev.sampling, savedContextBits: prev.contextBits, savedKeepChats: prev.keepChats, savedSaveChats: prev.saveChats}));
       if(draftSourceMoved) setMemoryPlan(prev => ({...prev, savedDraftSource: prev.draftSource}));
       if(copyMoved) setMemoryPlan(prev => ({...prev, savedCopyReach: prev.copyReach}));
       if(cpuMoved) setMemoryPlan(prev => ({...prev, savedCpuUse: prev.cpuUse}));
@@ -4237,6 +4239,24 @@ function App(){
                       }}
                     />
                     <em className="field-help">{tr('Several chats or agents can take turns without the model reading everything again. 0 turns it off. Saving does not reload the model.')}</em>
+                  </div>
+
+                  <div className="field">
+                    <span className="field-label">{tr('Keep chats when Sneo closes')}</span>
+                    <div className="segmented">
+                      {[[true, 'On'], [false, 'Off']].map(([on, label]) => (
+                        <button
+                          key={label}
+                          type="button"
+                          className={memoryPlan.saveChats === on ? 'active' : ''}
+                          disabled={!memoryPlan.self}
+                          onClick={() => setMemoryPlan(prev => ({...prev, saveChats: on}))}
+                        >
+                          {tr(label)}
+                        </button>
+                      ))}
+                    </div>
+                    <em className="field-help">{tr('What the model already read is saved on the disk, up to 20 GB, and the chat goes on without reading it again. Off deletes what is saved.')}</em>
                   </div>
 
                   <div className="field">

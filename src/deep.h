@@ -975,6 +975,10 @@ inline void GpuModel::deepAidLand(int layer,bool launched){
             unsigned clock=0;
             a.looked=std::chrono::steady_clock::now();
             if(!nv.getClock(helper.card,0,&clock)){
+                if(!a.best){
+                    helperPeak();
+                    a.best=helper.best;
+                }
                 a.best=std::max(a.best,clock);
                 if(clock*10<a.best*9) a.sleepy=a.looked;
             }

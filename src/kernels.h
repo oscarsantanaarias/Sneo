@@ -1139,6 +1139,14 @@ __device__ __forceinline__ void unpackGroup(int type, const u8* block, int g, in
     low = 0.0f;
     high = 0.0f;
 }
+
+// un rato corto de trabajo para la segunda tarjeta: si el driver la ve parada le baja el reloj
+extern "C" __global__ void stayAwake(unsigned long long nanos) {
+    unsigned long long begin, now;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(begin));
+    do asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    while(now - begin < nanos);
+}
 )";
 
 inline bool launchRows(KernelModule& module, int type, uint64_t weights, uint64_t rowBytes, uint64_t input, uint64_t output, int rows, int cols, GridTables& tables) {

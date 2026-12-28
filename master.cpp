@@ -9,6 +9,7 @@
 #include "src/serve.h"
 #include "src/messages.h"
 #include "src/embed.h"
+#include "src/chatdisk.h"
 #include <iostream>
 #include <sstream>
 #include <fstream>
@@ -129,6 +130,8 @@ struct Engine {
     double draftSure = 0.6;
     // cuantas charlas quedan en la ram ademas de la que esta en la tarjeta
     int keepChats = 4;
+    // y si al cerrar pasan al disco para seguir otro dia sin leer todo otra vez
+    bool saveChats = true;
     // con -1 vale lo que pide el modelo
     Sampling sampling{-1, -1, -1, -1};
     std::string running = "off";
@@ -169,6 +172,8 @@ std::string splitApplied;
 std::vector<int> boundary;
 std::vector<int> turnBoundary;
 std::list<GpuModel::Shelf> shelves;
+std::string chatKey;
+std::vector<std::string> openedChats;
 std::unique_ptr<Tokenizer> words;
 std::mutex thinking;
 std::atomic<int> brainState{0};
@@ -540,7 +545,85 @@ void restartEngine(const std::string& path) {
     ExitProcess(0);
 }
 
+std::string chatFolder() {
+    return (fs::path(runtimeFolder()).parent_path() / "chats").string();
+}
+
+// un chat solo vale para el mismo modelo, los mismos ajustes de contexto y borrador y el mismo motor
+std::string chatKeyOf(const std::string& path) {
+    std::error_code e;
+    char self[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, self, MAX_PATH);
+    std::ostringstream key;
+    for(const std::string& file : {path, std::string(self)}){
+        key << fs::path(file).filename().string() << "|" << fs::file_size(file, e) << "|" << fs::last_write_time(file, e).time_since_epoch().count() << "|";
+    }
+    key << brain.gpu->contextLimit << "|" << brain.contextBits << "|" << brain.contextIndexRam << "|" << brain.wantDraft << "|" << brain.draftSource;
+    return key.str();
+}
+
+std::string chatKeyNow() {
+    return chatKey + (brain.gpu && brain.gpu->steerSent ? "|steer" : "");
+}
+
+// apunta los chats del disco que son de este modelo, su memoria se lee cuando alguno vuelve
+void findChats() {
+    if(!engine.saveChats || !engine.keepChats || chatKey.empty() || !brain.gpu || !brain.gpu->canShelve()) return;
+    size_t count = 0;
+    for(auto& path : ChatDisk::list(chatFolder())){
+        GpuModel::Shelf chat;
+        if(!ChatDisk::read(path.string(), chatKeyNow(), chat, false)) continue;
+        shelves.push_back(std::move(chat));
+        count++;
+    }
+    if(count) std::cout << count << " chats saved on the disk can go on without reading them again" << std::endl;
+}
+
+bool worthKeeping(const std::vector<int>& held) {
+    // las fotos ocupan un lugar que otra foto puede pisar, esas charlas no se guardan
+    return held.size() >= 512 && *std::min_element(held.begin(), held.end()) >= 0;
+}
+
+bool ramFor(uint64_t bytes, uint64_t spare) {
+    MEMORYSTATUSEX memory = {};
+    memory.dwLength = sizeof(memory);
+    GlobalMemoryStatusEx(&memory);
+    return memory.ullAvailPhys > bytes + spare;
+}
+
+void saveChats() {
+    if(!engine.saveChats || !engine.keepChats || chatKey.empty() || !brain.gpu || brain.gpuLost || !brain.gpu->canShelve()) return;
+    uint64_t began = nowMs(), bytes = 0;
+    int count = 0;
+    auto put = [&](GpuModel::Shelf& chat){
+        if(!ChatDisk::write(chatFolder(), chatKeyNow(), chat)){
+            std::cout << "a chat of " << chat.tokens.size() << " tokens could not be saved on the disk" << std::endl;
+            return;
+        }
+        openedChats.erase(std::remove(openedChats.begin(), openedChats.end(), chat.file), openedChats.end());
+        bytes += chat.size;
+        count++;
+        chat.room.reset();
+    };
+    // el mas viejo primero, asi el ultimo queda como el mas nuevo
+    for(auto chat = shelves.rbegin(); chat != shelves.rend(); chat++) if(chat->room) put(*chat);
+    GpuModel::Shelf last;
+    if(worthKeeping(brain.tokens()) && brain.gpu->openShelf(last, !boundary.empty(), !turnBoundary.empty()) && ramFor(last.size, 1ULL << 30) && brain.gpu->fillShelf(last)){
+        last.first = boundary;
+        last.turn = turnBoundary;
+        put(last);
+    }
+    if(!count) return;
+    // los que se abrieron ya tienen su version nueva
+    std::error_code e;
+    for(const std::string& path : openedChats) fs::remove(path, e);
+    std::cout << count << " chats saved on the disk (" << (bytes >> 20) << " MB) in " << nowMs() - began << " ms" << std::endl;
+}
+
 void releaseBrain() {
+    saveChats();
+    openedChats.clear();
+    chatKey.clear();
     brain.cpu.reset();
     brain.gpu.reset();
     brain.kind = "off";
@@ -716,6 +799,10 @@ void loadBrain(std::string path, uint64_t ticket) {
     }
     brainState = 2;
     if(brain.gpu) brain.gpu->loadSteer((fs::path(modelsHome()) / "vectors").string());
+    if(brain.gpu){
+        chatKey = chatKeyOf(path);
+        findChats();
+    }
     std::cout << "generation ready on the " << brain.kind << " in " << (nowMs() - start) / 1000.0 << " s, ram budget " << (double)brain.ramBudget / gib << " GB" << std::endl;
     if(!brain.gpuProblem.empty() && !brain.gpu) std::cout << "gpu load failed, running on the cpu instead: " << brain.gpuProblem << std::endl;
     if(!brain.gpuProblem.empty() && brain.gpu) std::cout << "gpu: " << brain.gpuProblem << std::endl;
@@ -819,13 +906,14 @@ void readSampling(const Json& from) {
     engine.sampling.topP = take("topP", engine.sampling.topP, 1);
     engine.sampling.topK = (int)take("topK", engine.sampling.topK, 1000);
     engine.sampling.minP = take("minP", engine.sampling.minP, 1);
+    if(from.has("saveChats")) engine.saveChats = from["saveChats"].truthy(true);
     if(from.has("keepChats")) engine.keepChats = std::max(0, std::min(64, (int)from["keepChats"].num(4)));
 }
 
 std::string samplingJson() {
     const Sampling& s = engine.sampling;
     std::ostringstream out;
-    out << ",\"temperature\":" << s.temperature << ",\"topP\":" << s.topP << ",\"topK\":" << s.topK << ",\"minP\":" << s.minP << ",\"keepChats\":" << engine.keepChats << ",\"contextBits\":" << engine.contextBits;
+    out << ",\"temperature\":" << s.temperature << ",\"topP\":" << s.topP << ",\"topK\":" << s.topK << ",\"minP\":" << s.minP << ",\"keepChats\":" << engine.keepChats << ",\"saveChats\":" << (engine.saveChats ? "true" : "false") << ",\"contextBits\":" << engine.contextBits;
     return out.str();
 }
 
@@ -2087,31 +2175,34 @@ void swapChats(const std::vector<int>& ids) {
     std::list<GpuModel::Shelf> taken;
     if(pick != shelves.end()) taken.splice(taken.begin(), shelves, pick);
 
-    // las fotos ocupan un lugar que otra foto puede pisar, esas charlas no se guardan
-    bool worth = held.size() >= 512 && *std::min_element(held.begin(), held.end()) >= 0;
     GpuModel::Shelf left;
-    if(worth && brain.gpu->openShelf(left, !boundary.empty(), !turnBoundary.empty())){
-        auto fits = [&]{
-            MEMORYSTATUSEX memory = {};
-            memory.dwLength = sizeof(memory);
-            GlobalMemoryStatusEx(&memory);
-            return memory.ullAvailPhys > left.size + (6ULL << 30);
-        };
-        while(!shelves.empty() && (shelves.size() >= keep || !fits())) shelves.pop_back();
+    if(worthKeeping(held) && brain.gpu->openShelf(left, !boundary.empty(), !turnBoundary.empty())){
+        auto fits = [&]{ return ramFor(left.size, 6ULL << 30); };
+        auto inRam = [](const GpuModel::Shelf& s){ return s.room != nullptr; };
+        while(true){
+            size_t count = std::count_if(shelves.begin(), shelves.end(), inRam);
+            if(!count || (count < keep && fits())) break;
+            shelves.erase(std::prev(std::find_if(shelves.rbegin(), shelves.rend(), inRam).base()));
+        }
         if(fits() && brain.gpu->fillShelf(left)){
             left.first = boundary;
             left.turn = turnBoundary;
-            std::cout << "chat of " << left.tokens.size() << " tokens kept in ram (" << (left.size >> 20) << " MB, " << (nowMicros() - began) / 1000 << " ms), " << shelves.size() + 1 << " kept" << std::endl;
+            std::cout << "chat of " << left.tokens.size() << " tokens kept in ram (" << (left.size >> 20) << " MB, " << (nowMicros() - began) / 1000 << " ms), " << std::count_if(shelves.begin(), shelves.end(), inRam) + 1 << " kept" << std::endl;
             shelves.push_front(std::move(left));
         }
     }
     if(taken.empty()) return;
     began = nowMicros();
     GpuModel::Shelf& back = taken.front();
+    bool fromDisk = !back.room;
+    if(fromDisk){
+        openedChats.push_back(back.file);
+        if(!ramFor(back.size, 1ULL << 30) || !ChatDisk::read(back.file, chatKeyNow(), back, true)) back.room.reset();
+    }
     if(brain.gpu->takeShelf(back)){
         boundary = back.first;
         turnBoundary = back.turn;
-        std::cout << "chat of " << back.tokens.size() << " tokens back on the card in " << (nowMicros() - began) / 1000 << " ms" << std::endl;
+        std::cout << "chat of " << back.tokens.size() << " tokens back on the card" << (fromDisk ? " from the disk" : "") << " in " << (nowMicros() - began) / 1000 << " ms" << std::endl;
         return;
     }
     std::cout << "a kept chat could not come back, it is read again" << std::endl;
@@ -2727,6 +2818,7 @@ void generateLocal(SOCKET client, const Json& body, bool messagesApi = false) {
         shelves.clear();
         boundary.clear();
         turnBoundary.clear();
+        findChats();
     }
     if(brain.gpu) brain.gpu->shortlist = request.shortlist;
     GenerateResult result = runGenerate(client, request, hooks);
@@ -2942,6 +3034,11 @@ void handleClient(SOCKET client) {
             // no recarga el modelo: los hilos leen el valor en la siguiente espera
             if(body.has("cpuUse")) useCpu(body["cpuUse"].str("full"));
             readSampling(body);
+            // apagarlo borra lo guardado
+            if(!engine.saveChats){
+                openedChats.clear();
+                ChatDisk::clear(chatFolder());
+            }
             int pickedGpu = body.has("mainGpu") ? (int)body["mainGpu"].num(-1) : engine.mainGpu;
             if(pickedGpu < -1 || pickedGpu >= (int)engine.gpus.size()) pickedGpu = -1;
             bool helping = body.has("secondGpu") ? body["secondGpu"].truthy(true) : engine.secondGpu;

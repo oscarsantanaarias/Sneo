@@ -18,6 +18,7 @@ data/sandboxes/
 .codex/
 build/
 cache/
+chats/
 pool.json
 pool.second.json
 pool_key.txt

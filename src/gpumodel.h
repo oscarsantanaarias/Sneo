@@ -8180,7 +8180,25 @@ struct GpuModel {
         std::unique_ptr<uint8_t[]> room;
         uint64_t size = 0;
         std::vector<int> cell, token, place;
+        // para volver desde el disco: cuanto pesa cada marca, la forma de las piezas y el archivo
+        uint64_t markBytes[4] = {}, shape = 0;
+        std::string file;
     };
+
+    std::vector<std::vector<uint8_t>>* keptMarks() {
+        return lfm ? &lfmBuffers.saved : ink ? &inkBuffers.saved : glm ? &glmBuffers.saved : nullptr;
+    }
+
+    // con el modelo recien cargado todavia no hay donde poner las marcas de un chat
+    bool roomForMarks(const Shelf& s) {
+        for(int slot : {0, 2}){
+            if(!s.marks[slot]) continue;
+            if(nemo ? !nemoRoom(slot) : deep ? !deepRoom(slot) : !muse && !gemma && !keptMarks() && !snapshotRoom(slot)) return false;
+            if(auto* kept = keptMarks()) (*kept)[slot].resize((size_t)s.markBytes[slot]);
+            if(gemma) gemmaBuffers.saved[slot] = true;
+        }
+        return true;
+    }
 
     bool canShelve() {
         if(!ready || remote || firstLayer != 0) return false;
@@ -8287,6 +8305,12 @@ struct GpuModel {
         return size;
     }
 
+    uint64_t shelfShape(const Shelf& s) {
+        uint64_t sum = 0xCBF29CE484222325ULL;
+        shelfParts(s, [&](uint64_t, uint64_t bytes, void*) { sum = (sum ^ bytes) * 0x100000001B3ULL; });
+        return sum;
+    }
+
     bool moveShelf(Shelf& s, bool keep) {
         uint64_t at = 0;
         bool ok = true;
@@ -8318,6 +8342,8 @@ struct GpuModel {
         s.token = flash.token;
         s.place = flash.place;
         s.size = shelfSize(s);
+        s.shape = shelfShape(s);
+        if(auto* kept = keptMarks()) for(int slot : {0, 2}) if(s.marks[slot]) s.markBytes[slot] = (*kept)[slot].size();
         return true;
     }
 
@@ -8327,15 +8353,14 @@ struct GpuModel {
     }
 
     bool takeShelf(Shelf& s) {
-        if(!canShelve() || !useCuda()) return false;
-        if(waitStream() != 0) return false;
+        if(!s.room || !canShelve() || !useCuda()) return false;
+        if(waitStream() != 0 || !roomForMarks(s)) return false;
         if(!muse && !gemma && !glm && !ink && !nemo && !deep && !lfm){
             settleTail();
             flash.pending = 0;
             if(!reachContext((int)s.tokens.size())) return false;
-            for(int slot : {0, 2}) if(s.marks[slot] && !snapshots[slot] && !hostSnapshots[slot]) return false;
         }
-        if(shelfSize(s) != s.size || !moveShelf(s, false)) return false;
+        if(shelfSize(s) != s.size || shelfShape(s) != s.shape || !moveShelf(s, false)) return false;
         aside.cells = 0;
         feedWaiting = false;
         draftPendingAt = -1;

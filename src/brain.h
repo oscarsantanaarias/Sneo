@@ -125,7 +125,7 @@ struct Brain {
         bool wantGpu = mode == "gpu" || (mode != "cpu" && useCuda());
         std::string arch;
         gpuLost = false;
-        bool museDraft = true;
+        bool museDraft = true, tight = false;
         for(int attempt = 0; wantGpu && attempt < 2; attempt++){
             int alive = cudaLink().ready ? checkContext() : 0;
             if(alive != 0 && !reviveContext()){
@@ -235,6 +235,12 @@ struct Brain {
             if(context > 0) next->contextLimit = context;
             if(!heat.empty()) next->heatPath = heat;
             next->heatSave = (std::filesystem::path(runtimeFolder()).parent_path() / "profiles" / (std::filesystem::path(path).stem().string() + ".heat")).string();
+            if(tight){
+                next->tight = true;
+                next->draftPath.clear();
+                next->draftSpare.clear();
+                next->draftBlock.clear();
+            }
             if(next->load(path, threads)){
                 gpu = std::move(next);
                 kind = "gpu";
@@ -249,6 +255,15 @@ struct Brain {
                 museDraft = false;
                 attempt--;
                 std::cout << "loading Muse again without its draft" << std::endl;
+                next.reset();
+                continue;
+            }
+            // flash next en una tarjeta de 8 gb: sin borrador y con lugares chicos entra, y los expertos que sobran van en la ram
+            if(!tight && arch == "qwen4exp" && !next->pinLost && !stopLoading && problem.find("out of video memory") != std::string::npos){
+                tight = true;
+                gpuProblem.clear();
+                attempt--;
+                std::cout << "loading again for a small card: without the draft, the experts that do not fit stay in ram" << std::endl;
                 next.reset();
                 continue;
             }

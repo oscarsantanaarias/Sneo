@@ -615,6 +615,7 @@ struct GpuModel {
     bool fewMma = true;
     int fewMmaFrom = 6;
     bool legacy = false;
+    bool tight = false;
     bool residual = true;
     bool batchFine = false;
     bool legacyWide = true;
@@ -1573,6 +1574,15 @@ struct GpuModel {
             wideTiles = false;
             batchFine = false;
             directRows = false;
+        }
+        // la tarjeta no pudo con los lugares de siempre: el prompt va en pedazos mas chicos y el contexto empieza corto
+        if(tight){
+            chunk = 256;
+            superLimit = 1024;
+            batchRows = 2560;
+            stageSlots = 16;
+            stageSides = 2;
+            kvStart = 8192;
         }
         if(!draftBlock.empty() && !legacy){
             relayLimit = std::max(relayLimit, 8);

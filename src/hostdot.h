@@ -648,7 +648,7 @@ inline void quickDots(const uint8_t* row, int cols, const HostPacked& in, size_t
         #undef EVENS
         auto add = [&](int g, __m256i w){
             for(int t = 0; t < COUNT; t++){
-                __m256i dot = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w, _mm256_loadu_si256((const __m256i*)(x[t] + 64 * g)));
+                __m256i dot = byteDots<true>(w, _mm256_loadu_si256((const __m256i*)(x[t] + 64 * g)));
                 acc[t][g % LANES] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), _mm256_broadcast_ss(&factor[t][g]), acc[t][g % LANES]);
             }
         };

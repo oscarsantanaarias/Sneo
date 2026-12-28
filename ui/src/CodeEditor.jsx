@@ -410,7 +410,7 @@ export default function CodeEditor({apiUrl, project, files, request, refreshKey,
   return (
     <section className="editor-panel code-studio" aria-label={active || tr('Editor')}>
       <div className="editor-tabs studio-tabs">
-        <div className="studio-tab-strip">
+        <div className="studio-tab-strip" onWheel={(e) => { e.currentTarget.scrollLeft += e.deltaY; }}>
           {tabs.map(path => (
             <div
               key={path}
@@ -441,13 +441,15 @@ export default function CodeEditor({apiUrl, project, files, request, refreshKey,
         </div>
         <span className="editor-spacer"></span>
         {entry && /\.html?$/i.test(active) && (
-          <button type="button" className={view === 'preview' ? 'active-mini' : ''} onClick={() => switchView(view === 'preview' ? 'code' : 'preview')}>
-            {view === 'preview' ? tr('Code') : tr('Preview')}
+          <button type="button" className={view === 'preview' ? 'studio-action active-mini' : 'studio-action'} title={view === 'preview' ? tr('Code') : tr('Preview')} onClick={() => switchView(view === 'preview' ? 'code' : 'preview')}>
+            <i className={view === 'preview' ? 'fa-solid fa-code' : 'fa-solid fa-eye'}></i>
+            <span>{view === 'preview' ? tr('Code') : tr('Preview')}</span>
           </button>
         )}
         {entry && entry.before !== null && (
-          <button type="button" className={view === 'changes' ? 'active-mini' : ''} onClick={() => switchView(view === 'changes' ? 'code' : 'changes')}>
-            {view === 'changes' ? tr('Edit file') : tr('Show changes')}
+          <button type="button" className={view === 'changes' ? 'studio-action active-mini' : 'studio-action'} title={view === 'changes' ? tr('Edit file') : tr('Show changes')} onClick={() => switchView(view === 'changes' ? 'code' : 'changes')}>
+            <i className={view === 'changes' ? 'fa-solid fa-pen' : 'fa-solid fa-code-compare'}></i>
+            <span>{view === 'changes' ? tr('Edit file') : tr('Show changes')}</span>
           </button>
         )}
         <button type="button" className="icon-btn" title={tr('Go to file (Ctrl+P)')} onClick={() => commands.current.files()}>
@@ -462,7 +464,10 @@ export default function CodeEditor({apiUrl, project, files, request, refreshKey,
         <button type="button" className="icon-btn" title={maximized ? tr('Restore') : tr('Maximize')} onClick={onMaximize}>
           <i className={maximized ? 'fa-solid fa-down-left-and-up-right-to-center' : 'fa-solid fa-up-right-and-down-left-from-center'}></i>
         </button>
-        <button type="button" onClick={() => save()} disabled={!changed[active]}>{tr('Save')}</button>
+        <button type="button" className="studio-action" title={tr('Save')} onClick={() => save()} disabled={!changed[active]}>
+          <i className="fa-solid fa-floppy-disk"></i>
+          <span>{tr('Save')}</span>
+        </button>
         <button
           type="button"
           className="icon-btn"

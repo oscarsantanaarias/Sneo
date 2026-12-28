@@ -81,7 +81,8 @@ const needActive = (map, name) => {
 export const rebuildRead = (file) => readJson(file, emptyMap());
 
 // roots puede crecer despues con callbacks, hilos y tablas virtuales; skip son prefijos de librerias que pone el usuario
-export const rebuildStart = (file, roots, skip = []) => change(file, (map) => {
+export const rebuildStart = (file, roots, skip = [], bits = 32) => change(file, (map) => {
+  map.bits = bits;
   map.skip = [...new Set([...map.skip, ...skip.filter(Boolean)])];
 
   for(const root of roots){
@@ -260,12 +261,12 @@ export const runRebuild = async (file, args, {ask, readSource, readSources, save
 
   if(action === 'start'){
     const program = await ask('START');
-    if(program.bits !== 32) throw new Error('Only 32-bit programs for now.');
+    if(program.bits !== 32 && program.bits !== 64) throw new Error('Only 32-bit and 64-bit programs are supported.');
     const signatures = await ask('LIBS');
     const roots = args.address ? [await ask(`FUNCTION ${args.address}`)] : program.main;
     if(!roots.length) throw new Error('IDA does not know where main is. Ask the user for its address and pass it in address.');
-    await rebuildStart(file, roots.map(({name: root, address}) => ({name: root, address})), args.skip || []);
-    return {program: program.file, guessedMain: !args.address && program.guessed, libraryFunctions: signatures.library, functions: signatures.functions, ...rebuildProgress(await rebuildRead(file))};
+    await rebuildStart(file, roots.map(({name: root, address}) => ({name: root, address})), args.skip || [], program.bits);
+    return {program: program.file, bits: program.bits, guessedMain: !args.address && program.guessed, libraryFunctions: signatures.library, functions: signatures.functions, ...rebuildProgress(await rebuildRead(file))};
   }
 
   if(action === 'next'){
@@ -298,7 +299,7 @@ export const runRebuild = async (file, args, {ask, readSource, readSources, save
       checkSame(`${await readSources(true)}\n${await readSource(args.file)}`, name, original);
       const inTable = Object.values(map.vtables).some(table => table.class && table.slots.includes(name));
       if(inTable) checkVirtual(sources, args.symbol || getFunction(map, name).symbol || name);
-      const errors = await compile(args.file);
+      const errors = await compile(args.file, map.bits || 32);
       if(errors) throw new Error(`${args.file} does not compile, fix it and call written again:\n${errors}`);
     }catch(error){
       const why = String(error.message || error);

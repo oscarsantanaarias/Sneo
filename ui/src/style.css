@@ -59,13 +59,18 @@ button:disabled {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--bg-3);
-  border: 2px solid var(--bg-1);
+  background: rgba(255, 255, 255, 0.14);
+  background-clip: padding-box;
+  border: 3px solid transparent;
   border-radius: 8px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #3a3a43;
+  background-color: rgba(255, 255, 255, 0.28);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 .app-shell {
@@ -4927,6 +4932,8 @@ textarea:focus {
 
 .code-studio {
   grid-template-rows: 42px minmax(0, 1fr) 24px;
+  grid-template-columns: minmax(0, 1fr);
+  container-type: inline-size;
 }
 
 .studio-tabs {
@@ -4942,10 +4949,50 @@ textarea:focus {
   min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
-  scrollbar-width: thin;
+}
+
+.studio-tab-strip::-webkit-scrollbar {
+  height: 3px;
+}
+
+.studio-tab-strip::-webkit-scrollbar-thumb {
+  background: transparent;
+  border: 0;
+}
+
+.studio-tab-strip:hover::-webkit-scrollbar-thumb {
+  background: var(--accent-line);
+}
+
+.studio-tabs > button {
+  flex: none;
+  white-space: nowrap;
+}
+
+.studio-action i {
+  display: none;
+}
+
+@container (max-width: 680px) {
+  .studio-tabs {
+    gap: 2px;
+  }
+
+  .editor-tabs .studio-action {
+    padding: 5px 8px;
+  }
+
+  .studio-action i {
+    display: inline;
+  }
+
+  .studio-action span {
+    display: none;
+  }
 }
 
 .studio-tab {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -5368,7 +5415,6 @@ textarea:focus {
   padding-right: 4px;
   white-space: pre-wrap;
   word-break: break-word;
-  scrollbar-width: thin;
 }
 
 .subagent-steer {

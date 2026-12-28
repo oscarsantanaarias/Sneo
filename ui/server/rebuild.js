@@ -296,7 +296,7 @@ export const runRebuild = async (file, args, {ask, readSource, readSources, save
       const sources = await readSources();
       checkTexts(sources, name, original);
       // aqui solo su archivo y los .h: el mismo numero en otro archivo no demuestra nada
-      checkSame(`${await readSources(true)}\n${await readSource(args.file)}`, name, original);
+      checkSame(`${await readSources(true)}\n${await readSource(args.file)}`, name, original, map);
       const inTable = Object.values(map.vtables).some(table => table.class && table.slots.includes(name));
       if(inTable) checkVirtual(sources, args.symbol || getFunction(map, name).symbol || name);
       const errors = await compile(args.file, map.bits || 32);

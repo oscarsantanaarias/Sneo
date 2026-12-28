@@ -72,7 +72,7 @@ const apiName = (name) => name.replace(/^_+(imp_+)?/, '').replace(/@\d+$/, '').r
 // las pone el compilador al copiar o vaciar una estructura, al lanzar o al crear: en c++ no siempre se escriben
 const compilerCall = /^_*(imp_+)?(mem(set|cpy|move)|strlen|purecall|CxxThrowException|CxxFrameHandler\d?|ftol\w*|except_handler\w*|\?\?.*|operator (new|delete).*)$/;
 
-export const checkSame = (sources, name, original) => {
+export const checkSame = (sources, name, original, map = null) => {
   const code = noStrings(sources);
   const words = new Set([...code.matchAll(/\b[A-Za-z_]\w+/g)].map(match => apiName(match[0])));
   const calls = [...new Set(original.calls.filter(call => call.import && !compilerCall.test(call.name)).map(call => call.name))].filter(call => !words.has(apiName(call)));
@@ -81,6 +81,42 @@ export const checkSame = (sources, name, original) => {
   const have = [...code.matchAll(/(?<![\w.])(0x[0-9A-Fa-f]+|\d+(?:\.\d*)?(?:e-?\d+)?|\.\d+)/g)].map(match => Number(match[1]));
   const lost = neededNumbers(original).filter(value => !have.some(mine => Math.abs(mine - value) <= value * 1e-6));
   if(lost.length) throw new Error(`${name}: these numbers of the original are not in your source: ${lost.join(', ')}. The notes in the pseudo-C give the real value of each one.`);
+
+  const origCode = original.code || '';
+  if(!origCode) return;
+
+  // 1. Raw pointer-arithmetic arguments (e.g. sub_1455DD794(a2, a3, a1 + 16)) must pass '&' in C++
+  const origNoDerefs = origCode.replace(/\*\(\s*_(?:BYTE|WORD|DWORD|QWORD)\s*\*\)\s*\(\s*a\d+\s*\+\s*(?:0x[0-9A-Fa-f]+|\d+)\s*\)/g, '__DEREF__');
+  const fnBody = findBody(code, (map && map.functions && map.functions[name] && map.functions[name].symbol) || name) || code;
+  for(const match of origNoDerefs.matchAll(/\b(sub_[0-9A-Fa-f]+)\s*\(([^;\r\n]*\ba\d+\s*\+\s*(?:0x[0-9A-Fa-f]+|\d+)[^;\r\n]*)\)/g)){
+    const callee = match[1];
+    const argsRaw = match[2];
+    const calleeSym = (map && map.functions && map.functions[callee] && map.functions[callee].symbol) || callee;
+    const callMatch = new RegExp(`\\b${calleeSym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(([^;]*?)\\)`).exec(fnBody);
+    if(callMatch && !callMatch[1].includes('&')){
+      throw new Error(`${name}: the original passes a pointer (${argsRaw}) to ${callee}, but your source calls ${calleeSym}(${callMatch[1].trim()}) without '&'. Pass the address, not the value.`);
+    }
+  }
+
+  // 2. Vtable byte-offset slot check (e.g. + 96LL -> vtable[12])
+  for(const match of origCode.matchAll(/\*\(\s*_QWORD\s*\*\)\s*\w+(?:\[\d+\])?\s*\+\s*(\d+)LL/g)){
+    const byteOff = Number(match[1]);
+    if(byteOff % 8 === 0){
+      const slot = byteOff / 8;
+      if(!new RegExp(`vtable\\s*\\[\\s*${slot}\\s*\\]`).test(fnBody)){
+        throw new Error(`${name}: the original calls vtable byte offset +${byteOff} (slot ${slot}), not found as vtable[${slot}] in your source.`);
+      }
+    }
+  }
+
+  // 3. Signed LOBYTE constant sign-extension check (e.g. LOBYTE(a2) = -120 -> 0x88, not static_cast<uint64_t>(-120))
+  for(const match of origCode.matchAll(/LOBYTE\s*\([^)]+\)\s*=\s*(-\d+)/g)){
+    const negVal = Number(match[1]);
+    const hex = `0x${(negVal & 0xFF).toString(16).toUpperCase().padStart(2, '0')}`;
+    if(new RegExp(`static_cast<\\s*(?:std::)?uint64_t\\s*>\\(\\s*${negVal}\\s*\\)`).test(fnBody)){
+      throw new Error(`${name}: the original sets LOBYTE = ${negVal} (${hex}), but your source uses static_cast<std::uint64_t>(${negVal}) which sign-extends all upper bits. Use uint8_t / ${hex}.`);
+    }
+  }
 };
 
 // lo que ocupa una casilla de una vtable se llama desde fuera por ella, suelto no lo llamaria nadie

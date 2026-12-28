@@ -8193,24 +8193,25 @@ struct GpuModel {
     bool roomForMarks(const Shelf& s) {
         for(int slot : {0, 2}){
             if(!s.marks[slot]) continue;
-            if(nemo ? !nemoRoom(slot) : deep ? !deepRoom(slot) : !muse && !gemma && !keptMarks() && !snapshotRoom(slot)) return false;
+            if(nemo ? !nemoRoom(slot) : deep ? !deepRoom(slot) : !muse && !gemma && !hy4 && !keptMarks() && !snapshotRoom(slot)) return false;
             if(auto* kept = keptMarks()) (*kept)[slot].resize((size_t)s.markBytes[slot]);
             if(gemma) gemmaBuffers.saved[slot] = true;
+            if(hy4) hyBuffers.saved[slot] = true;
         }
         return true;
     }
 
     bool canShelve() {
         if(!ready || remote || firstLayer != 0) return false;
-        if(muse || gemma || glm || ink || nemo || deep || lfm) return true;
-        return !hy4 && !stretches.empty() && !spilled();
+        if(muse || gemma || glm || ink || nemo || deep || lfm || hy4) return true;
+        return !stretches.empty() && !spilled();
     }
 
     using ShelfEach = std::function<void(uint64_t device, uint64_t bytes, void* spare)>;
     void nemoParts(const Shelf& s, const ShelfEach& each);
     void deepParts(const Shelf& s, const ShelfEach& each);
 
-    // gemma, glm, inkling y lfm: cada una con su forma de guardar el contexto
+    // gemma, glm, hy4, inkling y lfm: cada una con su forma de guardar el contexto
     void otherParts(const Shelf& s, const ShelfEach& each) {
         uint64_t cells = s.tokens.size();
         if(gemma){
@@ -8227,6 +8228,16 @@ struct GpuModel {
         }
         if(deep){
             deepParts(s, each);
+            return;
+        }
+        // las capas de ventana dan vueltas: hasta donde se escribio cuenta aunque despues se volviera atras
+        if(hy4){
+            for(const HyLayer& L : hyLayers){
+                each(L.cache, std::min<uint64_t>(L.sliding ? std::max<uint64_t>(cells, s.top) : cells, L.slots) * 576 * 2, nullptr);
+                if(!L.indexed) continue;
+                each(L.idxKeys, (uint64_t)hyShape.idxRing * 128 * 4, nullptr);
+                each(L.idxPools, std::min<uint64_t>(cells / 4 + 1, hyShape.idxGroups) * 128 * 4, nullptr);
+            }
             return;
         }
         std::vector<std::vector<uint8_t>>* kept = nullptr;
@@ -8270,7 +8281,7 @@ struct GpuModel {
     }
 
     void shelfParts(const Shelf& s, const ShelfEach& each) {
-        if(gemma || glm || ink || nemo || deep || lfm){
+        if(gemma || glm || hy4 || ink || nemo || deep || lfm){
             otherParts(s, each);
             return;
         }
@@ -8327,14 +8338,14 @@ struct GpuModel {
     // llena todo menos la memoria, asi se sabe cuanto va a pesar antes de pedirla
     bool openShelf(Shelf& s, bool first, bool turn) {
         if(!canShelve() || !useCuda()) return false;
-        bool main = !muse && !gemma && !glm && !ink && !nemo && !deep && !lfm;
+        bool main = !muse && !gemma && !glm && !hy4 && !ink && !nemo && !deep && !lfm;
         if(main){
             settleTail();
             flashFlush();
         }
         if(waitStream() != 0) return false;
         s.tokens = tokens;
-        s.top = muse ? std::max(museTop, tokens.size() + 32) : gemma ? (size_t)(gemmaBuffers.ringTop + 1) : 0;
+        s.top = muse ? std::max(museTop, tokens.size() + 32) : gemma ? (size_t)(gemmaBuffers.ringTop + 1) : hy4 ? (size_t)(hyBuffers.ringTop + 1) : 0;
         s.marks[0] = first ? savedTokens[0] : 0;
         s.marks[2] = turn ? savedTokens[2] : 0;
         if(main || nemo || deep) for(int slot : {0, 2}) if(s.marks[slot] && !snapshots[slot] && !hostSnapshots[slot]) return false;
@@ -8355,7 +8366,7 @@ struct GpuModel {
     bool takeShelf(Shelf& s) {
         if(!s.room || !canShelve() || !useCuda()) return false;
         if(waitStream() != 0 || !roomForMarks(s)) return false;
-        if(!muse && !gemma && !glm && !ink && !nemo && !deep && !lfm){
+        if(!muse && !gemma && !glm && !hy4 && !ink && !nemo && !deep && !lfm){
             settleTail();
             flash.pending = 0;
             if(!reachContext((int)s.tokens.size())) return false;
@@ -8370,6 +8381,13 @@ struct GpuModel {
         if(gemma){
             gemmaBuffers.ringTop = (int)s.top - 1;
             gemmaDraft.pendingAt = -1;
+        }
+        // el borrador empieza de nuevo con lo que deje la proxima pasada
+        if(hy4){
+            hyBuffers.ringTop = (int)s.top - 1;
+            hyDraft.from = 0;
+            hyDraft.at = -1;
+            for(HyLayer& L : hyLayers) L.idxSnapRows = 0;
         }
         for(int slot : {0, 2}){
             if(lfm && !lfmBuffers.savedTokens.empty()) lfmBuffers.savedTokens[slot] = s.marks[slot];

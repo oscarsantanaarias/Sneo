@@ -899,54 +899,79 @@ def _indirect(ea, insn, begin):
                 if back.get_canon_mnem() == "mov":
                     off = _slot_of(back.ops[1])
                 break
-    if off is not None and off % 4 == 0 and off < 0x4000:
-        out["slot"] = off // 4
+    ptr = 8 if ida_ida.inf_get_app_bitness() == 64 else 4
+    if off is not None and off % ptr == 0 and off < 0x4000:
+        out["slot"] = off // ptr
     return out
+
+def _ptr_size():
+    return 8 if ida_ida.inf_get_app_bitness() == 64 else 4
+
+def _read_ptr(ea):
+    return ida_bytes.get_qword(ea) if _ptr_size() == 8 else ida_bytes.get_dword(ea)
 
 def _class_at(ea):
     # delante de la vtable esta el localizador de rtti y de ahi sale el nombre de la clase
-    col = ida_bytes.get_dword(ea - 4)
-    if not ida_segment.getseg(col) or ida_bytes.get_dword(col) != 0:
+    p = _ptr_size()
+    col = _read_ptr(ea - p)
+    if not ida_segment.getseg(col):
         return ""
-    td = ida_bytes.get_dword(col + 12)
+    sig = ida_bytes.get_dword(col)
+    if p == 8:
+        if sig != 1:
+            return ""
+        base = ida_nalt.get_imagebase()
+        td_rva = ida_bytes.get_dword(col + 12)
+        if not td_rva:
+            return ""
+        td = base + td_rva
+        name_ea = td + 16
+    else:
+        if sig != 0:
+            return ""
+        td = ida_bytes.get_dword(col + 12)
+        name_ea = td + 8
     if not ida_segment.getseg(td):
         return ""
-    raw = _read_c_string(td + 8, 512) or ""
+    raw = _read_c_string(name_ea, 512) or ""
     if not raw.startswith(".?A"):
         return ""
     clean = _demangle("??_7" + raw[4:] + "6B@")
     return clean.replace("const ", "").replace("::`vftable'", "") if "vftable" in clean else raw
 
 def _table_at(ea):
+    p = _ptr_size()
     seg = ida_segment.getseg(ea)
-    if ea % 4 or seg is None or seg.perm & ida_segment.SEGPERM_EXEC or seg.type == ida_segment.SEG_XTRN:
+    if ea % p or seg is None or seg.perm & ida_segment.SEGPERM_EXEC or seg.type == ida_segment.SEG_XTRN:
         return None
     slots = []
     cur = ea
-    while cur + 4 <= seg.end_ea and len(slots) < 1024:
+    while cur + p <= seg.end_ea and len(slots) < 1024:
         if slots and ida_xref.get_first_dref_to(cur) != ida_idaapi.BADADDR:
             break
-        v = ida_bytes.get_dword(cur)
+        v = _read_ptr(cur)
         if not _starts_function(v):
             break
         slots.append(_target(v))
-        cur += 4
+        cur += p
     name = _class_at(ea)
     if not slots or not name and len(slots) < 2:
         return None
-    return {"address": "%08X" % ea, "class": name, "slots": slots}
+    fmt = "%016X" if p == 8 else "%08X"
+    return {"address": fmt % ea, "class": name, "slots": slots}
 
 def _data_text(ea):
     if idc.get_str_type(ea) not in (None, -1):
         s = _read_c_string(ea)
         return [s] if s else []
     # una tabla de punteros a textos, por ejemplo las filas de un mapa
+    p = _ptr_size()
     out = []
     while len(out) < 512:
-        cur = ea + len(out) * 4
+        cur = ea + len(out) * p
         if out and ida_xref.get_first_dref_to(cur) != ida_idaapi.BADADDR:
             break
-        v = ida_bytes.get_dword(cur)
+        v = _read_ptr(cur)
         seg = ida_segment.getseg(v)
         if seg is None or seg.perm & ida_segment.SEGPERM_EXEC or not ida_bytes.is_loaded(v):
             break

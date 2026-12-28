@@ -1189,13 +1189,13 @@ const askIda = async (command) => {
   return data;
 };
 
-// el entorno de visual c para 32 bits se pide una vez; sin visual c no se comprueba
-let compilerEnv = null;
-const findCompiler = async () => {
+// el entorno de visual c para 32 o 64 bits se pide una vez; sin visual c no se comprueba
+const compilerEnvs = {};
+const findCompiler = async (bits = 32) => {
   const run = promisify(execFile);
   const vswhere = path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
   const {stdout: found} = await run(vswhere, ['-latest', '-products', '*', '-property', 'installationPath'], {windowsHide: true});
-  const vars = path.join(found.trim(), 'VC', 'Auxiliary', 'Build', 'vcvars32.bat');
+  const vars = path.join(found.trim(), 'VC', 'Auxiliary', 'Build', bits === 64 ? 'vcvars64.bat' : 'vcvars32.bat');
   const {stdout} = await run('cmd.exe', ['/d', '/s', '/c', `"call "${vars}" >nul 2>nul && set"`], {windowsHide: true, windowsVerbatimArguments: true, maxBuffer: 1 << 22});
   const env = Object.fromEntries(stdout.split(/\r?\n/).filter(line => line.indexOf('=') > 0).map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
   const folders = (env.Path || env.PATH || '').split(';');
@@ -1206,9 +1206,10 @@ const findCompiler = async () => {
 };
 
 // /Zs solo revisa, no deja archivos ni ejecuta nada
-const compileErrors = async (projectPath, file) => {
-  compilerEnv = compilerEnv || findCompiler();
-  const compiler = await compilerEnv.catch(() => null);
+const compileErrors = async (projectPath, file, bits = 32) => {
+  const key = bits === 64 ? 64 : 32;
+  compilerEnvs[key] = compilerEnvs[key] || findCompiler(key);
+  const compiler = await compilerEnvs[key].catch(() => null);
   if(!compiler) return '';
   const args = ['/nologo', '/Zs', '/EHsc', '/std:c++17', '/I', projectPath, '/I', path.join(projectPath, 'include'), '/I', path.join(projectPath, 'src'), safeJoin(projectPath, cleanText(file))];
   return await promisify(execFile)(compiler.program, args, {cwd: projectPath, env: compiler.env, windowsHide: true, timeout: 60000})
@@ -1219,7 +1220,7 @@ const toolRebuild = async (args) => {
   const projectPath = await getProjectPath(args.project);
   return await runRebuild(path.join(projectPath, 'rebuild.json'), args, {
     ask: askIda,
-    compile: async (file) => await compileErrors(projectPath, file),
+    compile: async (file, bits) => await compileErrors(projectPath, file, bits),
     readSource: async (file) => await fs.readFile(safeJoin(projectPath, cleanText(file)), 'utf8'),
     // un texto puede estar en otro archivo del proyecto, por ejemplo un mapa en su .h
     readSources: async (onlyHeaders) => {

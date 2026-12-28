@@ -69,7 +69,7 @@ A new request continues from the previous one when the tokens held are a prefix 
 
 On a GTX 1070 the coder writes 16.7 tok/s in `decodeprof` and 17.3 in the app (IQ3_XXS 17.8). Per token the GPU part takes about 29 ms and the CPU experts about 26 ms, one after the other in every layer; `warmShare` 2 is still the best split there.
 
-When the engine closes or the model is unloaded, the chats it holds are written to `chats/` (`src/chatdisk.h`, one file per chat, up to 20 GB, the oldest go first and 10 GB of the disk stay free). After a load only their tokens are read; the state is read when that chat comes back. A file is used only with the same model file, context settings, draft and engine build. `saveChats` in `pool.json` turns it off and deletes them. Not available for Hy4.1, for a context kept outside VRAM or for a model split over the pool.
+When the engine closes or the model is unloaded, the chats it holds are written to `chats/` (`src/chatdisk.h`, one file per chat, up to 20 GB, the oldest go first and 10 GB of the disk stay free). After a load only their tokens are read; the state is read when that chat comes back. A file is used only with the same model file, context settings, draft and engine build. `saveChats` in `pool.json` turns it off and deletes them. Not available for a context kept outside VRAM or for a model split over the pool.
 
 ## Pool compute
 

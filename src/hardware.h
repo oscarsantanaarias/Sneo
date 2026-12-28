@@ -147,6 +147,7 @@ struct NvmlLink {
     NvmlValue getPower = nullptr;
     NvmlValue getPowerLimit = nullptr;
     NvmlPick getClock = nullptr;
+    NvmlPick getTopClock = nullptr;
     NvmlValue getFan = nullptr;
     NvmlValue getPcieGen = nullptr;
     NvmlValue getPcieWidth = nullptr;
@@ -184,6 +185,7 @@ inline NvmlLink& nvmlLink() {
     link.getPower = (NvmlValue)GetProcAddress(lib, "nvmlDeviceGetPowerUsage");
     link.getPowerLimit = (NvmlValue)GetProcAddress(lib, "nvmlDeviceGetEnforcedPowerLimit");
     link.getClock = (NvmlPick)GetProcAddress(lib, "nvmlDeviceGetClockInfo");
+    link.getTopClock = (NvmlPick)GetProcAddress(lib, "nvmlDeviceGetMaxClockInfo");
     link.getFan = (NvmlValue)GetProcAddress(lib, "nvmlDeviceGetFanSpeed");
     link.getPcieGen = (NvmlValue)GetProcAddress(lib, "nvmlDeviceGetCurrPcieLinkGeneration");
     link.getPcieWidth = (NvmlValue)GetProcAddress(lib, "nvmlDeviceGetCurrPcieLinkWidth");

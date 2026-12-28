@@ -1203,29 +1203,35 @@ struct GpuModel {
         if(helperCode == 0 && ++helperHangs < 4) helper.ready = true;
     }
 
-    // se mira al cargar, cuando va a tope: si se mira ya escribiendo puede haber bajado y ese parece el normal
+    // al cargar solo se copia y el nucleo puede estar parado (medido: 670 de 2012 en la 1070), asi que lo normal es
+    // por lo menos el 80 % de lo que el driver dice que alcanza
     void helperPeak() {
         unsigned int clock = 0;
+        if(nvmlLink().getTopClock && helper.card && nvmlLink().getTopClock(helper.card, 0, &clock) == 0) helper.best = std::max(helper.best, clock / 10 * 8);
         if(nvmlLink().getClock && helper.card && nvmlLink().getClock(helper.card, 0, &clock) == 0) helper.best = std::max(helper.best, clock);
     }
 
     // si el driver ve parada a la segunda tarjeta le baja el reloj. Cuando ya bajo se le da un rato corto de trabajo entre
     // pedidos: se mira cada segundo y dura diez. Se llama con el contexto de ella puesto
     void helperAwake() {
-        static const bool off = getenv("SNEO_STIR") && atoi(getenv("SNEO_STIR")) == 0;
+        // SNEO_STIR son los microsegundos de relleno, 0 lo apaga. Estas familias tienen capas mas cortas
+        static const int asked = getenv("SNEO_STIR") ? atoi(getenv("SNEO_STIR")) : -1;
+        const int micros = asked >= 0 ? std::min(asked, 5000) : nemo || hy4 || glm ? 200 : 750;
         NvmlLink& nv = nvmlLink();
-        if(!off && since(helper.looked) > 1000 && nv.getClock && helper.card){
+        if(!micros) return;
+        if(since(helper.looked) > 1000 && nv.getClock && helper.card){
             unsigned int clock = 0;
             helper.looked = std::chrono::steady_clock::now();
+            if(helper.best == 0) helperPeak();
             if(nv.getClock(helper.card, 0, &clock) == 0){
                 helper.best = std::max(helper.best, clock);
                 if(clock * 10 < helper.best * 9) helper.sleepy = helper.looked;
             }
         }
         if(since(helper.sleepy) > 10000) return;
-        unsigned long long nanos = 750000;
+        unsigned long long nanos = micros * 1000ULL;
         void* args[] = {&nanos};
-        void* fn = kernelFunction(helper.module, "spinFor");
+        void* fn = kernelFunction(helper.module, "stayAwake");
         if(fn && cudaLink().launch(fn, 1, 1, 1, 1, 1, 1, 0, nullptr, args, nullptr) == 0) cudaQueue().query(nullptr);
     }
 

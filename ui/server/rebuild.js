@@ -74,7 +74,7 @@ const reaches = (map, from, target) => {
 const change = (file, edit) => updateJson(file, emptyMap(), edit);
 
 const needActive = (map, name) => {
-  if(map.active !== name) throw new Error(map.active ? `Finish ${map.active} first, ${name} is not its turn.` : `${name} is not active, ask for the next function.`);
+  if(map.active !== name) throw new Error(map.active ? `Finish ${map.active} first (exact spelling: "${map.active}", you passed "${name}").` : `${name} is not active, ask for the next function.`);
   return getFunction(map, name);
 };
 
